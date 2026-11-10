@@ -1,6 +1,6 @@
-"""Route tests for `/ai-gateway/*`: roles, idempotency, the base_url / secret-ref
-gates, the alias-in-use 409, key metadata and usage, and that no secret-shaped
-input reaches a response or an audit row.
+"""Route tests for `/ai-gateway/*`: roles, scopes, alias owners, idempotency, the
+base_url / provider-host / secret-ref gates, the alias-in-use 409, key metadata
+and usage, and that no secret-shaped input reaches a response or an audit row.
 
 The `test_variables_route` harness: a real in-memory database under the real
 auth, audit and idempotency middleware. DNS is a seam (`_resolve`), so no test
@@ -17,15 +17,17 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from nerdit.config.defaults import DEFAULT_AI_GATEWAY_PROVIDER_HOSTS
 from nerdit.config.settings import (
     AiGatewaySettings,
     DaemonSettings,
     ModelsSettings,
+    NotificationsSettings,
     ProxySettings,
 )
 from nerdit.core.secrets import SHARED_SCOPE, SecretManager
 from nerdit.daemon.audit import AuditMiddleware
-from nerdit.daemon.auth import hash_token
+from nerdit.daemon.auth import Principal, hash_token
 from nerdit.daemon.errors import RequestIdMiddleware, register_error_handlers
 from nerdit.daemon.idempotency import IdempotencyMiddleware
 from nerdit.daemon.middleware import ScopedTokenAuthMiddleware
@@ -34,7 +36,7 @@ from nerdit.daemon.routes.ai_gateway import router
 from nerdit.db.database import Database
 from nerdit.db.models import ApiToken, Job, JobKind, JobStatus, TokenRole
 from nerdit.db.queries import Queries
-from tests.test_projects_route import A_RAW, LEGACY, RO_RAW, _auth, _Env
+from tests.test_projects_route import A_RAW, B_RAW, LEGACY, RO_RAW, SCOPED_RAW, _auth, _Env
 
 SENTINEL = "sk-live-SENTINEL-4b1e"
 _DNS = {
@@ -42,6 +44,13 @@ _DNS = {
     "lan.example.com": ["192.168.1.20"],
     "mixed.example.com": ["93.184.216.34", "10.0.0.5"],
     "localhost": ["127.0.0.1", "::1"],
+    "evil.example": ["93.184.216.35"],
+    "example.com": ["93.184.216.36"],
+    "api.openai.com": ["162.159.140.245"],
+    "api.openai.com.": ["162.159.140.245"],
+    "eu.api.example.com": ["93.184.216.37"],
+    "rebind.example.net": ["127.0.0.1"],  # answers loopback now, a host of its own later
+    "bridge.example.net": ["172.17.0.1"],
 }
 
 
@@ -62,12 +71,14 @@ async def env(monkeypatch, tmp_path):
     await db.connect()
     await db.init_schema()
     queries = Queries(db)
-    for raw, tid, role in (
-        (A_RAW, "tok-a", TokenRole.submitter),
-        (RO_RAW, "tok-ro", TokenRole.readonly),
+    for raw, tid, role, scope in (
+        (A_RAW, "tok-a", TokenRole.submitter, None),
+        (B_RAW, "tok-b", TokenRole.submitter, None),
+        (SCOPED_RAW, "tok-scoped", TokenRole.submitter, ["asso"]),
+        (RO_RAW, "tok-ro", TokenRole.readonly, None),
     ):
         await queries.create_api_token(
-            ApiToken(id=tid, name=tid, role=role, token_hash=hash_token(raw))
+            ApiToken(id=tid, name=tid, role=role, token_hash=hash_token(raw), scope_services=scope)
         )
     app = FastAPI()
     register_error_handlers(app)
@@ -76,9 +87,13 @@ async def env(monkeypatch, tmp_path):
     app.state.secret_manager = SecretManager(tmp_path / "secrets")
     app.state.settings = SimpleNamespace(
         models=ModelsSettings(bridge_host="172.17.0.1"),
-        ai_gateway=AiGatewaySettings(enabled=False),  # the "stored while off" shape
+        ai_gateway=AiGatewaySettings(  # the "stored while off" shape
+            enabled=False,
+            allowed_provider_hosts=[*DEFAULT_AI_GATEWAY_PROVIDER_HOSTS, "*.example.com"],
+        ),
         daemon=DaemonSettings(),
-        proxy=ProxySettings(),
+        proxy=ProxySettings(admin_addr="localhost:2019"),  # the TCP opt-in is an own listener
+        notifications=NotificationsSettings(),
     )
     app.add_middleware(IdempotencyMiddleware, get_queries=lambda: queries)
     app.add_middleware(
@@ -222,15 +237,17 @@ async def test_refusals_are_structured_and_store_nothing(env, alias, body, code)
     assert await env.queries.list_ai_routes() == []
 
 
-async def test_local_http_and_ollama_routes_are_accepted(env):
+@pytest.mark.parametrize("raw", [LEGACY, A_RAW])
+async def test_local_http_and_ollama_routes_are_accepted(env, raw):
+    # A local server is open to a submitter too: no provider host list applies.
     for alias, url in (
         ("loop", "http://127.0.0.1:8080/v1"),
         ("bridge", "http://172.17.0.1:8080/v1"),
         ("lh", "http://localhost:11434/v1"),
     ):
-        resp = await _put(env, alias, {**_API, "base_url": url}, idem=alias)
+        resp = await _put(env, alias, {**_API, "base_url": url}, raw=raw, idem=alias)
         assert resp.status_code == 200, resp.text
-    resp = await _put(env, "local", {"provider": "ollama", "model": "llama3:8b"}, idem="o")
+    resp = await _put(env, "local", {"provider": "ollama", "model": "llama3:8b"}, raw=raw, idem="o")
     assert resp.status_code == 200 and resp.json()["route"]["base_url"] is None
 
 
@@ -247,6 +264,194 @@ async def test_no_secret_shaped_input_reaches_a_response_or_the_audit(env):
         assert SENTINEL not in resp.text
     cursor = await env.db.conn.execute("SELECT params_redacted FROM audit_log")
     assert all(SENTINEL not in (row[0] or "") for row in await cursor.fetchall())
+
+
+# --- scopes, owners and provider hosts -------------------------------------------
+
+LINK_RAW, PROJECT_RAW = "link-raw", "project-raw"
+_LINK = Principal(token_id="link:n1", name="node-link", role=TokenRole.submitter)
+
+
+@pytest.fixture
+def tunnel(monkeypatch):
+    """Serve `LINK_RAW` as the node-link principal and `PROJECT_RAW` as a project-scoped one.
+
+    No relay runs here; REST refuses a project principal on these paths before
+    any route (the delegation allowlist), so the route gate is defence in depth.
+    """
+    principals = {
+        f"Bearer {LINK_RAW}": _LINK,
+        f"Bearer {PROJECT_RAW}": Principal(
+            token_id="link:n1", name="node-link", role=TokenRole.submitter, project_id="prj_1"
+        ),
+    }
+    monkeypatch.setattr(
+        ScopedTokenAuthMiddleware, "_link_principal", lambda self, req, h: principals.get(h)
+    )
+
+
+async def _owner(env, alias):
+    route = await env.queries.get_ai_route(alias)
+    return route.owner_token_id if route else None
+
+
+@pytest.mark.parametrize("raw", [SCOPED_RAW, PROJECT_RAW])
+async def test_scoped_tokens_neither_write_nor_probe_aliases(env, monkeypatch, tunnel, raw):
+    assert (await _put(env, "fast", _API)).status_code == 200
+    seen = _provider(monkeypatch, lambda r: httpx.Response(200, json={"data": []}))
+    for resp in (
+        await _put(env, "fast", {**_API, "model": "m2"}, raw=raw, idem="s1"),
+        await _put(env, "mine", _API, raw=raw, idem="s2"),
+        await env.client.delete("/ai-gateway/routes/fast?force=true", headers=_auth(raw)),
+        await env.client.post(_MODELS, json=_MODELS_BODY, headers=_auth(raw)),
+    ):
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["code"] == "forbidden"
+        assert "'ai-gateway'" in resp.json()["message"]
+    assert [r.alias for r in await env.queries.list_ai_routes()] == ["fast"]
+    assert (await env.queries.get_ai_route("fast")).model == _API["model"]
+    assert seen == []
+
+
+async def test_the_unscoped_link_principal_writes_and_owns_aliases(env, monkeypatch, tunnel):
+    env.app.state.secret_manager.set(SHARED_SCOPE, {"OPENROUTER_API_KEY": SENTINEL})
+    _provider(monkeypatch, lambda r: httpx.Response(200, json={"data": [{"id": "m"}]}))
+    resp = await env.client.post(_MODELS, json=_MODELS_BODY, headers=_auth(LINK_RAW))
+    assert resp.status_code == 200, resp.text
+    assert (await _put(env, "fast", _API, raw=LINK_RAW)).status_code == 200
+    assert await _owner(env, "fast") == "link:n1"
+    resp = await env.client.delete("/ai-gateway/routes/fast", headers=_auth(LINK_RAW))
+    assert resp.status_code == 200, resp.text
+
+
+async def test_only_the_owner_or_an_admin_replaces_or_removes_an_alias(env):
+    assert (await _put(env, "fast", _API, raw=A_RAW)).json()["created"] is True
+    assert await _owner(env, "fast") == "tok-a"
+    resp = await _put(env, "fast", {**_API, "model": "m-b"}, raw=B_RAW, idem="b")
+    assert resp.status_code == 403 and resp.json()["code"] == "forbidden"
+    await _gateway_app(env, "web", "fast")  # B must not learn who uses it either
+    resp = await env.client.delete("/ai-gateway/routes/fast", headers=_auth(B_RAW))
+    assert resp.status_code == 403 and "web" not in resp.text
+    assert (await env.queries.get_ai_route("fast")).model == _API["model"]
+    # An admin replaces it and leaves the owner as it is.
+    resp = await _put(env, "fast", {**_API, "model": "m-admin"}, idem="adm")
+    assert resp.status_code == 200 and resp.json()["created"] is False
+    assert await _owner(env, "fast") == "tok-a"
+    resp = await env.client.delete("/ai-gateway/routes/fast?force=true", headers=_auth(LEGACY))
+    assert resp.status_code == 200, resp.text  # an admin removes it too
+    assert (await _put(env, "fast", {**_API, "model": "m-a"}, raw=A_RAW, idem="a")).is_success
+    resp = await env.client.delete("/ai-gateway/routes/fast?force=true", headers=_auth(A_RAW))
+    assert resp.status_code == 200, resp.text
+    assert await env.queries.get_ai_route("fast") is None
+    # The audit params carry no token id.
+    for _, params in await env.audit("ai_gateway.route_set"):
+        assert "tok-a" not in json.dumps(params)
+
+
+async def test_an_alias_from_before_ownership_is_claimed_by_its_next_writer(env):
+    await env.queries.upsert_ai_route("old", provider="ollama", model="m1")  # NULL owner
+    assert await _owner(env, "old") is None
+    resp = await _put(env, "old", {"provider": "ollama", "model": "m2"}, raw=B_RAW)
+    assert resp.status_code == 200 and resp.json()["created"] is False
+    assert await _owner(env, "old") == "tok-b"
+    resp = await _put(env, "old", {"provider": "ollama", "model": "m3"}, raw=A_RAW, idem="a")
+    assert resp.status_code == 403
+    await env.queries.upsert_ai_route("older", provider="ollama", model="m1")
+    resp = await env.client.delete("/ai-gateway/routes/older", headers=_auth(A_RAW))
+    assert resp.status_code == 200, resp.text
+
+
+async def test_an_alias_an_id_less_admin_creates_is_admin_only(env):
+    # LEGACY_ADMIN has no token id: a NULL owner would read as claimable.
+    assert (await _put(env, "fast", _API)).status_code == 200
+    assert await _owner(env, "fast") == "admin:"
+    assert (await _put(env, "fast", _API, raw=A_RAW, idem="a")).status_code == 403
+    resp = await env.client.delete("/ai-gateway/routes/fast", headers=_auth(A_RAW))
+    assert resp.status_code == 403
+    resp = await env.client.delete("/ai-gateway/routes/fast", headers=_auth(LEGACY))
+    assert resp.status_code == 200
+
+
+async def test_the_owner_is_judged_under_the_write_lock(env):
+    """The queries refuse a stranger even when a route's earlier read was stale."""
+    q = env.queries
+    assert await q.upsert_ai_route("fast", provider="ollama", model="m1", owner_token_id="a")
+    assert (
+        await q.upsert_ai_route("fast", provider="ollama", model="m2", owner_token_id="b") is None
+    )
+    assert await q.delete_ai_route("fast", token_id="b") is None
+    assert (await q.get_ai_route("fast")).model == "m1"
+    replaced = await q.upsert_ai_route(
+        "fast", provider="ollama", model="m3", owner_token_id="b", admin=True
+    )
+    assert replaced is False and await _owner(env, "fast") == "a"
+    assert await q.delete_ai_route("fast", token_id="a") is True
+    assert await q.delete_ai_route("fast", token_id="a") is False
+
+
+async def test_no_view_carries_the_owner_id(env):
+    resp = await _put(env, "fast", _API, raw=A_RAW)
+    assert "owner_token_id" not in resp.json()["route"] and "tok-a" not in resp.text
+    listed = await env.client.get("/ai-gateway/routes", headers=_auth(RO_RAW))
+    assert "owner_token_id" not in listed.json()["routes"][0] and "tok-a" not in listed.text
+
+
+async def test_off_list_provider_hosts_are_admin_only(env):
+    evil = {**_API, "base_url": "https://evil.example/v1"}
+    for alias, body in (
+        ("evil", evil),
+        ("apex", {**_API, "base_url": "https://example.com/v1"}),  # `*.example.com` is not its apex
+        ("plain", {**_API, "base_url": "http://evil.example/v1"}),
+        ("gone", {**_API, "base_url": "https://nowhere.invalid/v1"}),  # 403, no resolver oracle
+    ):
+        resp = await _put(env, alias, body, raw=A_RAW, idem=alias)
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["code"] == "ai_gateway.provider_host_forbidden"
+        assert "[ai_gateway].allowed_provider_hosts" in resp.json()["hint"]
+    assert "'evil.example'" in (await _put(env, "evil", evil, raw=A_RAW)).json()["message"]
+    assert await env.queries.list_ai_routes() == []
+    # An admin is unbounded; the listed hosts (defaults, `*.` subdomains) take a submitter.
+    assert (await _put(env, "evil", evil, idem="adm")).status_code == 200
+    for alias, url in (
+        ("oa", "https://api.openai.com/v1"),
+        ("case", "https://API.OpenAI.com/v1"),
+        ("dot", "https://api.openai.com./v1"),
+        ("deep", "https://eu.api.example.com/v1"),
+    ):
+        resp = await _put(env, alias, {**_API, "base_url": url}, raw=A_RAW, idem=alias)
+        assert resp.status_code == 200, resp.text
+    # A listed host keeps the anti-SSRF 422.
+    resp = await _put(env, "lan", {**_API, "base_url": "https://lan.example.com/v1"}, raw=A_RAW)
+    assert resp.status_code == 422 and resp.json()["code"] == "ai_gateway.base_url_invalid"
+
+
+async def test_a_name_that_resolves_locally_still_meets_the_host_list(env):
+    # The proxy re-resolves per call: only an IP literal, localhost or the bridge
+    # host names a non-admin's local server, so DNS rebinding cannot carry a key off-list.
+    for alias, url in (
+        ("rb", "https://rebind.example.net/v1"),
+        ("rbh", "http://rebind.example.net:8080/v1"),
+        ("rbb", "http://bridge.example.net:8080/v1"),
+    ):
+        resp = await _put(env, alias, {**_API, "base_url": url}, raw=A_RAW, idem=alias)
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["code"] == "ai_gateway.provider_host_forbidden"
+        body = {**_MODELS_BODY, "base_url": url}
+        resp = await env.client.post(_MODELS, json=body, headers=_auth(A_RAW))
+        assert resp.status_code == 403, resp.text
+    assert await env.queries.list_ai_routes() == []
+    resp = await _put(env, "rbh", {**_API, "base_url": "http://rebind.example.net:8080/v1"})
+    assert resp.status_code == 200, resp.text  # an admin's local server may be any name
+
+
+async def test_provider_models_refuse_an_off_list_host_before_any_call(env, monkeypatch):
+    env.app.state.secret_manager.set(SHARED_SCOPE, {"OPENROUTER_API_KEY": SENTINEL})
+    seen = _provider(monkeypatch, lambda r: httpx.Response(200, json={"data": []}))
+    monkeypatch.setattr(route_module, "provider_key", lambda *a: pytest.fail("key read"))
+    body = {**_MODELS_BODY, "base_url": "https://evil.example/v1"}
+    resp = await env.client.post(_MODELS, json=body, headers=_auth(A_RAW))
+    assert resp.status_code == 403 and resp.json()["code"] == "ai_gateway.provider_host_forbidden"
+    assert seen == []
 
 
 async def _gateway_app(
@@ -267,6 +472,73 @@ async def _gateway_app(
         ),
     )
     await env.queries.reserve_service_for_token(job, admin=True)
+
+
+async def _env_app(env, name: str, ref: str, owner: str | None = None) -> None:
+    job = Job(
+        id=f"job-{name}"[:12],
+        name=name,
+        service_name=name,
+        kind=JobKind.service,
+        gpu_count=0,
+        status=JobStatus.running,
+        desired_state="stopped",  # a stopped app still counts: its next launch would read it
+        restart_policy="always",
+        submitted_by_token=owner,
+        config=json.dumps({"image": "demo:1", "env": {"K": ref}}),
+    )
+    await env.queries.reserve_service_for_token(job, admin=True)
+
+
+async def test_alias_refuses_a_key_an_app_already_reads(env):
+    """F48 mirror: names only the caller's apps, counts the others, stores nothing."""
+    await _env_app(env, "mine", "${vars.shared.OPENROUTER_API_KEY}", owner="tok-a")
+    await _env_app(env, "theirs", "${secrets.shared.OPENROUTER_API_KEY}")
+    resp = await _put(env, "fast", _API, raw=A_RAW)
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["code"] == "secret.in_use_by_app"
+    assert body["apps"] == ["mine"] and body["app_count"] == 2
+    assert "theirs" not in resp.text
+    assert await env.queries.get_ai_route("fast") is None
+    admin = await _put(env, "fast", _API, idem="k2")
+    assert admin.status_code == 409 and admin.json()["apps"] == ["mine", "theirs"]
+    other = {**_API, "api_key_ref": "${secrets.shared.GATEWAY_KEY}"}
+    assert (await _put(env, "fast", other, raw=A_RAW, idem="k3")).status_code == 200
+
+
+@pytest.mark.parametrize("raw", [A_RAW, LINK_RAW])
+async def test_a_non_admin_local_server_never_receives_a_reserved_key(
+    env, monkeypatch, tunnel, raw
+):
+    """F48: a local server the caller runs reads the key, so a reserved one stays home."""
+    env.app.state.secret_manager.set(SHARED_SCOPE, {"OPENROUTER_API_KEY": SENTINEL})
+    env.app.state.settings.notifications = NotificationsSettings(
+        targets=[{"url": "https://hooks.example.com/a", "secret_ref": "${secrets.shared.HMAC}"}]
+    )
+    seen = _provider(monkeypatch, lambda r: httpx.Response(200, json={"data": [{"id": "m"}]}))
+    assert (await _put(env, "fast", _API)).status_code == 200  # the admin's provider alias
+    local = "http://127.0.0.1:8080/v1"
+    for i, ref in enumerate(("${secrets.shared.OPENROUTER_API_KEY}", "${secrets.shared.HMAC}")):
+        body = {**_API, "base_url": local, "api_key_ref": ref}
+        resp = await _put(env, "evil", body, raw=raw, idem=f"e{i}")
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["code"] == "secret.reserved_for_daemon"
+        models = {"base_url": local, "api_key_ref": ref}
+        resp = await env.client.post(_MODELS, json=models, headers=_auth(raw))
+        assert resp.status_code == 422 and resp.json()["code"] == "secret.reserved_for_daemon"
+    assert seen == [] and await env.queries.get_ai_route("evil") is None
+    # A key only the caller's own aliases name stays usable, by it alone.
+    own = {**_API, "base_url": local, "api_key_ref": "${secrets.shared.OWN}"}
+    assert (await _put(env, "mine", own, raw=raw, idem="m1")).status_code == 200
+    assert (await _put(env, "mine", {**own, "model": "m2"}, raw=raw, idem="m2")).status_code == 200
+    resp = await _put(env, "theirs", own, raw=B_RAW, idem="b")
+    assert resp.status_code == 422 and resp.json()["code"] == "secret.reserved_for_daemon"
+    # An admin's local server, or a non-admin's public provider, takes the key.
+    body = {**_API, "base_url": local}
+    assert (await _put(env, "adm", body, idem="adm")).status_code == 200
+    resp = await env.client.post(_MODELS, json=_MODELS_BODY, headers=_auth(raw))
+    assert resp.status_code == 200, resp.text
 
 
 async def test_delete_refuses_an_alias_a_running_app_uses_unless_forced(env):

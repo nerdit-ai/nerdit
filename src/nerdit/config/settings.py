@@ -7,6 +7,7 @@ import ipaddress
 import json
 import re
 import secrets
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any, Literal
@@ -24,6 +25,7 @@ from pydantic import (
 )
 
 from nerdit.config.defaults import (
+    DEFAULT_AI_GATEWAY_PROVIDER_HOSTS,
     DEFAULT_ALLOWED_MOUNT_ROOTS,
     DEFAULT_CADDY_BINARY,
     DEFAULT_DATA_DIR,
@@ -52,7 +54,6 @@ from nerdit.config.defaults import (
     DEFAULT_OLLAMA_IMAGE,
     DEFAULT_PORT,
     DEFAULT_POSTGRES_IMAGE,
-    DEFAULT_PROXY_ADMIN_ADDR,
     DEFAULT_PROXY_HTTPS_PORT,
     DEFAULT_REDIS_IMAGE,
     DEFAULT_RELEASE_TIMEOUT_S,
@@ -65,7 +66,7 @@ from nerdit.config.defaults import (
     DEFAULT_VLLM_SHM_SIZE,
     default_bridge_binding,
 )
-from nerdit.config.project import SECRET_REF_RE
+from nerdit.config.project import SECRET_REF_RE, parse_memory_bytes
 from nerdit.utils.names import DNS_LABEL_RE
 
 
@@ -78,14 +79,28 @@ class DaemonSettings(BaseModel):
     auth_token: str | None = None
     upload_dir: str = str(DEFAULT_UPLOAD_DIR)
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
+    # Daemon-wide cap on concurrent ZIP extractions and git clones, sized once
+    # by the first ingress (``daemon/uploads.py``). Restart-required.
+    max_concurrent_ingress: int = Field(default=4, ge=1)
     # Labels this daemon's containers (``nerdit-instance=<id>``) so multiple
     # daemons can share one Docker host without their zombie sweeps colliding —
     # each sweep only lists/kills containers carrying its own instance_id.
     instance_id: str = "default"
+    # Boot a token-less daemon that is bound off loopback or behind the
+    # path-mode dashboard apex with a warning instead of refusing to start.
+    allow_unauthenticated_exposure: bool = False
 
     @field_validator("auth_token")
     @classmethod
     def _check_auth_token(cls, value: str | None) -> str | None:
+        # "" is not "no token": the middleware would enter token mode and
+        # match the empty bearer of `Authorization: Bearer ` as admin.
+        if value is not None and not value.strip():
+            raise ValueError(
+                "auth_token is empty. Delete the [daemon].auth_token line by hand "
+                "to run without a token (then 'nerdit init --auth-token-only' can "
+                "mint one), or set a real value: every CLI verb loads this file."
+            )
         # Compared against a bearer decoded from the Authorization header,
         # which is ASCII by every generator we ship (`secrets.token_urlsafe`).
         # A hand-edited non-ASCII token would authenticate nothing — the header
@@ -126,6 +141,13 @@ class ContainerSettings(BaseModel):
     # does not override them. ``None`` means "no limit" (Docker default).
     default_memory_limit: str | None = None
     default_cpu_limit: float | None = None
+    # Node ceilings: ingress refuses a per-app limit above them, and every launch
+    # clamps to them, unlimited workloads (models and databases included) too.
+    max_memory_limit: str | None = None
+    max_cpu_limit: float | None = Field(default=None, gt=0)
+    # AMD seccomp: "default" = the shipped ROCm profile, "unconfined" = none,
+    # anything else = the path of an operator JSON profile, read at launch.
+    rocm_seccomp_profile: str = "default"
     # --- Sandbox hardening (P1 / S5) — policy data only ---
     # Tier-B allowlist: roots under which non-admin workloads may mount host
     # paths (the daemon's own upload/cache dirs; a caller's own workspace is
@@ -144,6 +166,34 @@ class ContainerSettings(BaseModel):
     read_only_rootfs: bool = False
     # Caps processes + threads per container (fork-bomb guard); None = unlimited.
     pids_limit: int | None = Field(default=4096, ge=1)
+
+    @field_validator("default_memory_limit", "max_memory_limit")
+    @classmethod
+    def _check_memory_limit(cls, value: str | None, info: ValidationInfo) -> str | None:
+        """Hold node limits to the per-app grammar, because each launch parses them.
+
+        A ceiling of zero bytes is refused: docker reads 0 as unlimited, so the
+        clamp would advertise a cap it never applies.
+        """
+        if (
+            value is not None
+            and parse_memory_bytes(value) == 0
+            and info.field_name == "max_memory_limit"
+        ):
+            raise ValueError(
+                "max_memory_limit must be above 0 bytes (docker reads 0 as unlimited)."
+            )
+        return value
+
+    @field_validator("max_cpu_limit")
+    @classmethod
+    def _check_max_cpu_limit(cls, value: float | None) -> float | None:
+        """Refuse a ceiling under one nano-CPU, which docker reads as unlimited."""
+        if value is not None and int(value * 1_000_000_000) == 0:
+            raise ValueError(
+                "max_cpu_limit must be at least 1e-9 CPU (docker reads 0 NanoCpus as unlimited)."
+            )
+        return value
 
 
 class MonitorSettings(BaseModel):
@@ -191,6 +241,9 @@ class ServicesSettings(BaseModel):
     # Global build-concurrency cap: the ServiceController holds one
     # asyncio.Semaphore of this size across all app builds. Restart-required.
     max_concurrent_builds: int = Field(default=2, ge=1)
+    # Wall-clock bound on one image build, slot wait excluded; past it the build
+    # process tree is killed and the generation settles ``build_failed``.
+    build_timeout_s: int = Field(default=1800, ge=60)
     # Sole WorkloadManager reconcile-tick interval, in seconds. Bound at startup
     # (the loop captures it once), so it is restart-required.
     loop_interval: float = 2.0
@@ -386,6 +439,27 @@ class ProxyAcmeSettings(BaseModel):
         return self
 
 
+#: AF_UNIX ``sun_path`` size, NUL included: 104 bytes on macOS, 108 on Linux.
+_SUN_PATH_MAX = 104 if sys.platform == "darwin" else 108
+
+
+def default_admin_addr(data_dir: str | Path) -> str:
+    """Return the Caddy admin address used when ``[proxy].admin_addr`` is unset.
+
+    A unix socket in the data dir's ``caddy/`` (0700, see the supervisor), so
+    only the daemon's user reaches the unauthenticated full-control API.
+    """
+    return f"unix/{Path(data_dir).expanduser().absolute() / 'caddy' / 'admin.sock'}"
+
+
+def admin_tcp_port(admin_addr: str | None) -> int | None:
+    """Return the port of a TCP ``host:port`` admin address; None for a unix socket or unset."""
+    if not admin_addr or admin_addr.startswith("unix/"):
+        return None
+    port = admin_addr.rpartition(":")[2]
+    return int(port) if port.isdigit() else None
+
+
 class ProxySettings(BaseModel):
     """Optional Caddy URL layer, configured through its admin API.
 
@@ -404,7 +478,9 @@ class ProxySettings(BaseModel):
 
     enabled: bool = False
     mode: Literal["path", "subdomain"] = "path"
-    admin_addr: str = DEFAULT_PROXY_ADMIN_ADDR
+    # ``None`` resolves to `default_admin_addr` (NerditSettings, ProxyManager). A
+    # loopback ``host:port`` is the explicit TCP opt-in, which doctor flags.
+    admin_addr: str | None = None
     https_port: int = DEFAULT_PROXY_HTTPS_PORT
     # Port ADVERTISED in public URLs when it differs from the bound one —
     # i.e. an external reverse proxy fronts the embedded Caddy (public 443 →
@@ -435,6 +511,10 @@ class ProxySettings(BaseModel):
     # Changes require restart. In subdomain mode they reach the apex only;
     # service Host matchers still use base_domain.
     extra_hostnames: list[str] = Field(default_factory=list)
+    # (F108) DNS suffixes a non-admin token may bind direct domains under (the
+    # suffix itself or any name below it). ``None`` leaves bindings unrestricted;
+    # ``[]`` refuses every non-admin binding. Admins are never restricted.
+    submitter_domain_suffixes: list[str] | None = None
     # Public certificates via ACME HTTP-01. A nested model
     # rather than flat ``acme_*`` keys so the TOML reads ``[proxy.acme]`` and so
     # the whole block is one restart key in ``config/store.py``.
@@ -449,12 +529,29 @@ class ProxySettings(BaseModel):
 
     @field_validator("admin_addr")
     @classmethod
-    def _check_admin_loopback(cls, value: str) -> str:
-        """Restrict the full-control Caddy admin API to localhost, 127.0.0.1 or ::1."""
+    def _check_admin_loopback(cls, value: str | None) -> str | None:
+        """Restrict the full-control Caddy admin API to a unix socket or loopback TCP."""
+        if value is None:
+            return None
+        if value.startswith("unix/"):
+            path = value.removeprefix("unix/")
+            # `|` separates Caddy's permission suffix; the bootstrap appends its own.
+            if not path.startswith("/") or "|" in path:
+                raise ValueError(
+                    f"admin_addr '{value}' must be 'unix/' plus an absolute path without '|' "
+                    "(e.g. 'unix//run/nerdit/admin.sock')."
+                )
+            if len(path.encode()) >= _SUN_PATH_MAX:
+                raise ValueError(
+                    f"admin_addr '{value}' exceeds the {_SUN_PATH_MAX - 1}-byte "
+                    "unix socket path limit."
+                )
+            return value
         host, sep, port = value.rpartition(":")
         if not sep or not host:
             raise ValueError(
-                f"admin_addr '{value}' must be 'host:port' on loopback (e.g. 'localhost:2019')."
+                f"admin_addr '{value}' must be 'unix/<absolute path>' or 'host:port' "
+                "on loopback (e.g. 'localhost:2019')."
             )
         if not port.isdigit() or not (1 <= int(port) <= 65535):
             raise ValueError(f"admin_addr '{value}' has an invalid port.")
@@ -510,6 +607,22 @@ class ProxySettings(BaseModel):
             _validate_dns_name(entry, field_name="extra_hostnames")
         return list(dict.fromkeys(value))
 
+    @field_validator("submitter_domain_suffixes")
+    @classmethod
+    def _check_submitter_domain_suffixes(cls, value: list[str] | None) -> list[str] | None:
+        """Lowercase and require bare DNS suffixes: no IP, wildcard, port or scheme."""
+        if value is None:
+            return None
+        suffixes = [entry.strip().lower() for entry in value]
+        for entry in suffixes:
+            if not entry or "*" in entry or _is_ip_literal(entry):
+                raise ValueError(
+                    f"submitter_domain_suffixes entry '{entry}' must be a DNS suffix "
+                    "such as apps.example.com (no wildcard or IP address)."
+                )
+            _validate_dns_name(entry, field_name="submitter_domain_suffixes")
+        return list(dict.fromkeys(suffixes))
+
     @field_validator("mdns_address")
     @classmethod
     def _check_mdns_address(cls, value: str | None) -> str | None:
@@ -550,8 +663,7 @@ class ProxySettings(BaseModel):
             )
         # An ACME/admin port clash also prevents Caddy startup.
         # The separate daemon-port collision is checked by doctor, outside this model.
-        admin_port = self.admin_addr.rpartition(":")[2]
-        if admin_port.isdigit() and self.acme.http_port == int(admin_port):
+        if self.acme.http_port == admin_tcp_port(self.admin_addr):
             raise ValueError(
                 f"[proxy.acme].http_port {self.acme.http_port} must differ from the port "
                 f"in [proxy].admin_addr — Caddy cannot bind one port twice"
@@ -566,6 +678,22 @@ class ProxySettings(BaseModel):
 #: carve-out (``daemon/schemas/link.py``, which additionally accepts RFC 6761
 #: ``*.localhost`` names on top of this set).
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def is_loopback_name(host: str | None) -> bool:
+    """Whether a hostname or IP literal (brackets and case tolerated) names loopback.
+
+    Wider than `LOOPBACK_HOSTS`: any 127.0.0.0/8 address counts. `0.0.0.0` and
+    `::` are wildcards, not loopback.
+    """
+    name = (host or "").strip().strip("[]").lower()
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
 
 _MAX_EXTRA_HOSTNAMES = 32
 
@@ -611,6 +739,10 @@ class ModelsSettings(BaseModel):
     Auto bridge uses 172.17.0.1 for bind/advertise on Linux; macOS adds no bind and
     advertises host.docker.internal. Explicit hosts serve both roles. Pull timeout
     bounds weight downloads; start period allows health-check grace.
+    ``direct_bridge_access`` restores the legacy posture: model ports are also
+    published on the bridge and ``[ai.*] provider = "ollama"`` bindings call them
+    with a placeholder key. Off (the default, unless the AI gateway is disabled),
+    those bindings go through the gateway and only its ``/v1`` routes reach a model.
     All settings are captured at startup and require restart.
     """
 
@@ -624,6 +756,7 @@ class ModelsSettings(BaseModel):
     vllm_image: str = DEFAULT_VLLM_IMAGE
     vllm_shm_size: str = DEFAULT_VLLM_SHM_SIZE
     vllm_extra_args: list[str] = Field(default_factory=list)
+    direct_bridge_access: bool = False
 
     @field_validator("default_backend")
     @classmethod
@@ -688,7 +821,20 @@ class AiGatewaySettings(BaseModel):
     on; ``enabled = false`` is the opt-out). The daemon serves it on the models
     bridge (never ``0.0.0.0``: the host comes from ``[models].bridge_host``, not
     from here) at ``port`` and answers 401 without a virtual key. Apps reach it
-    through ``[ai.*] provider = "gateway"``; provider keys stay on the machine.
+    through ``[ai.*] provider = "gateway"`` and ``provider = "ollama"`` (a served
+    model by its ref, unless ``[models].direct_bridge_access``); provider keys
+    stay on the machine.
+    ``allowed_provider_hosts`` bounds the hosts a non-admin's alias or model list
+    may name, loopback and the models bridge aside (a leading ``*.`` matches
+    subdomains, never the apex); admins are unbounded. A set value replaces
+    ``DEFAULT_AI_GATEWAY_PROVIDER_HOSTS`` rather than extending it.
+    ``upstream_timeout_s`` (``stream_timeout_s`` for ``"stream": true``) bounds
+    each read and the whole answer. ``max_in_flight`` and
+    ``max_in_flight_per_service`` cap authenticated requests in flight on the
+    machine and per app (unset, the per-app cap is 16 or ``max_in_flight`` if
+    lower); over either the gateway answers 503 ``gateway_busy``.
+    ``default_tokens_month`` caps every app without a limit of its own at that
+    many tokens per UTC month (``0``, the default: unlimited).
     Every field is captured at startup and requires a restart.
     """
 
@@ -697,6 +843,34 @@ class AiGatewaySettings(BaseModel):
     upstream_timeout_s: int = Field(default=120, ge=1)
     stream_timeout_s: int = Field(default=600, ge=1)
     max_body_bytes: int = Field(default=10 * 1024 * 1024, ge=1)
+    max_in_flight: int = Field(default=64, ge=1)
+    max_in_flight_per_service: int = Field(default=16, ge=1)
+    default_tokens_month: int = Field(default=0, ge=0, le=2**63 - 1)
+    allowed_provider_hosts: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_AI_GATEWAY_PROVIDER_HOSTS)
+    )
+
+    @field_validator("allowed_provider_hosts")
+    @classmethod
+    def _check_provider_hosts(cls, value: list[str]) -> list[str]:
+        """Require bare lowercase hostnames, each optionally prefixed by ``*.``."""
+        for entry in value:
+            _validate_dns_name(entry.removeprefix("*."), field_name="allowed_provider_hosts")
+        return value
+
+    @model_validator(mode="after")
+    def _check_in_flight(self) -> AiGatewaySettings:
+        """Refuse a per-app cap above the machine-wide one; an unset one follows it down."""
+        if self.max_in_flight_per_service <= self.max_in_flight:
+            return self
+        if "max_in_flight_per_service" not in self.model_fields_set:
+            self.max_in_flight_per_service = self.max_in_flight
+            return self
+        raise ValueError(
+            f"max_in_flight_per_service ({self.max_in_flight_per_service}) cannot exceed "
+            f"max_in_flight ({self.max_in_flight}); set both in one change "
+            f"(max_in_flight_per_service must be <= max_in_flight)"
+        )
 
 
 class DatabasesSettings(BaseModel):
@@ -732,7 +906,8 @@ class GitSettings(BaseModel):
 
     Enabled gates Git deploys and templates. Deny unlisted egress hosts to prevent
     access to arbitrary internal hosts. clone_timeout_s caps subprocess duration;
-    max_clone_bytes bounds the checkout, matching ZIP upload limits by default.
+    max_clone_bytes bounds the clone while it runs and the final checkout,
+    matching ZIP upload limits by default.
     """
 
     enabled: bool = True
@@ -781,18 +956,32 @@ class GitSettings(BaseModel):
     @field_validator("allowed_hosts")
     @classmethod
     def _normalize_allowed_hosts(cls, value: list[str]) -> list[str]:
-        """Strip + lowercase entries; reject empties.
+        """Strip + lowercase `host[:port]` entries; reject empties and bad ports.
 
-        Hosts are matched case-insensitively against the URL hostname, so they
-        are stored lowercase. A blank entry would be a silent no-op slot, so it
-        is rejected rather than dropped.
+        Hosts are matched case-insensitively against the URL host, so they are
+        stored lowercase. A bare host allows the default port only; `host:443` is
+        stored as `host`. A blank entry would be a silent no-op slot, so it is
+        rejected rather than dropped. An IPv6 literal carries a port as `[addr]:port`.
         """
         normalized: list[str] = []
         for entry in value:
-            stripped = entry.strip()
+            stripped = entry.strip().lower()
             if not stripped:
                 raise ValueError("allowed_hosts must not contain empty entries.")
-            normalized.append(stripped.lower())
+            if "/" in stripped:
+                raise ValueError(
+                    f"allowed_hosts entry '{entry}' must be host or host:port, "
+                    "with no scheme or path."
+                )
+            host, sep, port = stripped.rpartition(":")
+            if sep and (":" not in host or host.endswith("]")):
+                if not host or not port.isdigit() or not 1 <= int(port) <= 65535:
+                    raise ValueError(
+                        f"allowed_hosts entry '{entry}' must be host or host:port "
+                        "with a port in 1-65535."
+                    )
+                stripped = host.strip("[]") if int(port) == 443 else f"{host}:{int(port)}"
+            normalized.append(stripped)
         return normalized
 
 
@@ -1041,6 +1230,10 @@ class LinkSettings(BaseModel):
     # ``https://<app>--<slug>.<nodes_base_domain>/``. ``None`` on a node linked
     # before P26 until it refreshes. Restart-required like the rest of [link].
     nodes_base_domain: str | None = None
+    # (F12) Quotas of the shared `link:<node_id>` principal, charged like a
+    # token's caps; ``None`` = unlimited, the default hosted boxes rely on.
+    max_gpus: int | None = Field(default=None, ge=0)
+    max_concurrent_jobs: int | None = Field(default=None, ge=0)
 
     @field_validator("relay_url")
     @classmethod
@@ -1238,6 +1431,10 @@ class RetentionSettings(BaseModel):
     # Prunes ``job_logs`` rows older than this, for every workload kind.
     # 0 = never prune.
     job_log_days: int = Field(default=14, ge=0)
+    # Newest ``stdout`` rows kept per job, pruned when the live log collector
+    # writes; other streams are never evicted. ≈20 MiB per job at the default
+    # (lines are clamped to 2 KiB). 0 = unbounded.
+    job_log_max_lines: int = Field(default=10_000, ge=0)
     # Archive-first (D-H): audit rows are only pruned after being exported to a
     # fsynced JSONL.gz archive. 0 = never; floored at 7 when nonzero.
     audit_days: int = 90
@@ -1350,6 +1547,9 @@ class RetentionSettings(BaseModel):
         return self
 
 
+_POSTHOG_NETLOC = re.compile(r"[A-Za-z0-9.-]+(:[0-9]+)?")
+
+
 class PostHogSettings(BaseModel):
     """Dashboard product analytics with a publishable client project key.
 
@@ -1373,17 +1573,50 @@ class PostHogSettings(BaseModel):
     # or a self-hosted origin.
     host: str = "https://us.i.posthog.com"
 
+    def active_host(self) -> str | None:
+        """Return the ingest host when analytics are enabled, keyed and the host is valid.
+
+        The one predicate behind `/cluster/info` and the dashboard CSP, so the
+        two never disagree: a host whose origin the CSP could not allow (not a
+        plain `http(s)://host[:port]`, e.g. userinfo or an IPv6 literal) turns
+        analytics off for both.
+        """
+        if not (self.enabled and self.project_key):
+            return None
+        try:
+            parts = urlsplit(self.host)
+        except ValueError:  # malformed IPv6 literal
+            return None
+        if parts.scheme in ("http", "https") and _POSTHOG_NETLOC.fullmatch(parts.netloc):
+            return self.host
+        return None
+
 
 class ClientSettings(BaseModel):
-    """Settings for remote daemon connection (CLI side)."""
+    """Settings for remote daemon connection (CLI side).
+
+    Attributes:
+        scheme: `https` reaches the daemon through the proxy's dashboard apex.
+        ca_file: PEM the https certificate must chain to (`nerdit trust
+            --output`); unset uses httpx's default bundle.
+        insecure_http: Explicit opt-in to send the token over plain http to a
+            non-loopback host; `NerditClient` refuses that otherwise (F8/F99).
+    """
 
     remote_host: str | None = None
     remote_port: int = DEFAULT_PORT
     auth_token: str | None = None
+    scheme: Literal["http", "https"] = "http"
+    ca_file: str | None = None
+    insecure_http: bool = False
 
 
 class NerditSettings(BaseModel):
     """Root settings model loaded from `~/.nerdit/config.toml`."""
+
+    # A root validator's error would otherwise echo the whole document's head and
+    # tail, and `[client].auth_token` is the last section.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     data_dir: str = str(DEFAULT_DATA_DIR)
     log_level: Literal["debug", "info", "warning", "error", "critical"] = DEFAULT_LOG_LEVEL
@@ -1405,19 +1638,62 @@ class NerditSettings(BaseModel):
     posthog: PostHogSettings = PostHogSettings()
     client: ClientSettings = ClientSettings()
 
+    @model_validator(mode="after")
+    def _resolve_admin_addr(self) -> NerditSettings:
+        """Resolve an unset ``[proxy].admin_addr`` to the unix socket under ``data_dir``."""
+        if self.proxy.admin_addr is not None:
+            return self
+        addr = default_admin_addr(self.data_dir)
+        # Only an enabled proxy binds it, so a disabled one never blocks boot.
+        if self.proxy.enabled and len(addr.removeprefix("unix/").encode()) >= _SUN_PATH_MAX:
+            raise ValueError(
+                f"data_dir '{self.data_dir}' is too long for the Caddy admin socket "
+                f"(limit {_SUN_PATH_MAX - 1} bytes); set [proxy].admin_addr to a "
+                "shorter 'unix//<absolute path>'."
+            )
+        # A copy: the caller may share this ProxySettings instance.
+        self.proxy = self.proxy.model_copy(update={"admin_addr": addr})
+        return self
+
+
+def apex_shadow_active(settings: Any) -> bool:
+    """Whether the dashboard is served at the proxy apex (path mode only)."""
+    proxy = getattr(settings, "proxy", None)
+    return bool(
+        getattr(proxy, "enabled", False)
+        and getattr(proxy, "dashboard_apex", False)
+        and getattr(proxy, "mode", "path") == "path"
+    )
+
+
+def exposed_without_token(settings: Any) -> bool:
+    """Whether a client off this machine can reach the daemon API with no token.
+
+    Bound off loopback, or behind the path-mode dashboard apex: either way a
+    forged loopback Host gets admin. The boot refusal, the config-write guard
+    and the share lock all read this one predicate. Reads `settings.daemon`
+    directly: a missing section is a harness bug, never "not exposed".
+    """
+    daemon = settings.daemon
+    return daemon.auth_token is None and (
+        not is_loopback_name(daemon.host) or apex_shadow_active(settings)
+    )
+
 
 def generate_auth_token() -> str:
     """Generate a secure auth token (43 chars, URL-safe base64)."""
     return secrets.token_urlsafe(32)
 
 
-def get_client_config(
-    config_path: Path | None = None,
-) -> tuple[str, int, str | None]:
-    """Return host, port and token for the remote connection or local daemon.
+def get_client_settings(config_path: Path | None = None) -> ClientSettings:
+    """Return the CLI's target: `[client]` when it sets `remote_host`, else the local daemon.
 
-    Local dialing uses loopback and daemon.port; daemon.host is a bind address,
-    which may be 0.0.0.0 and is not a valid local destination policy.
+    Local dialing uses plain http to loopback and daemon.port; daemon.host is a
+    bind address, which may be 0.0.0.0 and is not a valid local destination policy.
+    A `[client].auth_token` wins over `[daemon].auth_token` locally too, so a
+    scoped token there bounds the verbs that dial through this and `nerdit mcp`
+    (F21); `nerdit token`, `nerdit exit` and `nerdit init`'s GPU probe still
+    read `[daemon].auth_token`.
     """
     # Only [client] and two [daemon] keys are read: a malformed daemon-side
     # section must not break every CLI verb (and the stdio MCP server).
@@ -1429,12 +1705,16 @@ def get_client_config(
             data = tomllib.load(f)
     client = ClientSettings(**data.get("client", {}))
     if client.remote_host:
-        return (client.remote_host, client.remote_port, client.auth_token)
+        return client
     daemon = data.get("daemon", {})
     local = DaemonSettings.model_validate(
         {k: daemon[k] for k in ("port", "auth_token") if k in daemon}
     )
-    return (DEFAULT_HOST, local.port, local.auth_token)
+    return ClientSettings(
+        remote_host=DEFAULT_HOST,
+        remote_port=local.port,
+        auth_token=client.auth_token or local.auth_token,
+    )
 
 
 _SECTIONS = (

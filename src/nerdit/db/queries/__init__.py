@@ -7,6 +7,7 @@ from ._base import (
     ProjectExists,
     ProjectOwned,
     ServiceNameClaimed,
+    ServiceNameComposed,
     ServiceNameTaken,
     _serialized,
 )
@@ -20,6 +21,7 @@ from .hooks import HookQueries
 from .idempotency import IdempotencyQueries
 from .logs import LogQueries
 from .projects import ProjectQueries
+from .schedules import ScheduleQueries
 from .secret_claims import SecretClaimQueries
 from .service_config import ServiceConfigQueries
 from .services import ServiceQueries
@@ -33,6 +35,7 @@ __all__ = [
     "ProjectOwned",
     "Queries",
     "ServiceNameClaimed",
+    "ServiceNameComposed",
     "ServiceNameTaken",
     "_serialized",
 ]
@@ -52,6 +55,7 @@ class Queries(
     ShareQueries,
     DomainQueries,
     HookQueries,
+    ScheduleQueries,
     SecretClaimQueries,
     ProjectQueries,
     AiGatewayQueries,

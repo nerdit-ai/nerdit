@@ -13,6 +13,7 @@ to re-execute its captured boot invocation.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import fnmatch
 import json
@@ -34,7 +35,7 @@ from fastapi.routing import APIRouter
 from pydantic import Field
 
 from nerdit.config.defaults import DEFAULT_DB_NAME
-from nerdit.config.settings import load_settings
+from nerdit.config.settings import admin_tcp_port, apex_shadow_active, load_settings
 from nerdit.config.store import _RESTART_KEYS, restart_section_holder
 from nerdit.core.backup import (
     DUMP_TAR_GLOB,
@@ -54,7 +55,7 @@ from nerdit.core.license import (
     resolve_license_file,
 )
 from nerdit.core.link.hosted import hosted_url
-from nerdit.core.link.identity import resolve_key_file
+from nerdit.core.link.identity import perms_repaired_marker, resolve_key_file
 from nerdit.core.link.manager import GITHUB_TOKEN_WARN_LEAD_S
 from nerdit.core.node_runtime import SUPPORTED_NODE_VERSIONS
 from nerdit.core.proxy import ProxyState, generate_route, public_url_for
@@ -64,11 +65,12 @@ from nerdit.core.volumes import VolumeSpecError, dump_staging_root, tombstone_se
 from nerdit.daemon.audit import audit_params
 from nerdit.daemon.auth import current_principal, require_role
 from nerdit.daemon.bootstrap import normalize_mount_roots
-from nerdit.daemon.deploy_pipeline import APEX_RESERVED_NAMES, apex_shadow_active
+from nerdit.daemon.deploy_pipeline import APEX_RESERVED_NAMES
 from nerdit.daemon.errors import NerditError, request_id_of
 from nerdit.daemon.imagegc import (
     DEFAULT_INSTANCE_ID,
     _attribute_images,
+    _instance_id,
     _live_repos,
     _live_service_names,
     _orphan_app_repos,
@@ -91,6 +93,7 @@ from nerdit.daemon.limits import (
 from nerdit.daemon.schemas._base import StrictRequestModel
 from nerdit.daemon.schemas.tokens import seconds_until
 from nerdit.daemon.secret_scope import variable_write_lock
+from nerdit.daemon.service_purge import release_name_if_clean
 from nerdit.db.models import BackupResponse, JobKind, TokenRole, VolumeBackupResponse
 from nerdit.db.queries._base import mark_request_side_effect
 from nerdit.utils.disk import du_bytes, resolve_archive_dir, spawn_walk
@@ -530,6 +533,14 @@ async def get_capabilities(request: Request) -> dict[str, Any]:
             # Constant ``True``: `/services/{name}/hooks` is a plain 404 on an
             # older daemon; the console shows Update this machine.
             "inbound_hooks": True,
+            # Constant ``True``: `/services/{name}/schedules` and
+            # `/schedules/next` are a plain 404 on an older daemon.
+            "schedules_v1": True,
+            # Constant ``True``: `/ai-gateway/budgets` is a plain 404 on an
+            # older daemon, whose gateway never refuses 429 `budget_exceeded`.
+            "ai_budget_v1": True,
+            # Constant ``True``: `/guides` is a plain 404 on an older daemon.
+            "guides_v1": True,
             # Constant ``True``: this daemon consumes `x-nerdit-app-authorization`
             # (never forwarded as-is), so the cloud may send it.
             "app_authorization_v1": True,
@@ -588,8 +599,8 @@ def _whole_days(seconds: float) -> int:
 def _key_path_shape(path: Path) -> str:
     """Classify a key path as absent, regular or other using metadata only.
 
-    A FIFO read would wedge its worker beyond the async timeout. Use lstat to see
-    dangling symlinks as unusable, then stat to accept links to regular files.
+    A FIFO read would wedge its worker beyond the async timeout. `lstat` makes
+    any symlink `other`: the key reader refuses one (`O_NOFOLLOW`).
     """
     try:
         st = os.lstat(path)
@@ -601,11 +612,6 @@ def _key_path_shape(path: Path) -> str:
         # ENOTDIR / EACCES on a parent / ELOOP / ENAMETOOLONG: the path cannot
         # even be interrogated, so the daemon will not be able to use it.
         return "other"
-    if stat.S_ISLNK(st.st_mode):
-        try:
-            st = os.stat(path)  # one hop; `stat` on a FIFO does not block
-        except OSError:
-            return "other"  # dangling or otherwise unresolvable
     return "regular" if stat.S_ISREG(st.st_mode) else "other"
 
 
@@ -693,7 +699,7 @@ async def get_doctor(request: Request) -> dict[str, Any]:
             return "skipped", "proxy manager not initialised"
         st = manager.state
         if st == ProxyState.foreign_conflict:
-            return "fail", "the proxy admin port is answered by a non-nerdit process"
+            return "fail", "the proxy admin address is answered by a non-nerdit process"
         if st == ProxyState.backoff:
             return "warn", "proxy is respawning (backoff)"
         if st == ProxyState.no_binary:
@@ -714,6 +720,18 @@ async def get_doctor(request: Request) -> dict[str, Any]:
                         )
             return "ok", "proxy up"
         return "warn", "proxy starting (no successful tick yet)"
+
+    async def _proxy_admin() -> tuple[str, str]:
+        proxy = settings.proxy
+        if not getattr(proxy, "enabled", False):
+            return "skipped", "proxy disabled"
+        if admin_tcp_port(getattr(proxy, "admin_addr", None)) is None:
+            return "ok", "Caddy admin API on the daemon's unix socket"
+        # F49: the admin API has no authentication. No address in the detail.
+        return "warn", (
+            "Caddy admin API on TCP loopback: any local account can reconfigure Caddy "
+            "and read the daemon's files — remove [proxy].admin_addr to use the unix socket"
+        )
 
     async def _mdns() -> tuple[str, str]:
         if not settings.proxy.mdns:
@@ -744,15 +762,15 @@ async def get_doctor(request: Request) -> dict[str, Any]:
             shape = _key_path_shape(manager.key_path)
             if shape == "other":
                 # Something occupies the key path but is not a key file: a
-                # directory, a dangling symlink, a FIFO, an entry that cannot
-                # be stat'd. `is_file()` answers False for every one of them,
-                # so the lazy-creation branch below would call this reassuring
-                # `skipped` on a node where the very first secret write is
-                # guaranteed to fail (O_EXCL raises EEXIST on any of them).
+                # directory, a symlink, a FIFO, an entry that cannot be stat'd.
+                # The reader refuses all of them, and `is_file()` answers False
+                # for most, so the lazy-creation branch below would call this
+                # reassuring `skipped` on a node where the very first secret
+                # write is guaranteed to fail (O_EXCL raises EEXIST on any of them).
                 # It is a misconfigured path, not a fresh install — `fail`.
                 detail = (
                     "the secrets key path exists but is not a regular file "
-                    "(a directory, a dangling symlink, a FIFO, or an entry "
+                    "(a directory, a symlink, a FIFO, or an entry "
                     "the daemon cannot stat) — the key can be neither read nor "
                     "created there, so secret writes and injection will fail; fix "
                     "[security].secrets_key_file or clear what sits at that path"
@@ -793,6 +811,18 @@ async def get_doctor(request: Request) -> dict[str, Any]:
                     "key file is missing — they cannot be decrypted; restore the "
                     "key from a backup"
                 )
+            # `self_check` reads without tightening, so this keeps warning until a
+            # secret operation or the operator fixes the mode: zero writes here.
+            st = os.lstat(manager.key_path)
+            loose = []
+            mode = stat.S_IMODE(st.st_mode)
+            if mode & 0o077:
+                loose.append(
+                    f"secrets key file is group- or world-readable (mode {mode:04o}); "
+                    "rotate the key if another local user may have copied it"
+                )
+            if st.st_uid != os.geteuid():
+                loose.append("secrets key file is owned by another user")
             # A regular file: reading it cannot block, so `self_check` is safe.
             try:
                 ok = manager.self_check()
@@ -807,9 +837,11 @@ async def get_doctor(request: Request) -> dict[str, Any]:
                     "it is unreadable (permissions), empty, or malformed; every "
                     "secret operation will fail; restore the key from a backup"
                 )
-            if ok:
-                return "ok", "secrets key present and usable"
-            return "fail", "secrets key round-trip failed"
+            if not ok:
+                return "fail", "secrets key round-trip failed"
+            if loose:
+                return "warn", "; ".join(loose)
+            return "ok", "secrets key present and usable"
 
         return await asyncio.to_thread(_probe)
 
@@ -834,17 +866,28 @@ async def get_doctor(request: Request) -> dict[str, Any]:
         # safe ONLY because `data_dir` and `<data_dir>/services` are meant to
         # be private (0o700). Warn when `data_dir` itself is group/world
         # accessible, so a mis-permissioned host dir cannot silently expose the
-        # sticky leaves to other local users. Mode bits only — no secret values.
-        data_dir = Path(settings.data_dir).expanduser()
+        # sticky leaves to other local users. `upload_dir` holds the build
+        # contexts, so it is probed too. Mode bits only — no secret values.
+        dirs = {"data_dir": Path(settings.data_dir).expanduser()}
+        upload_dir = getattr(getattr(settings, "daemon", None), "upload_dir", None)
+        if upload_dir:
+            dirs["upload_dir"] = Path(upload_dir).expanduser()
 
         def _probe() -> tuple[str, str]:
-            try:
-                mode = os.stat(data_dir).st_mode & 0o777
-            except OSError:
+            modes = {}
+            for label, path in dirs.items():
+                with contextlib.suppress(OSError):  # absent: nothing to expose yet
+                    modes[label] = os.stat(path).st_mode & 0o777
+            loose = [
+                f"{label} is group/world-accessible (mode {mode:04o})"
+                for label, mode in modes.items()
+                if mode & 0o077
+            ]
+            if loose:
+                return "warn", "; ".join(loose)
+            if "data_dir" not in modes:
                 return "skipped", "data_dir does not exist yet"
-            if mode & 0o077:
-                return "warn", f"data_dir is group/world-accessible (mode {mode:04o})"
-            return "ok", f"data_dir is private (mode {mode:04o})"
+            return "ok", "; ".join(f"{name} is private (mode {m:04o})" for name, m in modes.items())
 
         return await asyncio.to_thread(_probe)
 
@@ -953,6 +996,36 @@ async def get_doctor(request: Request) -> dict[str, Any]:
             "warn",
             f"reconnecting (attempt {snapshot.attempt}, last close {snapshot.last_close_code})",
         )
+
+    async def _link_key_perms() -> tuple[str, str]:
+        # `load_or_create_identity` leaves this marker after tightening a
+        # node.key other local accounts could read; minting a fresh identity
+        # removes it. `lstat` never follows or blocks on a planted file, and
+        # its mtime is the repair time. Names the file, never its path. The
+        # key is the one in use, as unlink resolves it: the path a claim or
+        # device link in this process enrolled, else the boot-time one.
+        enrolled = getattr(state, "link_enrolled_key_file", None)
+        if enrolled is not None:
+            key_file = Path(enrolled)
+        else:
+            link_settings = getattr(settings, "link", None)
+            key_file = resolve_key_file(
+                getattr(link_settings, "key_file", None), str(settings.data_dir)
+            )
+        marker = perms_repaired_marker(key_file)
+
+        def _probe() -> tuple[str, str]:
+            try:
+                repaired = os.lstat(marker).st_mtime
+            except FileNotFoundError:
+                return "ok", "no node.key permission repair recorded"
+            when = datetime.fromtimestamp(repaired, UTC).isoformat(timespec="seconds")
+            return "warn", (
+                f"node.key was readable by other local accounts until {when}; re-link to "
+                "rotate the node identity: nerdit unlink && nerdit link"
+            )
+
+        return await asyncio.to_thread(_probe)
 
     async def _github_token() -> tuple[str, str]:
         # The mirrored GitHub installation tokens. A pure
@@ -1140,6 +1213,8 @@ async def get_doctor(request: Request) -> dict[str, Any]:
         _run_check("license", _license),
         _run_check("acme_http_port", _acme_http_port),
         _run_check("github_token", _github_token),
+        _run_check("proxy_admin", _proxy_admin),
+        _run_check("link_key_perms", _link_key_perms),
     )
 
     top = "ok"
@@ -1444,19 +1519,6 @@ def _effective_archive_dir(settings: Any, data_dir: Path) -> Path | None:
     return resolve_archive_dir(retention, data_dir)
 
 
-def _instance_id(settings: Any) -> str:
-    """This daemon's `[daemon].instance_id` — the image-GC ownership scope.
-
-    Mirrors `_effective_archive_dir`'s tolerance: a settings object with no
-    `daemon` section (or an empty id, which the field validator forbids in
-    production) falls back to the same `"default"` the setting itself does, so
-    a single-daemon host behaves exactly as before.
-    """
-    daemon = getattr(settings, "daemon", None)
-    value = getattr(daemon, "instance_id", None)
-    return value if isinstance(value, str) and value else DEFAULT_INSTANCE_ID
-
-
 async def _bounded_walks(
     walks: dict[str, Callable[[], Any]], budget: float
 ) -> tuple[dict[str, Any], bool]:
@@ -1758,6 +1820,12 @@ async def _run_gc(request: Request, *, dry_run: bool, include_orphan_data: bool)
                     data_removed.append(name)
                 except (VolumeSpecError, OSError) as exc:
                     data_skipped.append({"name": name, "reason": type(exc).__name__})
+                    continue
+                # That may have been the name's last leftover: free its claim
+                # (re-judged under the writers' lock) so a new owner can deploy.
+                claim = await queries.get_secret_claim(base)
+                if claim is not None:
+                    await release_name_if_clean(request, base, claim.token_id)
 
     keep = int(getattr(getattr(settings, "retention", None), "backup_keep_last", 0) or 0)
     # The report-only walks take the SAME detached-daemon-thread + soft-budget path

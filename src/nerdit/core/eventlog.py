@@ -132,6 +132,16 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "license.installed",
         "license.removed",
         "license.rejected",
+        # --- app schedules (core/schedules.py) --- a run that ended
+        # `failed`, `timeout` or `unreachable`; `reason` is that outcome and
+        # `data` `{schedule, trigger, status_code}`. Never the token, never the
+        # app's response. An `ok` or `accepted` run appends nothing.
+        "schedule.run_failed",
+        # --- AI gateway monthly token limit (core/ai_gateway/proxy.py) --- an
+        # app passed 80 % of its limit, or was refused at it; each at most once
+        # per service and UTC month. `data` `{service, tokens_month, used}`.
+        "ai.budget.warning",
+        "ai.budget.exceeded",
         # --- lifespan bookends: they bound a consumer's resume gap ---
         "daemon.started",
         "daemon.stopping",
@@ -213,6 +223,9 @@ _NEVER_COALESCED = frozenset(
         "database.dump_failed",
         "database.restore_succeeded",
         "database.restore_failed",
+        # Two schedules of one service failing alike share a key (the name is in
+        # `data`), and each failed run is the signal.
+        "schedule.run_failed",
     }
 )
 

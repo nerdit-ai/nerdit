@@ -1,10 +1,12 @@
-"""Bound selected request bodies before FastAPI parses them.
+"""Bound request bodies before FastAPI parses them.
 
-Workspace JSON must be limited in middleware: route/dependency checks run
-after parsing and cannot prevent memory exhaustion. Require Content-Length
-and reject chunked bodies on bounded routes. The deploy and apply uploads are
-bounded the same way, because Starlette spools every multipart file part to
-disk before the route can check its size. The MCP transport cap is separate.
+Bodies must be limited in middleware: route/dependency checks run after
+parsing and cannot prevent memory exhaustion. The workspace write and the
+deploy and apply uploads (Starlette spools every multipart part to disk before
+the route can check its size) require Content-Length. Every other mutating
+request is capped at `DEFAULT_JSON_BODY_BYTES`; there a missing Content-Length
+with no Transfer-Encoding is an empty body (a bare DELETE), and a chunked body
+is refused. The MCP transport cap is separate.
 """
 
 from __future__ import annotations
@@ -16,8 +18,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
-from nerdit.config.defaults import DEFAULT_MAX_UPLOAD_BYTES, WORKSPACE_MAX_BODY_BYTES
+from nerdit.config.defaults import (
+    DEFAULT_JSON_BODY_BYTES,
+    DEFAULT_MAX_UPLOAD_BYTES,
+    WORKSPACE_MAX_BODY_BYTES,
+)
 from nerdit.daemon.errors import _envelope, request_id_of
+from nerdit.daemon.middleware import _SAFE_METHODS
 
 #: `(method, path pattern, limit)`. The workspace router is mounted under
 #: `/api` only (no bare-root alias), so one pattern covers it.
@@ -35,7 +42,7 @@ MULTIPART_SLACK_BYTES = 1_048_576
 
 
 def _limit_for(method: str, path: str) -> int | None:
-    """Return the declared-body limit for this request, or `None` when unbounded."""
+    """Return this route's explicit body limit, or `None` when no table names it."""
     for bound_method, pattern, limit in _BODY_LIMITS:
         if method == bound_method and pattern.fullmatch(path):
             return limit
@@ -43,7 +50,7 @@ def _limit_for(method: str, path: str) -> int | None:
 
 
 class BodyLimitMiddleware(BaseHTTPMiddleware):
-    """Refuse an over-declared (or undeclared) body on the bounded routes.
+    """Refuse an over-declared, undeclared or chunked request body.
 
     Refusals **return** a response rather than raising: this sits outside the
     router, so a raised `NerditError` would never reach the FastAPI exception
@@ -74,10 +81,16 @@ class BodyLimitMiddleware(BaseHTTPMiddleware):
                 "Deploy a smaller archive, deploy from a repository, or raise "
                 "[daemon].max_upload_bytes."
             )
-        if limit is None:
-            return await call_next(request)
-
         raw = request.headers.get("content-length")
+        if limit is None:
+            if method in _SAFE_METHODS or (
+                raw is None and "transfer-encoding" not in request.headers
+            ):
+                return await call_next(request)
+            limit = DEFAULT_JSON_BODY_BYTES
+            hint_411 = "Send the body buffered with a Content-Length, not chunked."
+            hint_413 = "Send a smaller request body."
+
         try:
             length = int(raw) if raw is not None else None
         except ValueError:

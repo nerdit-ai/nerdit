@@ -109,8 +109,8 @@ def render_client_error(exc: Exception) -> None:
         if code == 401:
             console.print("[red]Authentication required.[/red] This daemon expects a token.")
             console.print(
-                "[dim]Get it with `nerdit token` on the server, then "
-                "`nerdit connect <host>` (it prompts for the token).[/dim]"
+                "[dim]Get it with `nerdit token` on the server, then `nerdit connect "
+                "https://<host>:<https_port> --ca-file <ca.crt>` (it prompts for the token).[/dim]"
             )
             return
 
@@ -147,6 +147,15 @@ def render_client_error(exc: Exception) -> None:
             return
 
         console.print(f"[red]Request failed ({code}).[/red]")
+        return
+
+    if isinstance(exc, httpx.ConnectError) and "CERTIFICATE_VERIFY_FAILED" in str(exc):
+        console.print(f"[red]TLS verification failed{_error_target(exc)}:[/red] {_plain(exc)}")
+        console.print(
+            "[dim]Pass the daemon's CA with `nerdit connect https://<host>[:port] --ca-file "
+            "<ca.crt>` and dial a name its certificate lists (\\[proxy].hostname_override "
+            "or extra_hostnames).[/dim]"
+        )
         return
 
     if isinstance(exc, httpx.ConnectError):

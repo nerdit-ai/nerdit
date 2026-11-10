@@ -32,6 +32,7 @@ from typing import Literal
 
 import httpx
 
+from nerdit.config.defaults import foreign_app_image
 from nerdit.config.project import (
     ENV_REF_PREFIXES,
     SECRET_REF_RE,
@@ -45,6 +46,7 @@ from nerdit.config.settings import (
     ModelsSettings,
     RetentionSettings,
     ServicesSettings,
+    _is_ip_literal,
 )
 from nerdit.core.app_build import (
     AppImageBuilder,
@@ -104,6 +106,8 @@ from nerdit.core.runtime.protocol import (
     SandboxViolationError,
 )
 from nerdit.core.sandbox import enforce_mount_allowlist, resolve_role
+from nerdit.core.schedules import TOKEN_ENV as SCHEDULE_TOKEN_ENV
+from nerdit.core.schedules import ensure_schedule_token, load_schedule_token
 from nerdit.core.secrets import SHARED_SCOPE, SecretDecryptError, SecretManager
 from nerdit.core.variables import load_scoped
 from nerdit.core.volumes import VolumeSpecError, create_dump_staging_dir, service_volumes
@@ -331,10 +335,10 @@ class RunResult:
 class RunPreconditionError(Exception):
     """A one-off run cannot start; `reason` selects the caller's error code.
 
-    `reason ∈ {"service_gone", "no_image", "run_in_progress",
+    `reason ∈ {"service_gone", "no_image", "foreign_image", "run_in_progress",
     "too_many_runs"}` — the run route maps them to 404 `not_found`, 409
-    `run.no_image`, 409 `service.run_in_progress` and 409
-    `run.too_many_in_flight` respectively. Raised **before** any
+    `run.no_image`, 403 `service.foreign_image`, 409 `service.run_in_progress`
+    and 409 `run.too_many_in_flight` respectively. Raised **before** any
     container exists, so there is never anything to clean up beyond the
     caller's registry slot.
     """
@@ -344,6 +348,9 @@ class RunPreconditionError(Exception):
         self.reason = reason
 
 
+# ponytail: no ingestion throttle; a flooding app costs one capped INSERT+DELETE
+# per batch on the shared connection. Upgrade: a per-window byte budget that
+# drops the excess and stores one `system` line saying so.
 #: Lines per `job_logs` write batch and the quiet interval (seconds) that
 #: flushes a partial batch.
 _LOG_BATCH = 256
@@ -613,7 +620,7 @@ def _classify_service_exit(
 
 
 def _truncate_line(line: str) -> str:
-    """Clamp one captured run/release log line to `_RUN_LINE_MAX_BYTES`.
+    """Clamp one run, release, crash or live log line to `_RUN_LINE_MAX_BYTES`.
 
     The runtime's `max_bytes` budget bounds the tail as a whole; this bounds
     any single pathological line (a minified bundle, a base64 blob) so the
@@ -629,19 +636,20 @@ def _truncate_line(line: str) -> str:
 
 
 def _scrub_and_truncate(lines: list[str], values: Iterable[str]) -> list[str]:
-    """The D-P20-1 redaction pipeline for a captured tail: scrub, THEN clamp.
+    """The D-P20-1 redaction pipeline for captured tails and live log lines: scrub, THEN clamp.
 
     The order is load-bearing: clamping first would cut a secret longer than
     `_RUN_LINE_MAX_BYTES` mid-value, so `scrub_secret_values`' literal match
     would miss it and the clamped PREFIX of the secret would reach the run
-    response and — for a `[deploy].release` — `job_logs`, which ANY
+    response and `job_logs` (release, crash and live output), which ANY
     authenticated principal (`readonly` included) can read. The `core/gitsource.py`
     `_scrub` precedent is the template: scrub, then slice.
 
-    Scrubbing the un-clamped lines stays bounded — the tail is capped at
-    `_RUN_TAIL_MAX_BYTES` at READ time by the runtime, so this scans ~16 KiB
-    however pathological the output was. Every captured tail composes the two
-    steps HERE and nowhere else, so the order cannot drift per call site.
+    Scrubbing the un-clamped lines stays bounded: a captured tail is capped at
+    `_RUN_TAIL_MAX_BYTES` at READ time by the runtime, and a live follow line by
+    Docker's per-message framing (about 16 KiB). Every tail and the live log
+    stream compose the two steps HERE and nowhere else, so the order cannot
+    drift per call site.
     """
     return [_truncate_line(line) for line in scrub_secret_values(lines, values)]
 
@@ -673,12 +681,23 @@ class ServiceController:
         events: EventRecorder | None = None,
         ai_gateway: AiGatewaySettings | None = None,
         link: LinkSettings | None = None,
+        reserved_shared_keys: Callable[[], Awaitable[frozenset[str]]] | None = None,
+        bridge_bind_ip: str | None = None,
     ) -> None:
         self._queries = queries
+        # (F26) The peer a path-mode app sees for Caddy's hop: the bridge gateway
+        # (`[models].bridge_bind_ip`). uvicorn matches IP/CIDR literals only, and
+        # Docker Desktop's peer is unknowable, so anything else trusts "*".
+        self._forwarded_allow_ips = (
+            bridge_bind_ip if bridge_bind_ip and _is_ip_literal(bridge_bind_ip) else "*"
+        )
+        # The daemon's reserved shared keys (F48), refused to every app at
+        # launch. Injected so core never imports the daemon; None reserves none.
+        self._reserved_shared_keys = reserved_shared_keys
         # The live `settings.link` (unlink mutates it in place): the hosted
         # slug/domain composing NERDIT_HOOK_<NAME>_URL. None => no hook URLs.
         self._link = link
-        # `[ai_gateway]` for `provider = "gateway"` bindings; None reads as off.
+        # `[ai_gateway]` for `gateway` (and non-direct `ollama`) bindings; None reads as off.
         self._ai_gateway = ai_gateway
         # Flipped by the lifespan when the gateway listener failed to bind.
         self._ai_gateway_listening = True
@@ -713,6 +732,11 @@ class ServiceController:
             if model_controller is not None
             else ModelsSettings().bridge_advertise_host
         )
+        # Same bool as the model bind, so an ollama binding never gets a direct
+        # URL to an unpublished port (nor the gateway URL while ports are published).
+        self._direct_models = model_controller is not None and model_controller.publish_on_bridge
+        # Model containers whose port binds were compared with that posture.
+        self._binds_checked: set[str] = set()
         # URL layer: registered on RUNNING, deregistered on every terminal
         # transition. `None` (or disabled) => services run on loopback only.
         self._proxy = proxy
@@ -782,6 +806,9 @@ class ServiceController:
         # Last BindingNotReady message logged per job id: the wait line is
         # written to job_logs once per DISTINCT message, not once per tick.
         self._binding_wait_msgs: dict[str, str] = {}
+        # Job ids whose log collector already warned it cannot scrub: the
+        # health tick re-spawns it every pass, so the WARNING fires once.
+        self._log_scrub_warned: set[str] = set()
         # Last (keys, overridden) tuple audited as secret.shared_resolved per
         # job id: a crash-looping service re-audits only when the tuple
         # actually changes, never once per relaunch.
@@ -1190,6 +1217,8 @@ class ServiceController:
             image = cfg.get("image")
             if not isinstance(image, str) or not image:
                 raise RunPreconditionError("no_image")
+            if await self._foreign_image(fresh, cfg) is not None:
+                raise RunPreconditionError("foreign_image")
             if not await self._runtime.image_exists(image):
                 raise RunPreconditionError("no_image")
 
@@ -1956,6 +1985,19 @@ class ServiceController:
         if await self._cutover.maybe_cutover(job, live):
             return
 
+        # A model container started before an upgrade or a
+        # `[models].direct_bridge_access` flip keeps the bridge publication it
+        # was created with (F37/F53): replace it through the restart path below.
+        if live and job.status != JobStatus.restarting and await self._model_binds_drifted(job):
+            logger.warning(
+                "Model %s is published on the bridge against [models] posture; replacing it",
+                job.service_name or job.id,
+            )
+            await self._queries.update_job_status(job.id, JobStatus.restarting)
+            self._emit_status_change(job.id, JobStatus.restarting)
+            await record_job_event(self._events, "service.restarting", job, reason="bind_drift")
+            job = await self._queries.get_job(job.id) or job
+
         # Explicit restart of a *still-running* service: the /restart route set
         # status='restarting' while the container is still alive. Replace it —
         # tear the live container down so the dead path relaunches a fresh one
@@ -1969,6 +2011,24 @@ class ServiceController:
             await self._reconcile_live(job, probes)
         else:
             await self._reconcile_dead(job)
+
+    async def _model_binds_drifted(self, job: Job) -> bool:
+        """Whether a live model container's port binds disagree with the bridge posture.
+
+        Checked once per container: the posture changes only across a daemon
+        restart, and every container this daemon launches already matches it.
+        An unreadable inspection (docker hiccup) is retried on the next pass.
+        """
+        cid = job.container_id
+        if job.kind is not JobKind.model or self._models is None or not cid:
+            return False
+        if cid in self._binds_checked:
+            return False
+        ips = await self._runtime.port_bind_ips(cid)
+        if ips is None:
+            return False
+        self._binds_checked.add(cid)
+        return self._models.bind_drifted(ips)
 
     async def _destroy_container(self, container_id: str) -> None:
         """Best-effort stop→kill→remove of a container + cancel its log task."""
@@ -2006,6 +2066,7 @@ class ServiceController:
         self._health_failures.pop(job_id, None)
         self._binding_wait_msgs.pop(job_id, None)
         self._shared_resolved_sigs.pop(job_id, None)
+        self._log_scrub_warned.discard(job_id)
 
     async def _teardown_to_stopped(self, job: Job) -> None:
         """Tear a service down to the terminal `stopped` state.
@@ -2083,16 +2144,16 @@ class ServiceController:
         # building / scheduled / stopped→running / completed / cancelled → launch.
         await self._launch(job)
 
-    async def _crash_scrub_values(self, job: Job) -> set[str] | None:
-        """Best-effort D-P20-1 scrub set for a crashed container's tail.
+    async def _scrub_values_for(self, job: Job) -> set[str] | None:
+        """Best-effort D-P20-1 scrub set for a container's live log stream or crash tail.
 
-        Re-runs the same launch-env resolution the dead container was started
-        with (the `_launch` prelude, verbatim — incl. the model/database
-        binding suppression), so the set matches what the container could
-        actually have printed. The service WAS running, so resolution normally
-        succeeds; `None` means it could not be computed (a binding target or
-        secret vanished mid-crash) and the caller must keep the previous
-        capture rather than persist unscrubbed lines.
+        Re-runs the `_launch` prelude's env resolution (incl. the model/database
+        binding suppression) with no gateway key, so nothing is minted or revoked;
+        gateway keys are masked by shape instead. The set reflects the CURRENT
+        secret store, so a value changed without a redeploy is not covered.
+        `None` means it could not be computed (a secret is missing, or a bound
+        model, database or AI gateway is not ready): the caller must store
+        nothing rather than unscrubbed lines.
         """
         try:
             cfg = parse_job_config(job, warn=False)
@@ -2104,7 +2165,7 @@ class ServiceController:
             resolved = await self._resolve_launch_env(
                 job, cfg, container_port, ai_specs, db_specs, gateway_key=None
             )
-        except Exception:  # noqa: BLE001 - forensics must never break the crash path
+        except Exception:  # noqa: BLE001 - fail closed; never break the crash tail or log stream
             return None
         return _sensitive_env_values(resolved)
 
@@ -2134,7 +2195,7 @@ class ServiceController:
             return []
         scrubbed: list[str] = []
         if raw:
-            scrub = await self._crash_scrub_values(job)
+            scrub = await self._scrub_values_for(job)
             if scrub is None:
                 logger.warning(
                     "Crash tail of %s not persisted: launch env unresolvable, cannot scrub",
@@ -2413,8 +2474,13 @@ class ServiceController:
         db_specs: object,
         *,
         gateway_key: Literal["rotate", "extra"] | None = "extra",
+        mint_schedule_token: bool = False,
     ) -> ResolvedLaunchEnv:
         """Acquire the full launch env or raise `LaunchEnvNotReady`.
+
+        `mint_schedule_token` is the main launch's alone: a one-off run or a
+        release only reuses the row's token, so "no stored token" keeps
+        meaning "the serving container predates schedules".
 
         `gateway_key` says how `[ai.*] provider = "gateway"` bindings get their
         virtual key once everything resolved: `"rotate"` (a main-container
@@ -2429,7 +2495,8 @@ class ServiceController:
         secrets ⊕ injected ai ⊕ injected db ⊕ `PORT`). Whole-value config env
         refs (`${secrets[.shared].KEY}`, `${vars…}`) resolve with the binding
         precedence; a missing one, or any reserved reference left in the final
-        env, raises `LaunchEnvNotReady("env_ref")` naming keys and refs only.
+        env, raises `LaunchEnvNotReady("env_ref")` naming keys and refs only, as
+        does a shared ref to a key the daemon reserves.
         A decrypt failure or a not-ready binding raises rather than returning —
         the caller applies the retry-next-tick semantics. Also reports
         `injected_keys` — the keys the binding resolvers actually produced — for
@@ -2438,9 +2505,8 @@ class ServiceController:
         # Scoped variables (project < service, D-P40-9), loaded ONCE — shared
         # between binding resolution and the container env. The project scope
         # is the ROW's `project_id`: the row was admitted under D-P40-5 rule 1,
-        # so a daemon-driven launch has no ownership question (bar the known,
-        # still-open daemon-version downgrade/upgrade bounce: the boot
-        # backfill adopts by name).
+        # so a daemon-driven launch has no ownership question (the boot
+        # backfill adopts a same-name project only from the same owner, F78).
         # A decrypt failure is NON-terminal: raise, the admin restores the
         # key/file, launch converges.
         secret_env: dict[str, str] = {}
@@ -2476,8 +2542,20 @@ class ServiceController:
             | set(shared_secret_keys_for(db_dict, ("password",)))
             | {m[2] for ref in env_refs.values() if (m := SECRET_REF_RE.fullmatch(ref)) and m[1]}
         )
+        unshadowed = [k for k in shared_keys if k not in secret_env]
+        # Backstop for rows written before the reservation (or a hand-edited
+        # config): computed only when a shared ref will actually resolve.
+        if unshadowed and self._reserved_shared_keys is not None:
+            reserved = await self._reserved_shared_keys()
+            if blocked := [k for k in unshadowed if k in reserved]:
+                raise LaunchEnvNotReady(
+                    "env_ref",
+                    f"${{secrets.shared.{blocked[0]}}} is reserved for the daemon (an AI "
+                    "gateway alias, a notification target or a git token_ref) — store a "
+                    "separate key for the app and redeploy",
+                )
         shared_env: dict[str, str] = {}
-        if any(k not in secret_env for k in shared_keys) and self._secrets is not None:
+        if unshadowed and self._secrets is not None:
             try:
                 shared_env = self._secrets.load(SHARED_SCOPE)
             except SecretDecryptError as exc:
@@ -2497,6 +2575,7 @@ class ServiceController:
                         shared_env=shared_env,
                         gateway=self._ai_gateway,
                         gateway_listening=self._ai_gateway_listening,
+                        direct_models=self._direct_models,
                     )
                 if db_dict:
                     if self._data is None or self._secrets is None:
@@ -2513,6 +2592,7 @@ class ServiceController:
                         self._data.backend_for,
                         self._secrets.load,
                         shared_env=shared_env,
+                        app_owner=job.submitted_by_token,
                     )
             except BindingNotReady as exc:
                 raise LaunchEnvNotReady("binding", str(exc)) from exc
@@ -2562,6 +2642,18 @@ class ServiceController:
                 )
                 if url:
                     injected[url_env_key(hook.name)] = url
+        # The schedule token: daemon-owned (injected, so app env and secrets
+        # cannot set it), one value per row so every container and both sides
+        # of a cutover agree, minted at the main launch so a schedule added
+        # later works at once.
+        if job.kind is JobKind.service and self._secrets is not None:
+            read = ensure_schedule_token if mint_schedule_token else load_schedule_token
+            try:
+                token = await asyncio.to_thread(read, self._secrets, job.id)
+            except SecretDecryptError as exc:
+                raise LaunchEnvNotReady("secrets", f"Secrets unavailable: {exc}") from exc
+            if token is not None:
+                injected[SCHEDULE_TOKEN_ENV] = token
         env.update(injected)
         # Tell the app which port it was wired to (Heroku/Cloud-Run convention).
         # An explicit config/secret PORT still wins.
@@ -2572,6 +2664,11 @@ class ServiceController:
         # emit http:// links. uvicorn reads this env var when the CLI flag is
         # absent (proxy-headers is default-on), so both the buildpack fallback
         # and a [deploy].start uvicorn trust the proxy with zero app changes.
+        # (F26) Trust only that gateway where known: a bridge neighbour dials the
+        # container from its own IP, so it can no longer forge the headers. A
+        # host process still can: Docker relays the published loopback port
+        # from the same gateway (open residual). A custom `bip`, rootless Docker
+        # or a non-gateway [models].bridge_host has another peer.
         # Only for services (models and databases are unrouted); an explicit
         # user env value always wins. Positive form so a fourth kind can never
         # leak the proxy-trust var in again.
@@ -2581,7 +2678,7 @@ class ServiceController:
             and self._proxy.enabled
             and self._proxy_mode == "path"
         ):
-            env.setdefault("FORWARDED_ALLOW_IPS", "*")
+            env.setdefault("FORWARDED_ALLOW_IPS", self._forwarded_allow_ips)
         # Backstop: no reserved reference reaches a container as text (embedded
         # refs, ${github.*}, a variable stored as a ref). Keys only: an
         # embedded-ref value may also carry a literal credential.
@@ -2603,7 +2700,7 @@ class ServiceController:
         )
 
     def mark_ai_gateway_down(self) -> None:
-        """The gateway listener failed to bind: gateway bindings wait, nothing launches."""
+        """The gateway listener failed to bind: bindings served through it wait."""
         self._ai_gateway_listening = False
 
     async def _mint_gateway_env(
@@ -2623,7 +2720,7 @@ class ServiceController:
             resolved_env.resolved_ai, ai_specs, self._queries, job.service_name, rotate=True
         )
         if filled is resolved_env.resolved_ai:
-            return env  # no gateway binding
+            return env  # nothing served through the gateway
         return {**env, **inject_env(filled)}
 
     async def _launch(self, job: Job) -> None:
@@ -2638,6 +2735,10 @@ class ServiceController:
         now = datetime.now(UTC)
         is_model = job.kind is JobKind.model and self._models is not None
         is_data = job.kind is JobKind.database and self._data is not None
+        # Before the env resolve: a refused row gets no audit, mint or resources.
+        if not (is_model or is_data) and (refusal := await self._foreign_image(job, cfg)):
+            await self._settle_launch_user_error(job, "foreign_image", refusal)
+            return
 
         # Hoisted above the env resolve (pure, side-effect-free) so
         # the resolver can seed the PORT default. An explicit config/secret PORT
@@ -2660,7 +2761,13 @@ class ServiceController:
             # Keyless here: the virtual key is minted (and the previous one revoked)
             # by _mint_gateway_env below, after GPUs and the host port are acquired.
             resolved_env = await self._resolve_launch_env(
-                job, cfg, container_port, ai_specs, db_specs, gateway_key=None
+                job,
+                cfg,
+                container_port,
+                ai_specs,
+                db_specs,
+                gateway_key=None,
+                mint_schedule_token=True,
             )
         except LaunchEnvNotReady as exc:
             if exc.kind == "binding":
@@ -2773,7 +2880,7 @@ class ServiceController:
             assert self._models is not None  # is_model implies a controller
             # The backend supplies the launch shape (image, OLLAMA_HOST env,
             # the system-owned /root/.ollama weights volume, container port) and
-            # the ModelController adds the bridge-gateway extra port bind. The
+            # the ModelController adds the bridge extra port bind (direct posture). The
             # backend-composed volume deliberately BYPASSES the Tier-B user-mount
             # allowlist — it is daemon-owned (under data_dir), never a user
             # supplied path; the user-mount path above stays fully enforced.
@@ -3026,11 +3133,12 @@ class ServiceController:
     async def _settle_launch_user_error(self, job: Job, reason: str, message: str) -> None:
         """Settle a service terminally on a deterministic launch-time user error.
 
-        Used for volume-spec violations (`volume_invalid`/`volume_conflict`):
-        a corrupted/forged or conflicting `volumes` blob is deterministic, so
-        the row is failed (never retry-looped). Releases any resources acquired
-        earlier this tick (GPUs + endpoint), mirrors the sandbox-denied settle
-        path, and stamps `last_deploy.reason` for `/diagnose`.
+        Used for volume-spec violations (`volume_invalid`/`volume_conflict`)
+        and `foreign_image`: each is deterministic, so the row is failed (never
+        retry-looped). Releases any resources acquired earlier this tick (GPUs +
+        endpoint), mirrors the sandbox-denied settle path, and stamps
+        `last_deploy.reason` for `/diagnose` on a row that has a `last_deploy`
+        (a `POST /services` row has none: its reason is in `error_message`).
         """
         await self._queries.release_gpus(job.id)
         await self._release_endpoint(job)
@@ -3057,8 +3165,8 @@ class ServiceController:
         self._emit_status_change(job.id, JobStatus.failed)
         await self._audit("service.failed", job)
         # `reason` is the caller's fixed token
-        # (volume_invalid/volume_conflict) — never `message`, which quotes the
-        # offending spec.
+        # (volume_invalid/volume_conflict/foreign_image) — never `message`,
+        # which quotes the offending spec or image.
         await record_job_event(
             self._events,
             "service.failed",
@@ -3067,6 +3175,26 @@ class ServiceController:
             data={"error_class": ErrorClass.user_error.value},
         )
         logger.warning("Service %s launch failed (%s): %s", job.service_name, reason, message)
+
+    async def _foreign_image(self, job: Job, cfg: dict) -> str | None:
+        """The refusal message when a non-admin row's image is another app's build.
+
+        Judged by the row's owner (`resolve_role`): a NULL-owner (legacy/local)
+        or admin-token row keeps today's freedom, so an admin's cross-app
+        debugging image still runs; a revoked or link token fails closed. The
+        string check runs first, so a healthy tick pays no token lookup.
+        """
+        image = cfg.get("image")
+        if not isinstance(image, str) or not foreign_app_image(
+            image, job.service_name or "", cfg.get("image_repo")
+        ):
+            return None
+        if await resolve_role(self._queries, job) == TokenRole.admin:
+            return None
+        return (
+            f"Image '{image}' is another app's build or an image id; "
+            "deploy your own source or ask an admin."
+        )
 
     def _build_command(
         self, job: Job, cfg: dict
@@ -3254,7 +3382,7 @@ class ServiceController:
                     streams=[LogStream.stdout],
                 )
                 seen = [r.message for r in rows]
-            self._spawn_log_task(job.id, job.container_id, since, seen)
+            self._spawn_log_task(job, job.container_id, since, seen)
 
         # Model re-adoption: a daemon reboot mid-weights-pull leaves a live
         # container with config['model_pulled'] unset — re-fire the idempotent
@@ -3624,7 +3752,7 @@ class ServiceController:
 
     def _spawn_log_task(
         self,
-        job_id: str,
+        job: Job,
         container_id: str,
         since: int | None = None,
         seen: list[str] | None = None,
@@ -3632,7 +3760,7 @@ class ServiceController:
         """Start (and track) a background log-collection task for a container."""
         if container_id in self._log_tasks:
             return
-        task = asyncio.create_task(self._collect_logs(job_id, container_id, since, seen))
+        task = asyncio.create_task(self._collect_logs(job, container_id, since, seen))
         self._log_tasks[container_id] = task
         task.add_done_callback(self._discard_log_task)
 
@@ -3653,12 +3781,19 @@ class ServiceController:
 
     async def _collect_logs(
         self,
-        job_id: str,
+        job: Job,
         container_id: str,
         since: int | None = None,
         seen: list[str] | None = None,
     ) -> None:
         """Background task to collect container logs into the database.
+
+        Every line goes through `_scrub_and_truncate` before it is matched or
+        stored, because any authenticated principal can read `job_logs`. When
+        the scrub set cannot be computed (incl. while a bound model, database
+        or AI gateway is not ready) the task stores nothing and ends; the next
+        health tick re-spawns it, warning once per job. Each flush keeps the
+        job's stdout to `[retention].job_log_max_lines` newest rows.
 
         Lines are written in batches of up to `_LOG_BATCH`, flushed after
         `_LOG_FLUSH_S` of quiet. A pending `anext` is awaited rather than
@@ -3676,6 +3811,20 @@ class ServiceController:
                 of `seen` ends skipping. Repeated lines can therefore cost
                 duplicates, never dropped lines.
         """
+        job_id = job.id
+        scrub = await self._scrub_values_for(job)
+        if scrub is None:
+            if job_id not in self._log_scrub_warned:
+                self._log_scrub_warned.add(job_id)
+                logger.warning(
+                    "Log stream of %s not collected: launch env unresolvable, cannot scrub "
+                    "(retrying each health tick)",
+                    job.service_name or job_id,
+                )
+            return
+        self._log_scrub_warned.discard(job_id)
+        rs = self._retention_settings
+        keep = rs.job_log_max_lines if rs is not None else None
         buf: list[str] = []
         pending = seen or []
         # Next `pending` index to match: -1 until aligned, None once done.
@@ -3683,7 +3832,7 @@ class ServiceController:
 
         async def flush() -> None:
             try:
-                await self._queries.append_logs(job_id, buf, LogStream.stdout)
+                await self._queries.append_logs(job_id, buf, LogStream.stdout, keep=keep)
             except sqlite3.IntegrityError:
                 logger.debug("append_logs skipped for vanished job %s", job_id)
             finally:
@@ -3699,7 +3848,8 @@ class ServiceController:
                     await flush()
                     continue
                 try:
-                    line = nxt.result()
+                    # Transformed before matching: stored `seen` rows are scrubbed too.
+                    line = _scrub_and_truncate([nxt.result()], scrub)[0]
                 except StopAsyncIteration:
                     break
                 # A line is a replay (dropped) iff it keeps `pos` alive.

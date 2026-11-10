@@ -38,11 +38,14 @@ ENTRY_DAEMON = HERE / "entry_nerditd.py"
 
 # --- data files (CLAUDE.md "Container images"/§1 of the P30 plan) -----------
 # The dashboard bundle (built, not committed — see .gitignore and the release
-# workflow's dashboard build step) and the embedded app-template catalog are
-# read at runtime through ``importlib.resources.files()``, so they must land
-# on disk inside ``_internal/nerdit/...`` — not merely inside the PYZ archive.
+# workflow's dashboard build step), the embedded app-template catalog, the
+# ROCm seccomp profile and the agent guides are read at runtime through
+# ``importlib.resources.files()``, so they must land on disk inside ``_internal/nerdit/...`` — not merely inside
+# the PYZ archive.
 DASHBOARD_DIST = SRC / "nerdit" / "daemon" / "web" / "dist"
 TEMPLATES_JSON = SRC / "nerdit" / "config" / "app_templates" / "builtin.json"
+ROCM_SECCOMP_JSON = SRC / "nerdit" / "core" / "runtime" / "seccomp" / "rocm.json"
+AGENT_GUIDES = SRC / "nerdit" / "mcp" / "guides"
 
 # Fail the build loudly (naming the file) rather than shipping a bundle whose
 # dashboard 503s or whose store is empty.
@@ -54,10 +57,15 @@ assert (DASHBOARD_DIST / "index.html").is_file(), (
     f"missing dashboard entry file: {DASHBOARD_DIST / 'index.html'}"
 )
 assert TEMPLATES_JSON.is_file(), f"missing app-template catalog: {TEMPLATES_JSON}"
+assert ROCM_SECCOMP_JSON.is_file(), f"missing ROCm seccomp profile: {ROCM_SECCOMP_JSON}"
+assert (AGENT_GUIDES / "index.md").is_file(), f"missing agent guides: {AGENT_GUIDES}"
 
 DATAS = [
     (str(DASHBOARD_DIST), "nerdit/daemon/web/dist"),
     (str(TEMPLATES_JSON), "nerdit/config/app_templates"),
+    (str(ROCM_SECCOMP_JSON), "nerdit/core/runtime/seccomp"),
+    # The agent guides, served by `/guides` and the MCP `get_guide` tool.
+    (str(AGENT_GUIDES / "*.md"), "nerdit/mcp/guides"),
 ]
 
 # ``nerdit``'s own dist-info: importlib.metadata is consulted by a few

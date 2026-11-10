@@ -22,9 +22,10 @@ from fastapi import FastAPI
 from nerdit import __version__
 from nerdit.config.defaults import DEFAULT_DB_NAME, DEFAULT_PROXY_RECONCILE_INTERVAL
 from nerdit.config.settings import (
-    DaemonSettings,
     NerditSettings,
-    ProxySettings,
+    apex_shadow_active,
+    exposed_without_token,
+    is_loopback_name,
     load_settings,
 )
 from nerdit.config.store import ConfigStore
@@ -44,6 +45,7 @@ from nerdit.core.proxy.domains import host_aliases, reserved_names
 from nerdit.core.runtime.docker import DockerRuntime
 from nerdit.core.runtime.protocol import ContainerRuntime
 from nerdit.core.runtime.stub import StubRuntime
+from nerdit.core.schedules import ScheduleRunner
 from nerdit.core.sweeper import ZombieSweeper
 from nerdit.core.volumes import dump_staging_root
 
@@ -70,7 +72,7 @@ from nerdit.daemon.bootstrap import (
 from nerdit.daemon.deploy_pipeline import redeploy_from_source
 from nerdit.daemon.service_purge import _sweep_data_tombstones
 
-# The four loop functions are lifespan's real call sites; the `_prune_*` trio
+# The loop functions are lifespan's real call sites; the `_prune_*` trio
 # and `_run_retention_sweep` exist here ONLY as re-exports, called as
 # `server_module.<name>` by the backup and retention suites.
 from nerdit.daemon.sweeps import (  # noqa: F401
@@ -81,6 +83,7 @@ from nerdit.daemon.sweeps import (  # noqa: F401
     _prune_volume_backups,
     _retention_sweep_loop,
     _run_retention_sweep,
+    _schedule_loop,
     _zombie_sweep_loop,
     retention_sweep_enabled,
 )
@@ -95,17 +98,21 @@ from nerdit.utils.certs import ca_fingerprint
 # `server_module._resolve_archive_dir` by tests/test_retention.py.
 from nerdit.utils.disk import resolve_archive_dir as _resolve_archive_dir  # noqa: F401
 from nerdit.utils.frozen import restore_host_loader_env
+from nerdit.utils.fs import private_dir
 from nerdit.utils.logging import setup_logging
+from nerdit.utils.net import dial_host, loopback_no_proxy
 
 logger = logging.getLogger(__name__)
-
-_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 ZOMBIE_SWEEP_INTERVAL_SECONDS = 300
 
 # Idempotency keys are retained ~24h (see `IDEMPOTENCY_TTL_HOURS`); the daemon
 # sweeps expired rows hourly so the table stays bounded.
 IDEMPOTENCY_SWEEP_INTERVAL_SECONDS = 3600
+
+# App schedules are judged per minute; two ticks a minute keep a due minute
+# from slipping past a slow tick (the CAS on last_fired_minute dedupes).
+SCHEDULE_TICK_SECONDS = 30
 
 # Hard bound on uvicorn's graceful shutdown. Without it uvicorn waits
 # for in-flight requests INDEFINITELY, which turned the `POST /daemon/restart`
@@ -168,48 +175,45 @@ def _acquire_restore_lock(data_dir: Path) -> int:
     return fd
 
 
-def _warn_if_unauthenticated_exposure(
-    daemon: DaemonSettings, proxy: ProxySettings | None = None
-) -> None:
-    """Log a warning when the daemon is exposed to the network without auth.
+def _check_unauthenticated_exposure(settings: NerditSettings) -> None:
+    """Refuse to boot a token-less daemon that clients off this machine can reach.
 
     With `auth_token` unset the middleware grants the local admin principal to
-    any request whose Host is a loopback name and refuses other Hosts with 421.
-    That stops browser (DNS-rebinding) traffic, not a direct client that sends
-    `Host: localhost`, so two exposures still warrant a warning:
+    any request whose Host is a loopback name. That stops browser
+    (DNS-rebinding) traffic, not a direct client that sends `Host: localhost`,
+    so two setups hand admin to the network without authentication:
 
-    * The daemon is bound to a non-loopback host — any network client can
-      reach it and forge a loopback Host.
-    * **The dashboard apex re-exposes the daemon.** With
-      `[proxy].dashboard_apex` on, the catch-all apex forwards `/api/*` from
-      Caddy's LAN-facing HTTPS listener to the daemon (`127.0.0.1:<port>`)
-      *even when the daemon itself is bound to loopback*. Apex requests carry
-      the LAN Host and are refused, but a client forging a loopback Host
-      still gets through. Warn on this combination regardless of `daemon.host`.
+    * the daemon is bound to a non-loopback host;
+    * the path-mode `[proxy].dashboard_apex` forwards `/api/*` from Caddy's
+      LAN-facing HTTPS listener to the daemon, even when it is bound to loopback.
+
+    `[daemon].allow_unauthenticated_exposure` downgrades the refusal to a
+    warning. `[link]` plays no part: tunnelled requests carry their own bearer.
+
+    Raises:
+        RuntimeError: Exposed without a token and without the escape hatch.
     """
-    if daemon.auth_token is None and daemon.host not in _LOOPBACK_HOSTS:
-        logger.warning(
-            "Daemon is bound to %s with no auth_token configured. "
-            "Non-loopback Host names are refused, but any network client "
-            "that sends Host: localhost gets admin without authentication. "
-            "Set auth_token in ~/.nerdit/config.toml or bind to 127.0.0.1.",
-            daemon.host,
+    if not exposed_without_token(settings):
+        return
+    host = settings.daemon.host
+    exposures = [] if is_loopback_name(host) else [f"[daemon].host = {host!r} is not loopback"]
+    if apex_shadow_active(settings):
+        exposures.append(
+            f"[proxy].dashboard_apex forwards /api/* from the :{settings.proxy.https_port} "
+            "HTTPS listener"
         )
-    apex_on = bool(
-        proxy is not None and proxy.enabled and proxy.dashboard_apex and proxy.mode == "path"
+    message = (
+        f"No [daemon].auth_token is set and {' and '.join(exposures)}: any network "
+        "client that sends Host: localhost gets admin without authentication. Mint a "
+        "token with 'nerdit init --auth-token-only', or bind [daemon].host to "
+        "127.0.0.1 and disable [proxy].dashboard_apex"
     )
-    if daemon.auth_token is None and apex_on:
-        logger.warning(
-            "[proxy] dashboard_apex is enabled with no auth_token configured: "
-            "the apex route forwards the daemon API (/api/*) from the proxy's "
-            "LAN-facing :%d HTTPS listener to the daemon (bound to %s), which "
-            "refuses non-loopback Host names with 421: the apex dashboard does "
-            "not work, yet a LAN client that sends Host: localhost still gets "
-            "admin without authentication. Set auth_token in ~/.nerdit/config.toml or "
-            "disable [proxy].dashboard_apex.",
-            proxy.https_port,  # type: ignore[union-attr]  # apex_on ⇒ proxy is not None
-            daemon.host,
+    if not settings.daemon.allow_unauthenticated_exposure:
+        raise RuntimeError(
+            f"Refusing to start. {message}, or set "
+            "[daemon].allow_unauthenticated_exposure = true to accept the risk."
         )
+    logger.warning("%s.", message)
 
 
 def _github_token_for_repo(app: FastAPI, slug: str) -> str | None:
@@ -230,9 +234,10 @@ async def lifespan(app: FastAPI):
     settings = load_settings()
 
     # Resolve the data dir BEFORE logging so `setup_logging` can target
-    # the rotating `<data_dir>/nerditd.log`.
+    # the rotating `<data_dir>/nerditd.log`, inside a private root. A refusal
+    # here comes before anything is opened.
     data_dir = Path(settings.data_dir).expanduser()
-    data_dir.mkdir(parents=True, exist_ok=True)
+    data_dir_mode = private_dir(data_dir, "[nerdit].data_dir")
     db_path = str(data_dir / DEFAULT_DB_NAME)
 
     # Bound `nerditd.boot.log` across restart self-execs (see helper),
@@ -249,6 +254,23 @@ async def lifespan(app: FastAPI):
         max_bytes=_retention.daemon_log_max_bytes if _retention is not None else 0,
         backup_count=_retention.daemon_log_backups if _retention is not None else 0,
     )
+    # Logged only now: before `setup_logging` the line reached stderr alone,
+    # which the boot-log truncation above then wiped.
+    if data_dir_mode is not None:
+        logger.warning("Tightened [nerdit].data_dir %s from %04o to 0700", data_dir, data_dir_mode)
+    # Before anything starts: a refusal raised after Caddy, the tunnel and the
+    # DB are up would skip the shutdown block below and leak them.
+    _check_unauthenticated_exposure(settings)
+    # Before any httpx client is built (each reads the proxy environment once)
+    # and before Caddy inherits the environment.
+    loopback_no_proxy(settings.models.bridge_bind_ip, dial_host(settings.daemon.host))
+
+    # Private before the restore lock below is taken, so a refusal leaks nothing.
+    upload_dir = Path(settings.daemon.upload_dir).expanduser()
+    if (upload_dir_mode := private_dir(upload_dir, "[daemon].upload_dir")) is not None:
+        logger.warning(
+            "Tightened [daemon].upload_dir %s from %04o to 0700", upload_dir, upload_dir_mode
+        )
 
     # Take and hold a shared flock on `.restore.lock` for the
     # daemon's whole life, BEFORE any DB open. An offline `nerdit restore`
@@ -258,14 +280,11 @@ async def lifespan(app: FastAPI):
     # boundary. Released at lifespan shutdown.
     app.state.restore_lock_fd = _acquire_restore_lock(data_dir)
 
-    # Upload directory
-    upload_dir = Path(settings.daemon.upload_dir).expanduser()
-    upload_dir.mkdir(parents=True, exist_ok=True)
-
     db = Database(db_path)
     await db.connect()
     await db.init_schema()
     queries = Queries(db)
+    queries.link_caps = (settings.link.max_gpus, settings.link.max_concurrent_jobs)
     # bootstrap.py: GPU discovery/feedback + mount-root normalization.
     gpu_backend, gpus, gpu_count = await discover_gpus(settings, queries)
     normalize_mount_roots(settings)
@@ -301,6 +320,8 @@ async def lifespan(app: FastAPI):
             # Scopes container ownership so co-located daemons sharing a Docker
             # host don't reap each other's containers in the zombie sweep.
             instance_id=settings.daemon.instance_id,
+            build_config_dir=Path(settings.data_dir).expanduser() / "build-docker-config",
+            rocm_seccomp_profile=settings.containers.rocm_seccomp_profile,
         )
     except Exception:
         logger.warning("Docker not available, using stub runtime")
@@ -351,13 +372,16 @@ async def lifespan(app: FastAPI):
     # build_controllers below and only started further down the lifespan.
     resolve_secret = build_edge_auth_resolver(secret_manager)
     proxy_manager.set_secret_resolver(resolve_secret)
+    config_store = ConfigStore(Path("~/.nerdit/config.toml").expanduser())
     (
         model_controller,
         data_controller,
         service_controller,
         workload_manager,
         event_recorder,
-    ) = build_controllers(settings, runtime, queries, event_bus, proxy_manager, secret_manager)
+    ) = build_controllers(
+        settings, runtime, queries, event_bus, proxy_manager, secret_manager, config_store
+    )
 
     # Cross-plane orphan-container sweep (services, models, databases).
     # Constructed AFTER build_controllers so the run-registry hook can be
@@ -423,6 +447,24 @@ async def lifespan(app: FastAPI):
     proxy_task = asyncio.create_task(
         _proxy_reconcile_loop(proxy_manager, DEFAULT_PROXY_RECONCILE_INTERVAL)
     )
+
+    # The AI gateway: a second listener on the models bridge. Bound BEFORE the
+    # first reconcile tick, so no app launches with the gateway URL before a
+    # failed bind has marked it down.
+    ai_gateway: GatewayServer | None = None
+    if settings.ai_gateway.enabled:
+        ai_gateway = GatewayServer(
+            Gateway(queries, secret_manager, settings.ai_gateway, httpx.AsyncClient()),
+            # Never all interfaces: the bridge bind IP (Linux), else loopback
+            # (Docker Desktop forwards host.docker.internal there).
+            settings.models.bridge_bind_ip or "127.0.0.1",
+            settings.ai_gateway.port,
+        )
+        if not await ai_gateway.start():
+            # Apps keep waiting on their gateway binding instead of launching
+            # against an unreachable OPENAI_BASE_URL; the routes report it too.
+            service_controller.mark_ai_gateway_down()
+    app.state.ai_gateway_listening = ai_gateway is not None and ai_gateway.listening
 
     # (C2) Restore any database data tombstone left by a crash between the
     # pre-delete rename-aside and the checked row delete — BEFORE the first
@@ -554,26 +596,21 @@ async def lifespan(app: FastAPI):
             _retention_sweep_loop(queries, retention_settings, Path(settings.data_dir).expanduser())
         )
 
-    # The AI gateway: a second listener on the models bridge, off by default.
-    ai_gateway: GatewayServer | None = None
-    if settings.ai_gateway.enabled:
-        ai_gateway = GatewayServer(
-            Gateway(queries, secret_manager, settings.ai_gateway, httpx.AsyncClient()),
-            # Never all interfaces: the bridge bind IP (Linux), else loopback
-            # (Docker Desktop forwards host.docker.internal there).
-            settings.models.bridge_bind_ip or "127.0.0.1",
-            settings.ai_gateway.port,
-        )
-        if not await ai_gateway.start():
-            # Apps keep waiting on their gateway binding instead of launching
-            # against an unreachable OPENAI_BASE_URL; the routes report it too.
-            service_controller.mark_ai_gateway_down()
-    app.state.ai_gateway_listening = ai_gateway is not None and ai_gateway.listening
+    # App schedules: the first tick is the catch-up pass (at most one missed
+    # run per schedule, under 24 h old). Calls nothing until a service runs.
+    schedule_runner = ScheduleRunner(
+        queries,
+        secret_manager,
+        cutover_active=service_controller.has_active_cutover,
+        container_status=runtime.status,
+    )
+    schedule_task = asyncio.create_task(_schedule_loop(schedule_runner, SCHEDULE_TICK_SECONDS))
 
     # Store in app state
+    app.state.schedule_runner = schedule_runner
     app.state.db = db
     app.state.queries = queries
-    app.state.config_store = ConfigStore(Path("~/.nerdit/config.toml").expanduser())
+    app.state.config_store = config_store
     app.state.workload_manager = workload_manager
     app.state.runtime = runtime
     app.state.monitor = monitor
@@ -639,7 +676,6 @@ async def lifespan(app: FastAPI):
         await mcp_session_cm.__aenter__()
 
     try:
-        _warn_if_unauthenticated_exposure(settings.daemon, settings.proxy)
         logger.info("nerditd started on %s:%d", settings.daemon.host, settings.daemon.port)
 
         # Durable bookend. A consumer resuming from a cursor uses the
@@ -668,6 +704,10 @@ async def lifespan(app: FastAPI):
     if retention_task is not None:
         retention_task.cancel()
     proxy_task.cancel()
+    schedule_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await schedule_task
+    await schedule_runner.aclose()
     with contextlib.suppress(asyncio.CancelledError):
         await zombie_task
     with contextlib.suppress(asyncio.CancelledError):

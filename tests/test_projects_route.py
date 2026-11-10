@@ -534,6 +534,22 @@ async def test_delete_audit_row_names_what_went_when_the_request_ends_early(env)
     )
 
 
+async def test_delete_cascade_keeps_a_services_name_while_its_data_survives(env, tmp_path):
+    """F112: the default purge leaves the data dir, so the name stays its owner's."""
+    env.app.state.settings.data_dir = str(tmp_path)
+    await _create(env, "asso")
+    assert (await _svc(env, "asso", A_RAW)).status_code == 201
+    (tmp_path / "services" / "asso" / "vol").mkdir(parents=True)
+    resp = await env.client.delete("/projects/asso", headers=_auth(A_RAW))
+    assert resp.status_code == 200, resp.text
+    assert await env.queries.get_project_by_name("asso") is None
+    assert (await env.queries.get_secret_claim("asso")).token_id == "tok-a"
+    resp = await _svc(env, "asso", B_RAW)
+    assert resp.status_code == 409 and resp.json()["code"] == "service.name_claimed"
+    _no_foreign_ids(resp)
+    assert (await _svc(env, "asso", A_RAW)).status_code == 201
+
+
 async def test_delete_validates_purge_before_touching_anything(env):
     await _create(env, "asso")
     resp = await env.client.delete("/projects/asso?purge=bogus", headers=_auth(A_RAW))
@@ -562,7 +578,10 @@ async def test_project_logs_and_diagnose_resolve_membership_and_preserve_ownersh
     project = (await _create(env, "asso")).json()["id"]
     job = (await _svc(env, "asso", A_RAW)).json()["id"]
     await env.queries.append_log(job, "project log", LogStream.stdout)
-    await _svc(env, "api--asso", B_RAW)  # a legacy literal label, NOT a member of asso
+    refused = await _svc(env, "api--asso", B_RAW)  # F75: no NEW non-admin `--` legacy name
+    assert refused.status_code == 422 and refused.json()["code"] == "service.name_composed"
+    planted = await _svc(env, "api--asso", LEGACY)  # a legacy literal label, NOT a member of asso
+    assert planted.status_code == 201, planted.text
     logs = await env.client.get(
         f"/projects/{project}/services/web/logs?tail=1", headers=_auth(A_RAW)
     )

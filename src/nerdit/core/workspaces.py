@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import weakref
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -76,10 +77,11 @@ _SECRET_HINT = (
     "conversation in plaintext."
 )
 
-#: Per-workspace zip/write serialization. Daemon-lifetime, keyed by
-#: an already-validated name; `setdefault` is safe because there is no await
-#: between the lookup and the insert.
-_WORKSPACE_LOCKS: dict[str, asyncio.Lock] = {}
+#: Per-workspace zip/write serialization, keyed by an already-validated name.
+#: Weak (F82): read routes take the lock for any well-formed name before a 404,
+#: so a strong registry grew without bound. A holder or waiter keeps its lock
+#: alive; an idle one is collected.
+_WORKSPACE_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
 
 class WorkspaceError(Exception):
@@ -865,9 +867,14 @@ def copy_workspace(tree: Path, dest: Path) -> None:
 
     Destinations are `dest / relative_to(tree)` of regular non-symlink files,
     so containment holds by construction. The caller owns removing *dest* on
-    failure.
+    failure. *dest* is created 0700, after the empty-tree check, so other local
+    users cannot traverse into the copied sources whatever `upload_dir` allows;
+    a missing parent (an `upload_dir` removed at runtime) is created 0700 too.
     """
-    for path, rel in _deployable_files(tree):
+    files = _deployable_files(tree)
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dest.mkdir(mode=0o700)
+    for path, rel in files:
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
@@ -877,10 +884,11 @@ def copy_workspace(tree: Path, dest: Path) -> None:
 
 
 def workspace_lock(name: str) -> asyncio.Lock:
-    """Return the daemon-lifetime lock for *name*.
+    """Return the lock for *name*, shared while any caller still references it.
 
     Callers must have validated *name* first — this is a bare dict key, not a
-    path. `setdefault` is race-free here: there is no await between the lookup
+    path — and must keep the returned lock referenced while they hold or wait
+    on it. `setdefault` is race-free here: there is no await between the lookup
     and the insert, so one asyncio tick can only ever create one lock per name.
     """
     return _WORKSPACE_LOCKS.setdefault(name, asyncio.Lock())

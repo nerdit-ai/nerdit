@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nerdit"
-version = "0.9.2"
+version = "0.10.0"
 description = "The local AI PaaS — deploy and operate apps on your own hardware, with first-class local AI"
 readme = "README.md"
 license = "Apache-2.0"
@@ -224,7 +224,7 @@ extend-immutable-calls = [
 "src/nerdit/daemon/routes/projects.py" = ["PLR0913"] # idiom — `apply_project`'s 7 FastAPI params (path + the multipart archive-or-git source + `dry_run`), the `deploy()` precedent — re-open if the source ever becomes one body model
 "src/nerdit/db/queries/_base.py" = ["SIM105"] # idiom — the ``@_serialized`` decorator's own poisoned-transaction rollback is a deliberate try/except-pass (BaseException, not a single-exception suppress: a rollback failure must never mask the original exception) — re-open if a later change reduces this below threshold
 "src/nerdit/db/queries/gpus.py" = ["SIM105"] # idiom — allocate_gpus/release_gpus each carry one deliberate BEGIN-IMMEDIATE rollback try/except-pass — re-open if a later change reduces this below threshold
-"src/nerdit/db/queries/audit.py" = ["PLR0913"] # idiom — insert_audit_log's wide keyword-only signature (10 fields, one per audit_log column) — re-open if a later change reduces this below threshold
+"src/nerdit/db/queries/audit.py" = ["PLR0913"] # idiom — insert_audit_log's wide keyword-only signature (12 fields, one per audit_log column) — re-open if a later change reduces this below threshold
 "src/nerdit/db/queries/events.py" = ["PLR0913"] # idiom — insert_event's wide keyword-only signature: one keyword per `events` column, the same shape as insert_audit_log above; the 7th is the writer-minted `ts`, which exists so one event's live frame and its own replay describe the same instant — re-open if a later change reduces this below threshold
 "src/nerdit/db/queries/idempotency.py" = ["SIM105"] # idiom — insert_idempotency_inprogress's BEGIN-IMMEDIATE rollback try/except-pass — re-open if a later change reduces this below threshold
 "src/nerdit/db/queries/workloads.py" = ["PLR0913", "SIM105"] # idiom — update_job_status's wide signature (8 fields, one per updatable column) and reserve_service_for_token's BEGIN-IMMEDIATE rollback try/except-pass — re-open if a later change reduces either below threshold

@@ -87,8 +87,9 @@ export function Login() {
       <div className="w-full max-w-sm">
         <h1 className="text-20 font-semibold tracking-tight text-foreground">Nerdit</h1>
         <p className="mt-1 text-14 text-muted-foreground">
-          Sign in with the token this daemon printed. From a shell on the machine:{" "}
-          <Mono>nerdit token</Mono>
+          Sign in with an admin token. From a shell on the machine:{" "}
+          <Mono>nerdit token create &lt;your-name&gt; --role admin --expires-in 12h</Mono>. The root
+          token from <Mono>nerdit token</Mono> also works but never expires.
         </p>
 
         <form className="mt-6 space-y-4" onSubmit={onSubmit}>
@@ -107,7 +108,7 @@ export function Login() {
           </Field>
 
           <Checkbox
-            label="Remember on this device"
+            label="Remember on this device (kept in this browser until you sign out)"
             checked={remember}
             onChange={(event) => setRemember(event.target.checked)}
           />

@@ -18,6 +18,7 @@ with ``-k`` and report which ran.
 from __future__ import annotations
 
 import json
+import socket
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -37,6 +38,7 @@ from nerdit.daemon.idempotency import IdempotencyMiddleware  # noqa: E402
 from nerdit.daemon.middleware import ScopedTokenAuthMiddleware  # noqa: E402
 from nerdit.daemon.server import _McpMount  # noqa: E402
 from nerdit.db.models import TokenRole  # noqa: E402
+from nerdit.utils.net import dial_host  # noqa: E402
 
 # httpx's TestClient sends this Host by default; drive with a loopback base_url
 # instead so the guard's Host allowlist (localhost/127.0.0.1) passes.
@@ -214,22 +216,49 @@ def test_request_client_pins_loopback_with_context_token():
     assert client._headers.get("Authorization") == "Bearer alice-token"
 
 
-@pytest.mark.parametrize(
-    "daemon_host, expected",
-    [
-        ("127.0.0.1", "127.0.0.1"),  # loopback default
-        ("0.0.0.0", "127.0.0.1"),  # wildcard covers loopback
-        ("::", "127.0.0.1"),  # v6 wildcard
-        ("[::]", "127.0.0.1"),  # bracketed v6 wildcard: same value
-        ("", "127.0.0.1"),  # empty == wildcard
-        ("192.168.1.50", "192.168.1.50"),  # specific interface: sole listener
-        ("localhost", "localhost"),  # loopback name kept
-        ("::1", "::1"),  # v6 loopback literal is a specific bind
-        ("[::1]", "::1"),  # ...and brackets are not part of the host
-    ],
-)
-def test_inner_hop_host_resolution(daemon_host, expected):
-    assert mcp_transport._inner_hop_host(daemon_host) == expected
+def test_build_http_app_pins_a_hostname_bind_to_its_address(monkeypatch):
+    """F22: the inner hop never dials by name, where a LAN spoof could answer."""
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.50", 0))],
+    )
+
+    class _AnyBind:
+        """A probe socket that binds every address, standing in for a local NIC."""
+
+        def __init__(self, *a, **kw) -> None:  # noqa: ANN002, ANN003
+            pass
+
+        def __enter__(self):  # noqa: ANN204
+            return self
+
+        def __exit__(self, *exc) -> None:  # noqa: ANN002
+            pass
+
+        def bind(self, addr) -> None:  # noqa: ANN001
+            pass
+
+    monkeypatch.setattr(socket, "socket", _AnyBind)
+    settings = NerditSettings()
+    settings.daemon.host = "nerdit-bind.test"
+    mcp_server.build_http_app(settings)
+    assert mcp_transport._HTTP_HOST == "192.168.1.50"
+
+
+def test_request_client_ignores_environment_proxies(monkeypatch):
+    """F20: the caller's bearer never reaches an environment proxy, even on a LAN bind."""
+    monkeypatch.setenv("ALL_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    mcp_transport._HTTP_MODE = True
+    mcp_transport._HTTP_HOST = "192.168.1.50"
+    tok = mcp_transport._REQUEST_TOKEN.set("alice-token")
+    try:
+        client = mcp_transport._request_client()
+    finally:
+        mcp_transport._REQUEST_TOKEN.reset(tok)
+    assert client._client()._mounts == {}
 
 
 def test_request_client_brackets_an_ipv6_inner_hop():
@@ -237,10 +266,7 @@ def test_request_client_brackets_an_ipv6_inner_hop():
     # the MCP error mapper and surface raw on every tool call.
     mcp_transport._HTTP_MODE = True
     mcp_transport._HTTP_PORT = 9321
-    # Unbracketed on purpose: `_inner_hop_host` strips brackets, so this is the
-    # value it really hands the client, and it is the one the old
-    # `f"http://{host}:{port}"` turned into the invalid `http://::1:9321`.
-    mcp_transport._HTTP_HOST = mcp_transport._inner_hop_host("::1")
+    mcp_transport._HTTP_HOST = dial_host("::1")
     tok = mcp_transport._REQUEST_TOKEN.set("alice-token")
     try:
         client = mcp_transport._request_client()
@@ -298,13 +324,35 @@ async def test_transport_guard_sets_and_resets_contextvar():
 
     guard = mcp_transport._TransportGuard(_inner, allowed_hostnames=frozenset({"localhost"}))
     scope = _http_scope(
+        headers={"host": "localhost:9321", "authorization": "Bearer header-token"},
+        content_length=0,
+    )
+    # F19: the bearer is the one the auth middleware authenticated, never the header.
+    scope["state"] = {"bearer": "bob-token"}
+    status, _ = await _drive_guard(guard, scope)
+    assert status == 200
+    assert seen["token"] == "bob-token"
+    assert mcp_transport._REQUEST_TOKEN.get() is None
+
+
+@pytest.mark.asyncio
+async def test_transport_guard_binds_no_header_bearer_without_state():
+    """F19: no middleware-stored bearer → nothing bound → the tool call fails closed."""
+    seen: dict = {}
+
+    async def _inner(scope, receive, send):
+        seen["token"] = mcp_transport._REQUEST_TOKEN.get()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    guard = mcp_transport._TransportGuard(_inner, allowed_hostnames=frozenset({"localhost"}))
+    scope = _http_scope(
         headers={"host": "localhost:9321", "authorization": "Bearer bob-token"},
         content_length=0,
     )
     status, _ = await _drive_guard(guard, scope)
     assert status == 200
-    assert seen["token"] == "bob-token"
-    assert mcp_transport._REQUEST_TOKEN.get() is None
+    assert seen["token"] is None
 
 
 @pytest.mark.asyncio
@@ -578,8 +626,27 @@ def test_readonly_tools_list_succeeds():
     # list_database_dumps; (P40b) 49 → 53 with the project quartet; (P40c)
     # 53 → 55 with set_variable/resolve_variables; (P40d) 55 → 57 with
     # write_project_files/apply_project; ... the webhook trio takes it to 67;
+    # the schedule five to 72; list/set_ai_budget to 74; list_guides/get_guide to 76;
     # the authoritative ledger pin lives in tests/test_mcp.py.
-    assert len(tools) == 67
+    assert len(tools) == 76
+
+
+def test_initialize_over_http_carries_the_stdio_instructions():
+    """The agent-guide pointer reaches an HTTP client exactly as it does stdio."""
+    app = _build_app(_settings(), _queries({"ro-token": TokenRole.readonly}))
+    params = {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {},
+        "clientInfo": {"name": "test", "version": "0"},
+    }
+    with _client(app) as c:
+        r = c.post(
+            "/api/mcp",
+            json=_rpc("initialize", **params),
+            headers={**_MCP_HEADERS, "Authorization": "Bearer ro-token"},
+        )
+    assert r.status_code == 200
+    assert _sse_result(r)["result"]["instructions"] == mcp_server.INSTRUCTIONS
 
 
 def test_readonly_write_tool_gets_inner_403(monkeypatch):
@@ -601,6 +668,65 @@ def test_readonly_write_tool_gets_inner_403(monkeypatch):
     assert r.status_code == 200
     # The write refusal on the inner loopback hop surfaces as the tool result.
     assert "forbidden" in r.text
+
+
+def _recording_inner_hop(monkeypatch, app) -> list[str]:
+    """Record the token each inner-hop `NerditClient` is built with."""
+    seen: list[str] = []
+    real_client_cls = mcp_transport.NerditClient
+
+    class _Recording(real_client_cls):
+        def __init__(self, *args, **kwargs):
+            seen.append(kwargs["token"])
+            kwargs.setdefault("transport", httpx.ASGITransport(app=app))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(mcp_transport, "NerditClient", _Recording)
+    return seen
+
+
+def test_duplicate_authorization_refused_on_mcp(monkeypatch):
+    """F19: two bearers are refused before any lookup, and no tool runs."""
+    q = _queries({"ro-token": TokenRole.readonly})
+    app = _build_app(_settings(), q)
+    seen = _recording_inner_hop(monkeypatch, app)
+    with _client(app) as c:
+        refused = c.post(
+            "/api/mcp",
+            json=_rpc("tools/call", name="list_services", arguments={}),
+            headers=[
+                *_MCP_HEADERS.items(),
+                ("Authorization", "Bearer ro-token"),
+                ("Authorization", "Bearer test-token"),
+            ],
+        )
+    assert refused.status_code == 400
+    body = refused.json()
+    assert body["code"] == "auth.duplicate_authorization"
+    assert body["hint"] == "Send exactly one Authorization header."
+    assert "ro-token" not in refused.text and "test-token" not in refused.text
+    q.get_api_token_by_hash.assert_not_called()
+    assert seen == []
+
+
+@pytest.mark.parametrize("bearer", ["ro-token", "test-token"], ids=["scoped", "legacy"])
+def test_auth_branch_stores_bearer_for_inner_hop(monkeypatch, bearer):
+    """F19: the scoped and legacy branches put their bearer on `request.state`.
+
+    The guard's refusal to re-parse the header is pinned by the
+    `_TransportGuard` unit tests above, not here.
+    """
+    q = _queries({"ro-token": TokenRole.readonly})
+    app = _build_app(_settings(), q)
+    seen = _recording_inner_hop(monkeypatch, app)
+    with _client(app) as c:
+        ok = c.post(
+            "/api/mcp",
+            json=_rpc("tools/call", name="list_services", arguments={}),
+            headers={**_MCP_HEADERS, "Authorization": f"Bearer {bearer}"},
+        )
+    assert ok.status_code == 200
+    assert seen == [bearer]
 
 
 # --- full-stack: sibling gate, path spellings ---------------------------------
@@ -625,13 +751,13 @@ def test_bare_and_slash_paths_both_served():
     # _McpMount serves both directly — no 307 to the slash form, no 404.
     for r in (r_bare, r_slash):
         assert r.status_code == 200
-        assert len(_sse_result(r)["result"]["tools"]) == 67
+        assert len(_sse_result(r)["result"]["tools"]) == 76
 
 
 # --- full-stack: audit + idempotency exemptions -------------------------------
 
 
-def test_audit_excluded_but_denials_recorded():
+def test_audit_excluded_and_unattributed_denials_not_persisted():
     # A successful framing POST leaves no audit row for the mount path.
     ok_q = _queries({"ro-token": TokenRole.readonly})
     app_ok = _build_app(_settings(), ok_q)
@@ -643,15 +769,12 @@ def test_audit_excluded_but_denials_recorded():
         )
     ok_q.insert_audit_log.assert_not_called()
 
-    # An unauthenticated POST still leaves a denied row (action ``auth.denied``).
+    # An unauthenticated POST is refused without a row (F9/F70: bus only).
     deny_q = _queries()
     app_deny = _build_app(_settings(), deny_q)
     with _client(app_deny) as c:
-        c.post("/api/mcp", json=_rpc("tools/list"), headers=_MCP_HEADERS)
-    deny_q.insert_audit_log.assert_called_once()
-    kwargs = deny_q.insert_audit_log.call_args.kwargs
-    assert kwargs["result"] == "denied"
-    assert kwargs["action"] == "auth.denied"
+        assert c.post("/api/mcp", json=_rpc("tools/list"), headers=_MCP_HEADERS).status_code == 401
+    deny_q.insert_audit_log.assert_not_called()
 
 
 def test_idempotency_key_ignored_on_mcp_path():
@@ -876,6 +999,50 @@ async def test_transport_guard_captures_and_resets_the_role():
     assert status == 200
     assert seen["role"] == "readonly"
     assert mcp_transport._REQUEST_ROLE.get() is None
+
+
+@pytest.mark.parametrize(
+    ("token_id", "expected"),
+    [
+        ("link:node-1", {"x-nerdit-actor": "ana@example.com", "x-nerdit-actor-role": "admin"}),
+        ("tok-sub", {}),
+        (None, {}),
+    ],
+)
+async def test_inner_hop_resends_the_actor_of_a_link_principal_only(token_id, expected):
+    seen: dict = {}
+
+    async def _inner(scope, receive, send):
+        headers = mcp_transport._request_client()._headers
+        seen.update({k: v for k, v in headers.items() if k.startswith("x-nerdit-actor")})
+        seen["auth"] = headers["Authorization"]
+        seen["source"] = headers.get("X-Forwarded-For")
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    guard = mcp_transport._TransportGuard(_inner, allowed_hostnames=frozenset({"localhost"}))
+    scope = _http_scope(
+        headers={
+            "host": "localhost:9321",
+            "authorization": "Bearer cap",
+            "x-nerdit-actor": "ana@example.com",
+            "x-nerdit-actor-role": "admin",
+            "x-nerdit-actor-assertion": "reserved",
+        },
+        content_length=0,
+    )
+    scope["state"] = {
+        "principal": SimpleNamespace(token_id=token_id, role=TokenRole.submitter),
+        "bearer": "cap",
+    }
+    scope["client"] = ("203.0.113.7", 50000)
+    status, _ = await _drive_guard(guard, scope)
+    assert status == 200
+    assert seen.pop("auth") == "Bearer cap"
+    # F69: the loopback hop is charged to the caller's address, never to loopback.
+    assert seen.pop("source") == "203.0.113.7"
+    assert seen == expected
+    assert mcp_transport._REQUEST_ACTOR.get() is None
 
 
 async def test_stdio_mode_keeps_path_deploy_and_needs_no_role():

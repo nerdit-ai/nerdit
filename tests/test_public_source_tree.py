@@ -5,6 +5,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 
 def test_public_source_keeps_tests_and_excludes_website_docs(tmp_path):
     source = Path(__file__).resolve().parents[1]
@@ -99,3 +101,23 @@ def test_public_source_keeps_tests_and_excludes_website_docs(tmp_path):
     assert result.returncode != 0
     assert "forbidden private reference" in result.stderr
     assert not rejected.exists()
+
+
+def test_this_checkout_assembles(tmp_path):
+    """The release's own gate, run on this checkout's committed HEAD.
+
+    A private reference in a file that ships otherwise surfaces only when a
+    release is cut. Uncommitted changes are not read.
+    """
+    source = Path(__file__).resolve().parents[1]
+    if not (source / "packaging/public").is_dir() or not (source / ".git").exists():
+        pytest.skip("needs the source checkout and its git history")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    result = subprocess.run(
+        ["bash", "scripts/publish_public.sh", "--out", str(tmp_path / "public")],
+        cwd=source,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr

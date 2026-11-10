@@ -13,12 +13,22 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from nerdit.core.hooks import DELIVERY_HEADER, HOOK_HEADER, RECEIVED_AT_HEADER
+from nerdit.core.schedules import RUN_HEADER, SCHEDULE_HEADER, TOKEN_HEADER
 
 from .edgeauth import EdgeAuthMaterial, auth_fingerprint
 
-#: Hook carriers only the mux asserts (after `HookGate.admit`). Every app route
-#: deletes them, so a direct LAN or custom-domain request never forges them.
-HOOK_CARRIERS = [HOOK_HEADER, DELIVERY_HEADER, RECEIVED_AT_HEADER]
+#: Hook carriers only the mux asserts (after `HookGate.admit`), and the schedule
+#: carriers only the daemon's own loopback call sets. Every app route deletes
+#: them, so a direct LAN or custom-domain request never forges them; a route
+#: missing one is rewritten at the next reconcile.
+HOOK_CARRIERS = [
+    HOOK_HEADER,
+    DELIVERY_HEADER,
+    RECEIVED_AT_HEADER,
+    SCHEDULE_HEADER,
+    RUN_HEADER,
+    TOKEN_HEADER,
+]
 
 # Caddy route objects we own carry this `@id` prefix so reconcile can tell
 # nerdit-managed routes apart from anything an operator added by hand.

@@ -23,11 +23,10 @@ from nerdit.core.jobconfig import parse_job_config
 from nerdit.db.enums import JobKind, JobStatus
 from nerdit.db.queries import Queries
 
-# Placeholder API key injected for locally served models (Decision #1): nothing
-# validates bearer tokens on model endpoints today, so minting real api_tokens
-# rows would add no security value. If this ever flips to real minted tokens,
-# the same change MUST add the action to NO_BODY_CACHE_ACTIONS
-# (daemon/idempotency.py) so idempotent replays never re-serve a plaintext key.
+# Placeholder key of the legacy direct posture (`[models].direct_bridge_access`
+# or the gateway off): the app calls the model's own port, which validates no
+# bearer token. With the gateway on, ollama bindings get a minted virtual key
+# instead; it only ever reaches the container env, never a REST body.
 LOCAL_MODEL_API_KEY = "nerdit-local"
 
 
@@ -50,6 +49,7 @@ async def resolve_binding(  # noqa: PLR0913 - launch inputs + keyword-only gatew
     *,
     gateway: AiGatewaySettings | None = None,
     gateway_listening: bool = True,
+    direct_models: bool = False,
 ) -> ResolvedBinding:
     """Resolve one persisted `config['ai'][name]` spec dict to concrete values.
 
@@ -59,8 +59,10 @@ async def resolve_binding(  # noqa: PLR0913 - launch inputs + keyword-only gatew
     for `${secrets.shared.KEY}` refs. *bridge_host* is the docker bridge
     gateway IP local model endpoints are reachable on from app containers.
     *gateway* is the `[ai_gateway]` section (`None` reads as disabled). A
-    `gateway` binding comes back with an empty `api_key`: only
-    `resolve_bindings` mints virtual keys.
+    `gateway` binding, and an `ollama` one served through the gateway, comes
+    back with an empty `api_key`: only `mint_gateway_key` mints virtual keys.
+    *direct_models* (the model controller's `publish_on_bridge`) keeps `ollama`
+    bindings on the model's own bridge port.
     """
     try:
         cfg = AiBindingConfig(**spec)
@@ -75,7 +77,22 @@ async def resolve_binding(  # noqa: PLR0913 - launch inputs + keyword-only gatew
         return _resolve_api(name, cfg, secrets, shared_env or {})
     if cfg.provider == "gateway":
         return await _resolve_gateway(name, cfg, queries, gateway, bridge_host, gateway_listening)
-    return await _resolve_ollama(name, cfg, queries, bridge_host)
+    return await _resolve_ollama(
+        name,
+        cfg,
+        queries,
+        bridge_host,
+        gateway=None if direct_models else gateway,
+        gateway_listening=gateway_listening,
+    )
+
+
+def _gateway_down(name: str) -> BindingNotReady:
+    """The wait of a binding served through a gateway whose listener failed to bind."""
+    return BindingNotReady(
+        f"[ai.{name}] uses the AI gateway, which failed to start on this machine "
+        f"(its port may be in use) — see the daemon log, then restart the daemon"
+    )
 
 
 async def _resolve_gateway(
@@ -97,10 +114,7 @@ async def _resolve_gateway(
             f"enable [ai_gateway] in config.toml and restart the daemon"
         )
     if not listening:
-        raise BindingNotReady(
-            f"[ai.{name}] uses the AI gateway, which failed to start on this machine "
-            f"(its port may be in use) — see the daemon log, then restart the daemon"
-        )
+        raise _gateway_down(name)
     if await queries.get_ai_route(cfg.model) is None:
         raise BindingNotReady(
             f"[ai.{name}] model alias '{cfg.model}' is not defined on this machine — "
@@ -130,13 +144,29 @@ def _resolve_api(
 
 
 async def _resolve_ollama(
-    name: str, cfg: AiBindingConfig, queries: Queries, bridge_host: str
+    name: str,
+    cfg: AiBindingConfig,
+    queries: Queries,
+    bridge_host: str,
+    *,
+    gateway: AiGatewaySettings | None = None,
+    gateway_listening: bool = True,
 ) -> ResolvedBinding:
     """`provider='ollama'`: strict readiness — RUNNING + `model_pulled` + endpoint.
 
     Decision #5: `degraded`/`restarting` are NOT ready; the app waits for a
     healthy served model rather than launching against a flapping endpoint.
+    With *gateway* on, the app gets the gateway URL (keyless until
+    `mint_gateway_key`), never the model port; `gateway=None` is the direct
+    posture: the model's own port on *bridge_host* and the placeholder key
+    (the gateway's own loopback upstream call relies on it).
     """
+    if gateway is not None and not gateway.enabled:
+        gateway = None  # off reads as the direct posture
+    # A dead listener needs a restart, so it is reported before any wait that
+    # resolves itself; never a silent fallback to the (unpublished) model port.
+    if gateway is not None and not gateway_listening:
+        raise _gateway_down(name)
     # Resolve by the served model ref, not the derived name: a model served
     # under a `--name` override still satisfies the binding (its row's
     # `service_name` differs from `sanitize_model_name(cfg.model)`).
@@ -163,6 +193,10 @@ async def _resolve_ollama(
     )
     if endpoint is None:
         raise BindingNotReady(f"[ai.{name}] model '{cfg.model}' has no live endpoint yet — waiting")
+    if gateway is not None:
+        return ResolvedBinding(
+            base_url=f"http://{bridge_host}:{gateway.port}/v1", api_key="", model=cfg.model
+        )
     return ResolvedBinding(
         # Invariant #1: the OpenAI-compatible /v1 base, on the bridge gateway
         # so it is reachable from inside the app container (never the LAN).
@@ -181,14 +215,16 @@ async def resolve_bindings(  # noqa: PLR0913 - launch inputs + keyword-only gate
     *,
     gateway: AiGatewaySettings | None = None,
     gateway_listening: bool = True,
+    direct_models: bool = False,
 ) -> dict[str, ResolvedBinding]:
     """Resolve every binding in a persisted `config['ai']` table.
 
     All-or-nothing: the first `BindingNotReady` propagates, so an app is
     never launched with a partially wired AI env. Names are iterated sorted for
     a deterministic first error message (log dedupe keys on the message).
-    *gateway* is the `[ai_gateway]` section; `gateway` bindings come back
-    keyless — `mint_gateway_key` fills them once the whole launch env resolved.
+    *gateway* is the `[ai_gateway]` section; bindings served through it come
+    back keyless — `mint_gateway_key` fills them once the whole launch env
+    resolved.
     """
     resolved: dict[str, ResolvedBinding] = {}
     for name in sorted(specs):
@@ -202,6 +238,7 @@ async def resolve_bindings(  # noqa: PLR0913 - launch inputs + keyword-only gate
             shared_env=shared_env,
             gateway=gateway,
             gateway_listening=gateway_listening,
+            direct_models=direct_models,
         )
     return resolved
 
@@ -214,7 +251,10 @@ async def mint_gateway_key(
     *,
     rotate: bool,
 ) -> dict[str, ResolvedBinding]:
-    """Fill every `gateway` binding with one freshly minted virtual key for the service.
+    """Fill every binding served through the gateway with one fresh virtual key.
+
+    That is every `gateway` binding and every keyless `ollama` one (a direct
+    `ollama` binding keeps its placeholder key and mints nothing).
 
     Called once the whole launch env resolved, so a binding wait never mints
     (nor rotates) a key. *rotate* revokes the service's other keys: set by a
@@ -226,14 +266,33 @@ async def mint_gateway_key(
     names = [
         name
         for name, spec in specs.items()
-        if isinstance(spec, dict) and spec.get("provider") == "gateway" and name in resolved
+        if isinstance(spec, dict)
+        and spec.get("provider") in ("gateway", "ollama")
+        and name in resolved
+        and not resolved[name].api_key
     ]
     if not names:
         return resolved
-    key = await mint_key(queries, service_name, revoke_others=rotate)
+    key = await mint_key(
+        queries, service_name, revoke_others=rotate, models=declared_ollama_models(specs)
+    )
     return {
         name: replace(binding, api_key=key) if name in names else binding
         for name, binding in resolved.items()
+    }
+
+
+def declared_ollama_models(specs: object) -> dict[str, str]:
+    """The `[ai.*] provider = "ollama"` model refs of a config, as `{ref: binding name}`."""
+    if not isinstance(specs, dict):
+        return {}
+    return {
+        spec["model"]: name
+        for name, spec in specs.items()
+        if isinstance(spec, dict)
+        and spec.get("provider") == "ollama"
+        and isinstance(spec.get("model"), str)
+        and spec["model"]
     }
 
 

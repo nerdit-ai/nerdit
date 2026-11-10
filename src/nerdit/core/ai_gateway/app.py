@@ -20,22 +20,25 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
-from nerdit.core.ai_gateway.proxy import Gateway, authenticate, error, forward
+from nerdit.core.ai_gateway.proxy import Gateway, authenticate, declared_models, error, forward
 
 logger = logging.getLogger(__name__)
 
 # Bounds the listener's shutdown when a long stream is still open.
 _SHUTDOWN_TIMEOUT_S = 5
 # The listener shares the daemon's process, file descriptors and event loop, and
-# any container can reach it before authenticating: bound open sockets, requests
-# in flight (each holds up to `max_body_bytes`), and the time to send headers.
+# any container can reach it before authenticating: bound open sockets and the
+# time to send headers here. Never a 503 for sockets alone: authenticated
+# requests in flight are capped in `proxy.Gateway`.
 _MAX_CONNECTIONS = 256
-_MAX_IN_FLIGHT = 64
 _HEADER_DEADLINE_S = 15.0
 
 
 def build_gateway_app(gw: Gateway) -> Starlette:
-    """`POST /v1/{chat/completions,completions,embeddings}` and `GET /v1/models`; else 404."""
+    """`POST /v1/{chat/completions,completions,embeddings}` and `GET /v1/models`; else 404.
+
+    Ollama's own management API (`/api/*`) is never served: apps reach a model only here.
+    """
 
     def _forwarder(path: str):  # noqa: ANN202 - a Starlette endpoint
         async def endpoint(request: Request) -> Response:
@@ -44,14 +47,17 @@ def build_gateway_app(gw: Gateway) -> Starlette:
         return endpoint
 
     async def models(request: Request) -> Response:
-        if await authenticate(gw, request) is None:
+        grant = await authenticate(gw, request)
+        if grant is None:
             return error(401, "invalid_api_key", "missing or invalid AI gateway key")
-        # V1: every alias is visible to every service (`services` is reserved).
-        routes = await gw.queries.list_ai_routes()
+        # V1: every alias is visible to every service (`services` is reserved);
+        # a served model only to the services that declare it.
+        ids = [r.alias for r in await gw.queries.list_ai_routes()]
+        ids += [ref for ref in await declared_models(gw, *grant[:2]) if ref not in ids]
         return JSONResponse(
             {
                 "object": "list",
-                "data": [{"id": r.alias, "object": "model", "owned_by": "nerdit"} for r in routes],
+                "data": [{"id": i, "object": "model", "owned_by": "nerdit"} for i in ids],
             }
         )
 
@@ -121,7 +127,6 @@ class GatewayServer:
                 port=port,
                 lifespan="off",
                 http=_Protocol,
-                limit_concurrency=_MAX_IN_FLIGHT,
                 log_config=None,  # the daemon already configured logging
                 access_log=False,
                 timeout_graceful_shutdown=_SHUTDOWN_TIMEOUT_S,

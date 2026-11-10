@@ -41,6 +41,10 @@
 
 set -eu
 
+# The whole body is one function, called on the last line: a piped download
+# cut short runs nothing instead of a prefix of the install.
+main() {
+
 # --------------------------------------------------------------------------
 # Constants
 # --------------------------------------------------------------------------
@@ -179,6 +183,13 @@ TEMPLATE="${NERDIT_TEMPLATE:-0}"
 case "$TEMPLATE" in
 0 | 1) ;;
 *) die "NERDIT_TEMPLATE takes 0 or 1." ;;
+esac
+# NERDIT_EGRESS=open: no cloud-metadata egress block on a system install
+# (section 10). Not remembered: export it again for every `nerdit update`.
+EGRESS="${NERDIT_EGRESS:-}"
+case "$EGRESS" in
+'' | open) ;;
+*) die "NERDIT_EGRESS takes 'open' or nothing." ;;
 esac
 # Is anything watching? Only the ATTENDED browser branch consults this — an
 # unattended install with a key still links, and skipping is still `--no-link`.
@@ -495,7 +506,7 @@ if [ "$TEMPLATE" = 1 ] && [ "$IS_UPDATE" = 1 ] && [ -f "$UNIT_DST.d/10-fork-safe
 		[ -e "$_f" ] || [ -L "$_f" ] || continue
 		[ -L "$_f" ] && SEALED=0
 		case "${_f##*/}" in
-		10-fork-safe.conf | 20-docker0.conf | 30-deny-inbound.conf) ;;
+		10-fork-safe.conf | 20-docker0.conf | 30-deny-inbound.conf | 40-metadata-egress.conf) ;;
 		*) SEALED=0 ;;
 		esac
 	done
@@ -766,7 +777,9 @@ say "checksum verified."
 #    truncated tarball, a full /opt) happens with the daemon still running.
 # --------------------------------------------------------------------------
 
-tar -xzf "$TMP/$ASSET" -C "$TMP"
+# -o (no-same-owner): as root, tar would restore the build runner's uid, and
+# that account would own the tree once it leaves the 0700 $TMP for /opt.
+tar -xzof "$TMP/$ASSET" -C "$TMP"
 SRC_DIR="$TMP/nerdit-$VERSION"
 [ -d "$SRC_DIR" ] ||
 	die "the release tarball does not contain the expected nerdit-$VERSION directory."
@@ -797,8 +810,8 @@ STAGING="$VERSIONS_DIR/.staging.$$"
 rm -rf "$STAGING"
 mv "$SRC_DIR" "$STAGING"
 if [ "$MODE" = system ]; then
-	# tar run as root preserves the build machine's uid/gid; a system install
-	# must be root-owned, not owned by whatever uid built the tarball.
+	# Belt and braces after `tar -o`: a system install must be root-owned
+	# whatever the tar in use did with the archived owners.
 	chown -R 0:0 "$STAGING"
 fi
 
@@ -919,6 +932,24 @@ if [ "$TEMPLATE" = 1 ]; then
 	# the status would prove nothing.
 	printf '[Service]\n%s\n%s\n' 'ExecStartPre=+-/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/sbin/ufw prepend deny proto tcp to any port 8443,9321' 'ExecStartPre=+-/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/sbin/ufw prepend deny proto udp to any port 8443,9321' >"$UNIT_DST.d/30-deny-inbound.conf"
 	chmod 644 "$UNIT_DST.d/30-deny-inbound.conf"
+fi
+
+# Every system install: drop container traffic to the cloud metadata address
+# (169.254.169.254; fd00:ec2::254 is AWS's IPv6 one) at every start, so a
+# workload cannot read the node's cloud credentials. The daemon runs
+# unprivileged, so '+' runs this as root; '-' tolerates a DOCKER-USER chain
+# that does not exist yet (dockerd still starting) or at all (nftables
+# backend), so the block is best effort. -C first keeps restarts from stacking
+# copies. Private ranges stay reachable: the bridge gateway serves models and
+# databases. NERDIT_EGRESS=open removes the drop-in.
+if [ "$MODE" = system ]; then
+	if [ "$EGRESS" = open ]; then
+		rm -f "$UNIT_DST.d/40-metadata-egress.conf"
+	else
+		mkdir -p "$UNIT_DST.d"
+		printf '[Service]\n%s\n%s\n' 'ExecStartPre=+-/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c "iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP || iptables -I DOCKER-USER -d 169.254.169.254/32 -j DROP"' 'ExecStartPre=+-/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c "ip6tables -C DOCKER-USER -d fd00:ec2::254/128 -j DROP || ip6tables -I DOCKER-USER -d fd00:ec2::254/128 -j DROP"' >"$UNIT_DST.d/40-metadata-egress.conf"
+		chmod 644 "$UNIT_DST.d/40-metadata-egress.conf"
+	fi
 fi
 
 UNIT_STARTED=1
@@ -1230,3 +1261,6 @@ else
 	say "    nerdit link --device       # approve in your browser"
 	say "    nerdit link --key-stdin    # pipe a pre-auth key from $CONSOLE_URL"
 fi
+}
+
+main "$@"

@@ -106,6 +106,7 @@ def _queries(role, *, workloads=None, workloads_seq=None):  # noqa: ANN001
         get_api_token_by_hash=AsyncMock(return_value=row),
         touch_api_token=AsyncMock(),
         insert_audit_log=AsyncMock(),
+        get_secret_claim=AsyncMock(return_value=None),
     )
     if workloads_seq is not None:
         q.list_workload_configs = _seq(workloads_seq)
@@ -651,6 +652,36 @@ def test_gc_orphan_data_never_reclaims_live_row_tombstone(tmp_path):
     assert (tmp_path / "services" / ".trash-alpha-deadbeef").is_dir()
     assert not (tmp_path / "services" / ".trash-ghost-cafebabe").exists()
     assert not (tmp_path / "services" / "gone").exists()
+
+
+def _claimed(name: str, *, secret_kept: bool, tmp_path: Path):
+    """A GC client over one orphan `name` dir whose base `ghost` holds token a's claim."""
+    _seed_dir(tmp_path / "services" / name)
+    q = _queries(None, workloads=[])
+    q.get_secret_claim = AsyncMock(return_value=SimpleNamespace(token_id="tok-a"))
+    q.name_retaken = AsyncMock(return_value=False)
+    q.delete_secret_claim = AsyncMock(return_value=True)
+    client = _app(runtime=FakeRuntime([]), queries=q, data_dir=tmp_path)
+    client.app.state.secret_manager = SimpleNamespace(exists=lambda _n: secret_kept)
+    return client, q
+
+
+def test_gc_orphan_data_reclaim_releases_the_names_claim(tmp_path):
+    for name in ("ghost", ".trash-ghost-cafebabe"):
+        client, q = _claimed(name, secret_kept=False, tmp_path=tmp_path)
+        body = client.post(
+            "/api/system/gc", headers=_ADMIN, json={"include_orphan_data": True}
+        ).json()
+        assert body["orphan_data"]["removed"] == [name]
+        q.name_retaken.assert_awaited_once_with("ghost", "tok-a")
+        q.delete_secret_claim.assert_awaited_once_with("ghost")
+
+
+def test_gc_orphan_data_reclaim_keeps_the_claim_while_a_secret_file_survives(tmp_path):
+    client, q = _claimed("ghost", secret_kept=True, tmp_path=tmp_path)
+    body = client.post("/api/system/gc", headers=_ADMIN, json={"include_orphan_data": True}).json()
+    assert body["orphan_data"]["removed"] == ["ghost"]
+    q.delete_secret_claim.assert_not_awaited()
 
 
 def test_gc_orphan_data_off_by_default(tmp_path):

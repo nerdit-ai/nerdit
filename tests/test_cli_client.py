@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import ssl
 
+import certifi
 import httpx
 import pytest
 
-from nerdit.cli.client import NerditClient, get_configured_client
+from nerdit.cli.client import InsecureTransportError, NerditClient, get_configured_client
 
 
 def _make_client(handler, *, token: str | None = None) -> NerditClient:
@@ -42,6 +44,78 @@ def test_base_url_brackets_ipv6_literals(host, expected):
     assert httpx.URL(client._base_url).port == 9321
 
 
+@pytest.mark.parametrize(
+    "host, expected",
+    [
+        ("192.168.1.5", "https://192.168.1.5:8443"),
+        ("nerdit.example", "https://nerdit.example:8443"),
+        ("fd00::5", "https://[fd00::5]:8443"),
+    ],
+)
+def test_https_base_url_keeps_ipv6_brackets(host, expected):
+    assert NerditClient(host=host, port=8443, token="t", scheme="https")._base_url == expected
+
+
+def test_token_over_plain_http_off_loopback_is_refused():
+    """F8/F99: the bearer never crosses the network in clear without an opt-in."""
+    with pytest.raises(InsecureTransportError) as exc:
+        NerditClient(host="my-box.example.com", token="topsecret")
+    assert "my-box.example.com" in str(exc.value)
+    assert "nerdit connect my-box.example.com --insecure-http" in str(exc.value)
+    assert "topsecret" not in str(exc.value)
+
+
+@pytest.mark.parametrize("scheme", ["HTTP", "ftp", ""])
+def test_any_scheme_but_https_is_refused_off_loopback(scheme):
+    with pytest.raises(InsecureTransportError):
+        NerditClient(host="my-box.example.com", token="t", scheme=scheme)
+
+
+def test_refusal_suggests_a_bracketed_ipv6_url():
+    with pytest.raises(InsecureTransportError) as exc:
+        NerditClient(host="fd00::5", token="t")
+    assert "nerdit connect https://[fd00::5]:<https_port> " in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"insecure_http": True}, "http://my-box.example.com:9321"),
+        ({"scheme": "https"}, "https://my-box.example.com:9321"),
+        ({"token": None}, "http://my-box.example.com:9321"),  # nothing to leak
+    ],
+)
+def test_explicit_opt_in_https_or_no_token_is_allowed(kwargs, expected):
+    client = NerditClient(host="my-box.example.com", **{"token": "t", **kwargs})
+    assert client._base_url == expected
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]", "127.0.0.2"])
+def test_loopback_http_with_a_token_is_allowed(host):
+    assert NerditClient(host=host, token="t")._headers == {"Authorization": "Bearer t"}
+
+
+def test_ca_file_pins_https_verification(monkeypatch):
+    seen: list[dict] = []
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: seen.append(kwargs))
+    NerditClient(host="h.example", token="t", scheme="https", ca_file=certifi.where())._client()
+    NerditClient(host="h.example", token="t", scheme="https")._client()
+    assert isinstance(seen[0]["verify"], ssl.SSLContext)
+    assert seen[0]["verify"].cert_store_stats()["x509_ca"] > 0
+    assert "verify" not in seen[1]  # httpx's default bundle
+
+
+def test_only_a_remote_daemon_is_reached_through_an_environment_proxy(monkeypatch):
+    """F95: the admin token to a loopback daemon never goes to an environment proxy."""
+    monkeypatch.setenv("ALL_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    for host in ("127.0.0.1", "localhost", "[::1]"):
+        assert NerditClient(host=host)._client()._mounts == {}
+    assert NerditClient(host="nerdit.example")._client()._mounts  # a corporate proxy may be needed
+    assert NerditClient(host="nerdit.example", trust_env=False)._client()._mounts == {}
+
+
 # ---- simple GET / POST happy paths ----
 
 
@@ -57,7 +131,7 @@ async def test_health_returns_parsed_json():
     client = _make_client(handler)
     result = await client.health()
     assert result == {"status": "ok", "version": "0.2.0"}
-    assert captured == {"method": "GET", "path": "/health"}
+    assert captured == {"method": "GET", "path": "/api/health"}
 
 
 @pytest.mark.asyncio
@@ -98,7 +172,7 @@ async def test_token_sent_as_bearer_header():
 @pytest.mark.asyncio
 async def test_list_gpus():
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/gpus"
+        assert request.url.path == "/api/gpus"
         return httpx.Response(200, json=[{"id": "GPU-0"}, {"id": "GPU-1"}])
 
     client = _make_client(handler)
@@ -386,15 +460,49 @@ def test_get_configured_client_reads_remote_section(tmp_path, monkeypatch):
     cfg_dir.mkdir()
     (cfg_dir / "config.toml").write_text(
         "[client]\n"
+        'scheme = "https"\n'
         'remote_host = "my-box.example.com"\n'
         "remote_port = 4242\n"
         'auth_token = "topsecret"\n'
+        f'ca_file = "{certifi.where()}"\n'
     )
     monkeypatch.setenv("HOME", str(tmp_path))
 
     client = get_configured_client()
-    assert client._base_url == "http://my-box.example.com:4242"
+    assert client._base_url == "https://my-box.example.com:4242"
     assert client._headers == {"Authorization": "Bearer topsecret"}
+    assert client._ca_file == certifi.where()
+
+
+def test_get_configured_client_refuses_a_plain_http_remote(tmp_path, monkeypatch):
+    cfg_dir = tmp_path / ".nerdit"
+    cfg_dir.mkdir()
+    remote = '[client]\nremote_host = "my-box.example.com"\nauth_token = "topsecret"\n'
+    (cfg_dir / "config.toml").write_text(remote)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(InsecureTransportError):
+        get_configured_client()
+
+    (cfg_dir / "config.toml").write_text(remote + "insecure_http = true\n")
+    assert get_configured_client()._base_url == "http://my-box.example.com:9321"
+
+
+def test_cli_main_renders_the_refusal_as_one_line(tmp_path, monkeypatch, capsys):
+    from nerdit.cli import app as app_mod
+
+    cfg_dir = tmp_path / ".nerdit"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.toml").write_text(
+        '[client]\nremote_host = "my-box.example.com"\nauth_token = "topsecret"\n'
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("sys.argv", ["nerdit", "services", "list"])
+    with pytest.raises(SystemExit) as exc:
+        app_mod.main()
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert "Refusing to send the auth token over plain HTTP to my-box.example.com" in out
+    assert "Traceback" not in out and "topsecret" not in out
 
 
 def test_get_configured_client_uses_daemon_token_when_no_remote(tmp_path, monkeypatch):
@@ -429,7 +537,7 @@ def test_get_configured_client_remote_section_beats_daemon_port(tmp_path, monkey
     (cfg_dir / "config.toml").write_text(
         '[daemon]\nport = 9333\nauth_token = "localtoken"\n'
         '[client]\nremote_host = "my-box.example.com"\nremote_port = 4242\n'
-        'auth_token = "remotetoken"\n'
+        'auth_token = "remotetoken"\ninsecure_http = true\n'
     )
     monkeypatch.setenv("HOME", str(tmp_path))
 
@@ -748,3 +856,18 @@ async def test_upload_limit_falls_back_when_the_daemon_is_unreachable():
         raise httpx.ConnectError("down", request=request)
 
     assert await upload_limit(_make_client(handler)) == DEFAULT_MAX_UPLOAD_BYTES
+
+
+def test_every_client_request_stays_under_api():
+    """Through the HTTPS dashboard apex a path-mode app named like a bare root
+    route (`/health`, `/gpus`) matches before the daemon catch-all, so a bearer
+    sent there would reach the app. Every URL the client builds lives under
+    `/api/`."""
+    import re
+    from pathlib import Path
+
+    import nerdit.cli.client as mod
+
+    source = Path(mod.__file__).read_text()
+    stray = [m.group(0) for m in re.finditer(r"\{self\._base_url\}/(?!api/)[^\"]*", source)]
+    assert stray == []

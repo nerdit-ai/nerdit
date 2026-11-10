@@ -76,20 +76,26 @@ exists and fails the build by name if it does not:
 ```
 
 PyInstaller is deliberately **not** a project dependency — it is a build tool,
-not a runtime one. CI uses Python 3.12, Node.js 20 and PyInstaller 6.16.0.
-Use a clean build environment with the same runtime extra:
+not a runtime one, pinned in `packaging/requirements-build.in`. CI uses Python
+3.12, Node.js 20 and installs only the hash-pinned lock
+`packaging/requirements-release.txt` (runtime set, `mcp` extra and PyInstaller
+6.16.0; regenerate it with `sh packaging/lock.sh`), then the project without
+resolution:
 
 ```bash
 python3.12 -m venv /tmp/nerdit-build-venv
-/tmp/nerdit-build-venv/bin/pip install '.[mcp]' pyinstaller==6.16.0
+/tmp/nerdit-build-venv/bin/pip install --require-hashes --only-binary=:all: \
+  -r packaging/requirements-release.txt
+/tmp/nerdit-build-venv/bin/pip install --no-deps .
 /tmp/nerdit-build-venv/bin/pyinstaller --noconfirm --clean packaging/nerdit.spec
 # -> dist/nerdit/{nerdit,nerditd,_internal}
 ```
 
 > **Use a clean build environment.** Dev dependencies can enter the frozen
-> dependency graph. Release builds install `.[mcp]` and the pinned PyInstaller
-> tool; zeroconf is a base dependency. The spec additionally excludes
-> `pydantic.mypy` / `pydantic.v1.mypy` to keep the type checker out of the bundle.
+> dependency graph. Release builds install only the hash-pinned lock (runtime
+> set, `mcp` extra, PyInstaller); zeroconf is a base dependency. The spec
+> additionally excludes `pydantic.mypy` / `pydantic.v1.mypy` to keep the type
+> checker out of the bundle.
 
 Then fetch the pinned Caddy for your platform (CI does this from `caddy.pin`
 with a checksum gate; by hand, read the version out of the pin file):
@@ -148,7 +154,7 @@ store clones server-side using the host's git; the bundle does not carry one.
 Network access to `github.com` is needed for leg 4.
 
 Knobs (all optional): `NERDIT_SMOKE_PORT` (9333), `NERDIT_SMOKE_HTTPS_PORT`
-(9443), `NERDIT_SMOKE_ADMIN_PORT` (19333), `NERDIT_SMOKE_APP` (`smoke-app`), `NERDIT_SMOKE_BOOT_TIMEOUT` (60),
+(9443), `NERDIT_SMOKE_APP` (`smoke-app`), `NERDIT_SMOKE_BOOT_TIMEOUT` (60),
 `NERDIT_SMOKE_DEPLOY_BUDGET` (900).
 
 ### Why the smoke sets `DOCKER_CONFIG`

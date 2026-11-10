@@ -136,9 +136,30 @@ def test_parse_env_pairs_parses_key_val_items():
 
 
 @pytest.mark.parametrize("bad", ["NOEQUALS", "=value"])
-def test_parse_env_pairs_rejects_malformed_items(bad):
+def test_parse_env_pairs_rejects_malformed_items(bad, monkeypatch):
+    monkeypatch.delenv("NOEQUALS", raising=False)
     with pytest.raises(ValueError):
         parse_env_pairs([bad])
+
+
+def test_parse_env_pairs_reads_a_bare_key_from_the_environment(monkeypatch):
+    """(C16) docker's ``-e KEY``: the value comes from the CLI's env, never argv."""
+    monkeypatch.setenv("FOO", "s3cret")
+    assert parse_env_pairs(["FOO", "EMPTY="]) == {"FOO": "s3cret", "EMPTY": ""}
+
+
+def test_parse_env_pairs_missing_key_names_the_key_only(monkeypatch):
+    monkeypatch.delenv("MISSING", raising=False)
+    with pytest.raises(ValueError, match="^MISSING is not set in the environment$"):
+        parse_env_pairs(["MISSING"])
+
+
+@pytest.mark.parametrize("bad", ["=s3cret", "s3cret value", "s3cret!"])
+def test_parse_env_pairs_never_echoes_a_malformed_item(bad):
+    """A malformed item may be a pasted value: the error must not repeat it."""
+    with pytest.raises(ValueError) as excinfo:
+        parse_env_pairs([bad])
+    assert "s3cret" not in str(excinfo.value)
 
 
 # ---- client.deploy / client.rollback_deploy ----
@@ -437,7 +458,8 @@ async def test_deploy_rollback_calls_rollback_and_does_not_zip(tmp_path, fake_cl
 
 
 @pytest.mark.asyncio
-async def test_deploy_rejects_malformed_env_pair(tmp_path, fake_client):
+async def test_deploy_rejects_malformed_env_pair(tmp_path, fake_client, monkeypatch):
+    monkeypatch.delenv("NOEQ", raising=False)
     (tmp_path / "app.js").write_text("x")
 
     with pytest.raises(typer.Exit):
@@ -788,8 +810,40 @@ def test_build_env_map_combines_set_and_unset():
 def test_build_env_map_rejects_unset_with_equals():
     from nerdit.cli.commands.deploy import build_env_map
 
-    with pytest.raises(ValueError):
-        build_env_map([], ["BAD=x"])
+    with pytest.raises(ValueError) as excinfo:
+        build_env_map([], ["BAD=s3cret"])
+    assert "s3cret" not in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_deploy_env_bare_key_reads_the_cli_environment(
+    tmp_path, fake_client, monkeypatch, capsys
+):
+    """(C16) ``--env FOO`` sends ``$FOO``; ``--env MISSING`` names the key and sends nothing."""
+    (tmp_path / "app.js").write_text("x")
+    monkeypatch.setenv("FOO", "s3cret")
+    monkeypatch.delenv("MISSING", raising=False)
+
+    await _deploy_async(
+        str(tmp_path),
+        "demo",
+        None,
+        None,
+        None,
+        None,
+        ["FOO", "EMPTY="],
+        None,
+        False,
+        unset_env=["OLD"],
+    )
+    assert fake_client.deploy_calls[0]["env"] == {"FOO": "s3cret", "EMPTY": "", "OLD": None}
+
+    with pytest.raises(typer.Exit):
+        await _deploy_async(str(tmp_path), "demo", None, None, None, None, ["MISSING"], None, False)
+    assert len(fake_client.deploy_calls) == 1
+    out = capsys.readouterr().out
+    assert "MISSING is not set in the environment" in out
+    assert "s3cret" not in out
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,7 @@
 """Default constants for Nerdit configuration."""
 
 import fnmatch
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -40,6 +41,30 @@ def app_image_tag(name: str, version: int) -> str:
     return f"{APP_IMAGE_REPO_PREFIX}/{name}:{version}"
 
 
+# Docker resolves a bare image id or hex id prefix to whatever local image has it.
+_IMAGE_ID = re.compile(r"(?:sha256:)?[0-9a-f]+")
+
+
+def foreign_app_image(image: str, service_name: str, image_repo: str | None = None) -> bool:
+    """Whether `image` may run another app's `nerdit-app/` build.
+
+    The repository (no `@digest`, no `:tag`; a registry `host:port` is kept, and
+    the `docker.io/` prefixes Docker drops from local names are dropped) must
+    equal the service's own, `image_repo` or else `app_image_repo(service_name)`.
+    A bare image id can name any local image, so it counts as foreign. Every
+    other image (models, databases, public images) is never foreign.
+    """
+    if _IMAGE_ID.fullmatch(image):
+        return True
+    repo = image.split("@", 1)[0]
+    if repo.rfind(":") > repo.rfind("/"):
+        repo = repo[: repo.rfind(":")]
+    for host in ("docker.io/", "index.docker.io/"):
+        repo = repo.removeprefix(host)
+    own = image_repo or app_image_repo(service_name)
+    return repo.startswith(f"{APP_IMAGE_REPO_PREFIX}/") and repo != own
+
+
 # --- Git deploy (P11.5) ---
 # Deny-by-default egress posture (D4): a submitter can only make the daemon
 # clone from these hosts, so it cannot be steered at arbitrary LAN/internal
@@ -49,6 +74,26 @@ DEFAULT_GIT_ALLOWED_HOSTS = ["github.com"]
 # 180s (O3) so the structured ``deploy.git_timeout`` envelope wins over a raw
 # client disconnect.
 DEFAULT_GIT_CLONE_TIMEOUT_S = 120
+
+# --- AI gateway ---
+# Hosts a non-admin may point an alias or the model picker at: that base_url
+# receives a shared-scope key, so any other host is admin-only. Hostnames only;
+# operators add `*.openai.azure.com`-style entries for their own endpoints.
+DEFAULT_AI_GATEWAY_PROVIDER_HOSTS: Final = (
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "api.mistral.ai",
+    "api.groq.com",
+    "api.together.xyz",
+    "openrouter.ai",
+    "api.deepseek.com",
+    "api.fireworks.ai",
+    "api.cohere.com",
+    "api.x.ai",
+    "api.perplexity.ai",
+    "api.cerebras.ai",
+)
 
 DEFAULT_MONITOR_INTERVAL = 5  # seconds
 DEFAULT_GPU_TEMP_WARNING = 80  # °C
@@ -92,8 +137,8 @@ DEFAULT_DUMP_TIMEOUT_MAX_S = 3600
 DEFAULT_MAX_CONCURRENT_DUMPS = 2
 
 # --- URL layer / ProxyManager (P3) ---
-# Embedded Caddy reverse proxy, driven via its admin API (loopback only).
-DEFAULT_PROXY_ADMIN_ADDR = "localhost:2019"  # Caddy admin API (never file reload)
+# Embedded Caddy reverse proxy, driven via its admin API (never file reload);
+# the admin address defaults to a socket in the data dir (`default_admin_addr`).
 DEFAULT_PROXY_HTTPS_PORT = 443  # needs setcap/root; degrade-on-bind-failure
 DEFAULT_CADDY_BINARY = "caddy"
 DEFAULT_PROXY_RECONCILE_INTERVAL = 5.0  # seconds between proxy reconcile ticks
@@ -152,6 +197,9 @@ DEFAULT_LINK_RENEW_MARGIN_S = 120
 # Upload / ZIP constants (v0.2)
 DEFAULT_UPLOAD_DIR = Path("~/.nerdit/uploads")
 DEFAULT_MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MB
+# Free disk a ZIP extraction or git clone must leave on the upload filesystem,
+# which usually also holds the SQLite database, secrets and volumes.
+INGRESS_DISK_MARGIN_BYTES = 512 * 1024 * 1024
 UPLOAD_WARNING_BYTES = 100 * 1024 * 1024  # 100 MB
 ZIP_EXCLUDE_PATTERNS = {".git", "*.pyc", "__pycache__", ".venv", "node_modules"}
 
@@ -184,6 +232,12 @@ WORKSPACE_MAX_FILES = 500
 # expansion (astral surrogate pairs), plus 1 MiB for keys and structure.
 # Reject larger bodies before reading because no legal batch can require them.
 WORKSPACE_MAX_BODY_BYTES = 3 * WORKSPACE_MAX_TOTAL_BYTES + 1_048_576  # 32_505_856
+
+# Declared-body cap for every other mutating API request (F113). Equal to the
+# link `MAX_BODY_BYTES_CEILING` (core/link/frames.py), so a body the tunnel mux
+# accepted is never refused here; a test pins the two together.
+# ponytail: a constant, not a knob; add one when a real route needs more.
+DEFAULT_JSON_BODY_BYTES = 16 * 1024 * 1024
 
 # Host mounts denied to every caller, including admins. Check literal and
 # symlink-resolved paths plus protected descendants. Root itself is denied

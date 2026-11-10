@@ -69,7 +69,9 @@ def events(
 ) -> None:
     """Show what the daemon did on its own: deploys, health flaps, restarts, failures.
 
-    Exit code 1 when the daemon is unreachable, else 0.
+    --follow resumes by itself when the daemon ends a stream at its maximum
+    lifetime. Exit code 1 when the daemon is unreachable or ends the stream
+    because the token was revoked or expired, else 0.
     """
     code = asyncio.run(
         _events_async(
@@ -135,47 +137,75 @@ async def _events_async(
     return 0
 
 
-async def _follow(client, *, since: int | None, types: set[str], service: str | None) -> int:
+async def _follow(client, *, since: int | None, types: set[str], service: str | None) -> int:  # noqa: PLR0912
     """Render the live stream until the user interrupts it.
 
     Filtering is client-side here on purpose: the stream carries the whole feed
     (plus legacy bus-only frames), and a server-side filter would silently hide
     the `feed.gap` frame that says the replay was incomplete.
+
+    A `feed.closed` / `max_lifetime` frame reconnects from the last durable id
+    seen (else `since`; with neither, the new stream starts live). Any other
+    `feed.closed` reason, such as `unauthorized`, is printed and exits 1.
     """
     console.print("[dim]Streaming events (Ctrl-C to stop)…[/dim]")
+    last_id = since
     try:
-        async for frame in client.stream_events(last_event_id=since):
-            event_type = frame.get("type")
-            if not event_type:
-                continue  # heartbeat
-            if event_type == "feed.gap":
-                retained = frame.get("retained_min_id")
+        while True:
+            closed = None
+            async for frame in client.stream_events(last_event_id=last_id):
+                event_type = frame.get("type")
+                if not event_type:
+                    continue  # heartbeat
+                if isinstance(frame.get("id"), int):
+                    last_id = frame["id"]
+                if event_type == "feed.closed":
+                    closed = frame.get("reason")
+                    break
+                if event_type == "feed.gap":
+                    retained = frame.get("retained_min_id")
+                    console.print(
+                        f"[yellow]feed.gap[/yellow] reason={_plain(frame.get('reason'))} "
+                        f"from={_plain(frame.get('from'))} "
+                        f"retained_min_id={_plain(retained)} "
+                        f"— replay was not exact; reconcile with "
+                        f"nerdit events --since {_resume_hint(retained)}"
+                    )
+                    continue
+                if event_type == "feed.saturated":
+                    limit = _plain(frame.get("limit"))
+                    if frame.get("reason") == "principal_limit":
+                        why = (
+                            f"this token already holds its maximum of {limit} streams "
+                            "(the legacy token and a token-less daemon share one set); "
+                            "close one and retry"
+                        )
+                    else:
+                        why = (
+                            f"the daemon is already serving its maximum of {limit} streams; "
+                            "try again shortly"
+                        )
+                    console.print(f"[yellow]feed.saturated[/yellow] {why}")
+                    return 0
+                if types and event_type not in types:
+                    continue
+                if service and frame.get("service_name") != service:
+                    continue
                 console.print(
-                    f"[yellow]feed.gap[/yellow] reason={_plain(frame.get('reason'))} "
-                    f"from={_plain(frame.get('from'))} "
-                    f"retained_min_id={_plain(retained)} "
-                    f"— replay was not exact; reconcile with "
-                    f"nerdit events --since {_resume_hint(retained)}"
+                    f"{_plain(frame.get('id'))} {_plain(frame.get('ts'))} "
+                    f"{_type_cell(event_type)} {_plain(frame.get('service_name'))} "
+                    f"{_plain(frame.get('reason'))} {_data_cell(frame.get('data'))}"
                 )
-                continue
-            if event_type == "feed.saturated":
-                console.print(
-                    f"[yellow]feed.saturated[/yellow] the daemon is already serving its "
-                    f"maximum of {_plain(frame.get('limit'))} streams; try again shortly"
-                )
+            if closed is None:
                 return 0
-            if types and event_type not in types:
-                continue
-            if service and frame.get("service_name") != service:
-                continue
-            console.print(
-                f"{_plain(frame.get('id'))} {_plain(frame.get('ts'))} "
-                f"{_type_cell(event_type)} {_plain(frame.get('service_name'))} "
-                f"{_plain(frame.get('reason'))} {_data_cell(frame.get('data'))}"
-            )
+            if closed != "max_lifetime":
+                console.print(
+                    f"[red]feed.closed[/red] reason={_plain(closed)} — the daemon ended "
+                    "the stream; check the token (nerdit token whoami)"
+                )
+                return 1
     except KeyboardInterrupt:  # pragma: no cover — interactive only
         return 0
     except Exception as exc:  # noqa: BLE001 — rendered for the user
         render_client_error(exc)
         return 1
-    return 0

@@ -1,8 +1,9 @@
 """Secret claims: a service name reserved by the token that set its secrets first (P39).
 
-A claim exists precisely while a name has secrets but no ``jobs`` row. It is
-minted by the secrets route, consumed by ``reserve_service_for_token`` inside
-the row-insert transaction, and deleted by a delete-all of the name's secrets.
+A claim exists while a name has secrets or a surviving data dir but no ``jobs``
+row. It is minted by the secrets route or by a delete that leaves either behind,
+consumed by ``reserve_service_for_token`` inside the row-insert transaction, and
+deleted once neither survives (purge tail, delete-all of secrets, GC reclaim).
 No TTL, no sweep: a stale claim is visible to its owner and deletable.
 (ponytail: no retention sweep; add one keyed on ``created_at`` if stale
 claims ever pile up.)
@@ -14,7 +15,7 @@ import sqlite3
 
 from nerdit.db.rows import SecretClaim
 
-from ._base import QueriesBase, _serialized
+from ._base import QueriesBase, _refuse_composed_legacy_name, _serialized
 
 
 class SecretClaimQueries(QueriesBase):
@@ -49,7 +50,12 @@ class SecretClaimQueries(QueriesBase):
 
     @_serialized
     async def mint_secret_claim(
-        self, service_name: str, token_id: str | None, *, admin: bool = False
+        self,
+        service_name: str,
+        token_id: str | None,
+        *,
+        admin: bool = False,
+        declared: bool = False,
     ) -> bool:
         """Claim the name for `token_id`; `True` when this call won it.
 
@@ -63,11 +69,16 @@ class SecretClaimQueries(QueriesBase):
         -- the route re-reads and judges the owner (`_landed_is_callers`), so
         the refusal wears the same 403 as a foreign claim and leaks nothing.
         `admin` defaults to `False` so a caller that forgets it fails closed.
+
+        A non-admin NEW name holding `--` is refused first (F75): it would
+        squat a label of another token's project. `declared` is the route's
+        word that `service_name` is a label composed inside a project it
+        already judged as the caller's (a join), whose `--` is the separator.
+
+        Raises:
+            ServiceNameComposed: A non-admin, undeclared name contains `--`.
         """
-        # ponytail: the label's project is the label itself in phase 1
-        # (D-P40-2); a composed label (P40d) carries no parsable project and a
-        # claim exists precisely when no row maps it -- pass the project name
-        # explicitly if P40d ever needs the judgment on `api--asso`.
+        _refuse_composed_legacy_name(service_name, admin=admin or declared)
         sql = (
             "INSERT OR IGNORE INTO secret_claims (service_name, token_id) "
             "SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE service_name = ?)"

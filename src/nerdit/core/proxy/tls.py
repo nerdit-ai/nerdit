@@ -68,6 +68,7 @@ class CaddyTlsMixin:
 
     # -- state provided by ProxyManager.__init__ (composed, never set here) --
     _settings: ProxySettings
+    _admin_addr: str
     _hostname: str
     _storage_root: Path
     _admin: CaddyAdmin
@@ -231,7 +232,12 @@ class CaddyTlsMixin:
             http_app["servers"][ACME_HTTP_SERVER] = self._acme_http_server()
         return {
             "admin": {
-                "listen": self._settings.admin_addr,
+                # 0600: only the daemon's user may connect (Caddy's default is 0200).
+                "listen": (
+                    f"{self._admin_addr}|0600"
+                    if self._admin_addr.startswith("unix/")
+                    else self._admin_addr
+                ),
                 # Never autosave the live config. Caddy's autosave file lives
                 # outside the daemon's `data_dir` and the live config carries
                 # bcrypt-hashed edge-auth material, so persistence here is

@@ -101,10 +101,19 @@ def store_deploy(
     template_id: str = typer.Argument(..., help="Template id"),
     name: str = typer.Option(..., "--name", "-n", help="Service name (DNS label)"),
     env: list[str] = typer.Option(
-        [], "--env", "-e", help="Environment variable KEY=VAL (repeatable)"
+        [],
+        "--env",
+        "-e",
+        help="Environment variable KEY=VAL, or KEY to read it from your environment (repeatable)",
     ),
     secret: list[str] = typer.Option(
-        [], "--secret", "-s", help="Secret KEY=VAL written write-only (repeatable)"
+        [],
+        "--secret",
+        "-s",
+        help=(
+            "Secret KEY=VAL, or KEY to read it from your environment, written "
+            "write-only (repeatable)"
+        ),
     ),
     port: Optional[int] = typer.Option(None, "--port", "-p", help="Container port override"),
     gpus: Optional[int] = typer.Option(None, "--gpus", "-g", help="GPUs the app needs"),

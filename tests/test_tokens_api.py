@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from nerdit.config.settings import NerditSettings, SecuritySettings
+from nerdit.config.settings import DaemonSettings, NerditSettings, SecuritySettings
 from nerdit.daemon.audit import AuditMiddleware
 from nerdit.daemon.auth import hash_token
 from nerdit.daemon.errors import RequestIdMiddleware, register_error_handlers
@@ -62,7 +62,9 @@ def _queries() -> AsyncMock:
     return q
 
 
-def _make_app(queries: AsyncMock, *, token_default_ttl_s: int | None = None) -> FastAPI:
+def _make_app(
+    queries: AsyncMock, *, token_default_ttl_s: int | None = None, auth_token: str | None = LEGACY
+) -> FastAPI:
     app = FastAPI()
     register_error_handlers(app)
     app.include_router(tokens_router, prefix="/api")
@@ -70,12 +72,13 @@ def _make_app(queries: AsyncMock, *, token_default_ttl_s: int | None = None) -> 
     # (P25) The create route reads ``[security].token_default_ttl_s`` off the
     # boot settings snapshot; the daemon always attaches one.
     app.state.settings = NerditSettings(
-        security=SecuritySettings(token_default_ttl_s=token_default_ttl_s)
+        daemon=DaemonSettings(auth_token=auth_token),
+        security=SecuritySettings(token_default_ttl_s=token_default_ttl_s),
     )
     # inner -> outer: Idempotency (innermost), Audit, Auth, RequestId.
     app.add_middleware(IdempotencyMiddleware, get_queries=lambda: queries)
     app.add_middleware(AuditMiddleware, get_queries=lambda: queries)
-    app.add_middleware(ScopedTokenAuthMiddleware, token=LEGACY, get_queries=lambda: queries)
+    app.add_middleware(ScopedTokenAuthMiddleware, token=auth_token, get_queries=lambda: queries)
     app.add_middleware(RequestIdMiddleware)
     return app
 
@@ -111,6 +114,21 @@ def test_admin_creates_token_plaintext_shown_once():
     stored = q.create_api_token.await_args.args[0]
     assert stored.token_hash == hash_token(raw)
     assert stored.token_hash != raw
+
+
+def test_create_refused_on_a_tokenless_daemon():
+    """F10: LOCAL is admin and no bearer is ever resolved, so a minted token
+    would bind nothing."""
+    q = _queries()
+    client = TestClient(
+        _make_app(q, auth_token=None), base_url="http://127.0.0.1", raise_server_exceptions=False
+    )
+    resp = client.post("/api/tokens", json={"name": "agent", "role": "readonly"})
+    assert resp.status_code == 409
+    body = resp.json()
+    assert body["code"] == "token.auth_token_required"
+    assert "nerdit init --auth-token-only" in body["hint"]
+    q.create_api_token.assert_not_awaited()
 
 
 def test_create_legacy_admin_allowed():

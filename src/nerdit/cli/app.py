@@ -4,6 +4,7 @@ import typer
 
 import nerdit
 from nerdit.utils.frozen import restore_host_loader_env
+from nerdit.utils.net import loopback_no_proxy
 
 app = typer.Typer(
     name="nerdit",
@@ -55,6 +56,7 @@ def _register_commands() -> None:  # noqa: PLR0915
     from nerdit.cli.commands.domains import domains_app  # noqa: F811
     from nerdit.cli.commands.events import events  # noqa: F811
     from nerdit.cli.commands.exit import exit_daemon  # noqa: F811
+    from nerdit.cli.commands.guides import guides_app  # noqa: F811
     from nerdit.cli.commands.hooks import hooks_app  # noqa: F811
     from nerdit.cli.commands.init import init  # noqa: F811
     from nerdit.cli.commands.license import license_app  # noqa: F811
@@ -65,6 +67,7 @@ def _register_commands() -> None:  # noqa: PLR0915
     from nerdit.cli.commands.projects import projects_app  # noqa: F811
     from nerdit.cli.commands.proxy import proxy_app  # noqa: F811
     from nerdit.cli.commands.routes import routes  # noqa: F811
+    from nerdit.cli.commands.schedules import schedules_app  # noqa: F811
     from nerdit.cli.commands.secrets import secrets_app  # noqa: F811
     from nerdit.cli.commands.serve import serve  # noqa: F811
     from nerdit.cli.commands.services import services_app  # noqa: F811
@@ -127,6 +130,9 @@ def _register_commands() -> None:  # noqa: PLR0915
     # (``share``/``unshare``/``domains``) legible at the top level.
     app.add_typer(domains_app, name="domains")
     app.add_typer(hooks_app, name="hooks")
+    app.add_typer(schedules_app, name="schedules")
+    # Static agent guides served by the daemon, for an agent with a shell.
+    app.add_typer(guides_app, name="guides")
     # (P17d D-LIC5) A group, not three flat verbs: ``install``/``status``/
     # ``remove`` are meaningless without the noun, and the group leaves room for
     # a future ``nerdit license show`` without another top-level name.
@@ -137,6 +143,15 @@ _register_commands()
 
 
 def main() -> None:
+    from nerdit.cli.client import InsecureTransportError
+    from nerdit.cli.display import _plain, console
+
     # Children must see the host's loader path, not the bundle's (frozen only).
     restore_host_loader_env()
-    app()
+    loopback_no_proxy()
+    try:
+        app()
+    except InsecureTransportError as exc:
+        # Most verbs build their client outside `call_or_exit`: one line, no traceback.
+        console.print(f"[red]Error:[/red] {_plain(exc)}")
+        raise SystemExit(1) from None

@@ -31,11 +31,15 @@ from typing import TypeGuard
 
 from fastapi import APIRouter, Body, Query, Request, Response
 
-from nerdit.config.app_config import validate_app_config
+from nerdit.config.app_config import (
+    check_limit_ceilings,
+    refuse_caller_database_id,
+    validate_app_config,
+)
 from nerdit.config.project import rewrite_vars_ref, shared_secret_keys, shared_secret_keys_for
 from nerdit.config.redaction import REDACTED, redact_section
 from nerdit.core.jobconfig import parse_job_config
-from nerdit.daemon.audit import audit_params, record_shared_referenced
+from nerdit.daemon.audit import audit_params, record_shared_referenced, stamp_names
 from nerdit.daemon.auth import (
     QuotaExceeded,
     require_owner_or_admin,
@@ -44,12 +48,12 @@ from nerdit.daemon.auth import (
 )
 from nerdit.daemon.deploy_pipeline import _resolve_data_volume
 from nerdit.daemon.errors import NerditError
+from nerdit.daemon.secret_scope import reject_reserved_shared_refs
 from nerdit.db.models import (
     AppConfigView,
     AppConfigWriteResponse,
     Job,
     JobKind,
-    JobStatus,
     TokenRole,
 )
 from nerdit.db.queries import Queries
@@ -462,8 +466,11 @@ def _merge_db(cfg: dict, body: dict) -> tuple[dict, list[str]]:
     A literal twin of `_merge_ai` (P15, D-A): each `[db.<name>]` table is
     replaced wholesale, `null` deletes the binding. Schema validation (provider
     rules, url shape, secret-ref password) runs afterwards in
-    `validate_app_config` / `validate_db_section`.
+    `validate_app_config` / `validate_db_section`. The stored `database_id`
+    pin is the daemon's: the body may only echo it, the echo is dropped, and
+    the change diff ignores it.
     """
+    refuse_caller_database_id(body, cfg.get("db"))
     current = dict(cfg.get("db") or {})
     merged = dict(current)
     changed: list[str] = []
@@ -478,8 +485,12 @@ def _merge_db(cfg: dict, body: dict) -> tuple[dict, list[str]]:
                 "config.invalid",
                 f"[db.{bname}] must be a table (or null to delete the binding).",
             )
-        spec = _stored_spec(spec, "password")
-        if merged.get(bname) != spec:
+        spec = {k: v for k, v in _stored_spec(spec, "password").items() if k != "database_id"}
+        stored = merged.get(bname)
+        if (
+            not isinstance(stored, dict)
+            or {k: v for k, v in stored.items() if k != "database_id"} != spec
+        ):
             changed.append(bname)
         merged[bname] = spec
     return merged, changed
@@ -499,7 +510,11 @@ async def put_app_config_section(
     dry_run: bool = Query(False, description="Validate + diff without writing"),
     restart: bool = Query(False, description="Restart the service after a real write"),
 ) -> AppConfigWriteResponse:
-    """Validate and (unless `dry_run`) persist one app config section."""
+    """Validate and (unless `dry_run`) persist one app config section.
+
+    With `restart=true`, the write and the service restart commit together after
+    the owner's quota check; a 403 `quota_exceeded` means nothing was written.
+    """
     require_role(request, TokenRole.submitter, TokenRole.admin)
     # (P25 D-P25-3 leg b / D-P40-7) Scope is judged inside `_get_app`, on the path
     # name or the row's project, beside the row-level owner gate further down.
@@ -511,7 +526,8 @@ async def put_app_config_section(
     # the userinfo, and `[ai.*] base_url` can too.
     request.state.audit_params = {
         "section": section,
-        "submitted_keys": sorted(str(key) for key in body),
+        "submitted_keys": stamp_names(body),
+        "submitted_key_count": len(body),
         "restart": restart,
     }
 
@@ -577,9 +593,20 @@ async def put_app_config_section(
         effective_doc["ai"] = merged_ai
     if merged_db:
         effective_doc["db"] = merged_db
-    deploy_cfg, _ = await validate_app_config(
+    deploy_cfg, _, db_bindings = await validate_app_config(
         effective_doc, queries, request, previous_db=cfg.get("db")
     )
+    check_limit_ceilings(request, deploy_cfg, cfg)
+    # The written section's shared refs, judged before the dry-run return.
+    edge = deploy_cfg.edge_auth
+    shared_keys = (
+        shared_secret_keys(merged_ai)
+        if section == "ai"
+        else shared_secret_keys_for(merged_db, ("password",))
+        if section == "db"
+        else shared_secret_keys_for({"edge": edge.model_dump() if edge else None}, ("password",))
+    )
+    await reject_reserved_shared_refs(request, shared_keys)
 
     current_view = _build_view(job)
     if_match = request.headers.get("If-Match")
@@ -604,8 +631,9 @@ async def put_app_config_section(
         new_cfg["ai"] = merged_ai
     else:
         new_cfg.pop("ai", None)
-    if merged_db:
-        new_cfg["db"] = merged_db
+    if db_bindings:
+        # The validated models, not the raw merge: they carry the gate's pin.
+        new_cfg["db"] = {n: b.model_dump(exclude_none=True) for n, b in db_bindings.items()}
     else:
         new_cfg.pop("db", None)
     if eff_deploy["start"] is not None:
@@ -739,40 +767,34 @@ async def put_app_config_section(
         )
 
     gpus_changed = section == "deploy" and "gpus" in changed
-    if changed:
-        new_cfg = await _graft_build_tier_keys(queries, job.id, new_cfg)
-        try:
+    # Opt-in restart (bindings are re-resolved at every launch): the write and the
+    # reactivation are one transaction behind the OWNER's quota check (F5), so a
+    # 403 quota_exceeded leaves nothing applied; with no change, the restart alone.
+    charge = gpus_changed or restart
+    try:
+        if changed:
+            new_cfg = await _graft_build_tier_keys(queries, job.id, new_cfg)
             await queries.update_app_config(
                 job.id,
                 json.dumps(new_cfg),
-                gpu_count=deploy_cfg.gpus if gpus_changed else None,
+                gpu_count=deploy_cfg.gpus if charge else None,
                 health_check=new_health if health_changed else None,
                 clear_health=health_changed and new_health is None,
-                token_id=job.submitted_by_token if gpus_changed else None,
+                token_id=job.submitted_by_token if charge else None,
+                restart=restart,
             )
-        except QuotaExceeded as exc:
-            raise exc.to_error() from exc
+        elif restart:
+            await queries.reactivate_service_guarded(
+                job.id, token_id=job.submitted_by_token, gpu_count=job.gpu_count
+            )
+    except QuotaExceeded as exc:
+        raise exc.to_error() from exc
 
     # Write-time shared-ref visibility: an applied ai write whose merged
     # spec carries ${secrets.shared.KEY} refs is audited to the REQUESTING
     # principal (secret.shared_referenced) — the admin's before-launch signal.
-    if section == "ai" and changed:
-        shared_keys = shared_secret_keys(merged_ai)
-        if shared_keys:
-            await record_shared_referenced(request, name, shared_keys)
-    elif section == "db" and changed:
-        shared_keys = shared_secret_keys_for(merged_db, ("password",))
-        if shared_keys:
-            await record_shared_referenced(request, name, shared_keys)
-
-    restarted = False
-    if restart:
-        # Opt-in restart: the shipped desired-state restart path (bindings are
-        # re-resolved at every launch — no new reconcile code).
-        await queries.set_desired_state(job.id, "running")
-        await queries.update_job_status(job.id, JobStatus.restarting)
-        await queries.bump_restart_count(job.id, 0, None)
-        restarted = True
+    if section in ("ai", "db") and changed and shared_keys:
+        await record_shared_referenced(request, name, shared_keys)
 
     job = await queries.get_service_by_name(name) or job
     view = _build_view(job)
@@ -782,9 +804,9 @@ async def put_app_config_section(
         **audit_params({"section": section, "dry_run": False}),
         "changed_keys": [f"{section}.{key}" for key in changed],
         "requires_restart": requires_restart,
-        "restarted": restarted,
+        "restarted": restart,
         "revision": view.revision,
     }
     return AppConfigWriteResponse(
-        applied=True, requires_restart=requires_restart, restarted=restarted, view=view
+        applied=True, requires_restart=requires_restart, restarted=restart, view=view
     )

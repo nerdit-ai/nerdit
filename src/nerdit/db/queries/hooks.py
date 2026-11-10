@@ -17,7 +17,16 @@ from nerdit.db.rows import Hook
 
 from ._base import QueriesBase, _serialized
 
-AddHookOutcome = Literal["inserted", "exists", "conflict", "no_service"]
+AddHookOutcome = Literal["inserted", "exists", "conflict", "no_service", "limit_reached"]
+
+
+class HookLimitReached(Exception):  # noqa: N818 — domain error mapped to a 409 envelope
+    """Declared hooks would leave the service with more than `MAX_HOOKS_PER_SERVICE` live rows."""
+
+
+#: (F118) Live hooks per service; revoked rows are kept and do not count.
+# ponytail: fixed per-service constant, make it config if an operator needs more.
+MAX_HOOKS_PER_SERVICE = 16
 
 _COLUMNS = "hook_id, service_name, name, sender, path, header, prefix, secret_ref, created_at"
 _FIELDS = ("sender", "path", "header", "prefix", "secret_ref")
@@ -68,7 +77,10 @@ class HookQueries(QueriesBase):
         prefix: str | None,
         secret_ref: str | None,
     ) -> tuple[AddHookOutcome, Hook | None]:
-        """Add a hook; an identical live one is `exists`, a different one `conflict`."""
+        """Add a hook; an identical live one is `exists`, a different one `conflict`.
+
+        A new name past `MAX_HOOKS_PER_SERVICE` live hooks is `limit_reached`.
+        """
         fields = dict(zip(_FIELDS, (sender, path, header, prefix, secret_ref), strict=True))
         conn = self._db.conn
         await conn.execute("BEGIN IMMEDIATE")
@@ -81,6 +93,14 @@ class HookQueries(QueriesBase):
                 await conn.execute("ROLLBACK")
                 same = all(getattr(existing, f) == fields[f] for f in _FIELDS)
                 return ("exists" if same else "conflict"), existing
+            cursor = await conn.execute(
+                "SELECT COUNT(*) FROM hooks WHERE service_name = ? AND revoked_at IS NULL",
+                (service_name,),
+            )
+            live = await cursor.fetchone()
+            if live is not None and live[0] >= MAX_HOOKS_PER_SERVICE:
+                await conn.execute("ROLLBACK")
+                return "limit_reached", None
             created = await _insert(conn, service_name, name, fields)
             await conn.commit()
             return "inserted", created
@@ -110,7 +130,13 @@ class HookQueries(QueriesBase):
     async def apply_declared_hooks(
         self, service_name: str, job_id: str, specs: dict[str, dict[str, Any]]
     ) -> None:
-        """Upsert nerdit.toml declarations; ids survive field changes, undeclared rows stay."""
+        """Upsert nerdit.toml declarations; ids survive field changes, undeclared rows stay.
+
+        Raises:
+            HookLimitReached: The new names would pass `MAX_HOOKS_PER_SERVICE` live
+                hooks (F118). Judged under the write lock, so a racing `add_hook`
+                cannot push the service past the cap; nothing is written.
+        """
         if not specs:
             return
         conn = self._db.conn
@@ -119,6 +145,14 @@ class HookQueries(QueriesBase):
             if not await _job_matches(conn, job_id, service_name):
                 await conn.execute("ROLLBACK")
                 return
+            cursor = await conn.execute(
+                "SELECT name FROM hooks WHERE service_name = ? AND revoked_at IS NULL",
+                (service_name,),
+            )
+            live_names = {row[0] for row in await cursor.fetchall()}
+            if len(live_names | specs.keys()) > MAX_HOOKS_PER_SERVICE:
+                await conn.execute("ROLLBACK")
+                raise HookLimitReached(service_name)
             for name, spec in specs.items():
                 existing = await _live(conn, service_name, name)
                 if existing is None:

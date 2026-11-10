@@ -96,6 +96,8 @@ class Scenario:
     #: step 1: the relay's pre-accept ``close(1013)`` reaches the client as an
     #: HTTP 403 upgrade rejection, never as a close frame.
     refuse_upgrade: int | None = None
+    #: ``Location`` header on that refusal, so a 3xx is a followable redirect.
+    location: str | None = None
     #: Send this ``error`` frame + close instead of ``hello_ack``. The tuple is
     #: ``(code, message, close_code)``.
     refuse_hello: tuple[str, str, int] | None = None
@@ -284,7 +286,12 @@ class FakeRelay:
         if scenario.refuse_upgrade is not None:
             session.refused_upgrade = True
             session.finished.set()
-            return connection.respond(scenario.refuse_upgrade, "relay handshake capacity reached\n")
+            response = connection.respond(
+                scenario.refuse_upgrade, "relay handshake capacity reached\n"
+            )
+            if scenario.location is not None:
+                response.headers["Location"] = scenario.location
+            return response
         return None
 
     async def _handle(self, connection: ServerConnection) -> None:

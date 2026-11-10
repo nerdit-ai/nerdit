@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -381,10 +382,14 @@ async def create_backup(
 # carries a best-effort, file-level copy of `<data_dir>/services/<service>/**`
 # (all named-volume data) plus a trailing `volume-manifest.json` — deliberately
 # NOT the secrets master key or any `.enc` ciphertext (those stay exclusive to
-# the v1 control-plane tar). Because the files are read at slightly different
-# instants (not an atomic filesystem snapshot), a live-tar of an actively-writing
-# database is NOT guaranteed application- or crash-consistent; ``nerdit services
-# stop`` before the capture gives a guaranteed-clean one.
+# the v1 control-plane tar). The database container runs as the daemon uid and
+# can plant links or FIFOs in its tree at any time, so the capture opens every
+# folder and file by directory fd with `O_NOFOLLOW`: it never follows a link
+# and never reads anything but a regular file inside the tree.
+# Because the files are read at slightly different instants (not an atomic
+# filesystem snapshot), a live-tar of an actively-writing database is NOT
+# guaranteed application- or crash-consistent; ``nerdit services stop`` before
+# the capture gives a guaranteed-clean one.
 
 
 @dataclass
@@ -411,73 +416,45 @@ def _volume_names(service_root: Path) -> list[str]:
         return []
 
 
-def _collect_volume_entries(service_root: Path, skipped: list[str]) -> list[Path]:
-    """lstat-allowlisted walk of *service_root*: real dirs + regular files only.
+_NO_VOLUME_DATA = (
+    "volume backup failed: this database has no on-disk data yet — "
+    "has it launched? (create and start it, then back it up)"
+)
 
-    Same discipline as `_copy_caddy_subtree` (security M2): a symlinked root is
-    reported and treated as absent; during the walk symlinks/devices/FIFOs are
-    filtered out of the descent set and reported by basename in *skipped*, never
-    followed off the volume tree. Returns the entry paths (dirs + files) to pack.
+
+def _open_regular_at(name: str, dir_fd: int) -> tuple[int, os.stat_result] | None:
+    """Open regular file *name* in *dir_fd* for reading; `None` means skip it.
+
+    The database container runs as the daemon uid and can swap any entry
+    between our `lstat` and `open`: `O_NOFOLLOW` refuses a swapped-in link
+    (`ELOOP`), the `fstat` check rejects any other inode, and `O_NONBLOCK`
+    keeps a swapped-in FIFO from hanging the open. Nothing but a regular file
+    is ever opened on purpose. A missing entry (a live database recycling
+    WAL/tmp files) is skipped too; any other error (`EACCES`) propagates.
+
+    Returns:
+        The open fd, blocking again, and its `fstat`; the caller owns the fd.
     """
-    entries: list[Path] = []
-    # A symlinked service root must never be followed off-box (mirror of the pki
-    # root guard): report it and capture nothing.
-    if service_root.is_symlink():
-        skipped.append(service_root.name)
-        return entries
-    if not service_root.is_dir():
-        return entries
-
-    def _walk_error(err: OSError) -> None:
-        # os.walk() swallows scandir errors by default. Two cases diverge:
-        #   * FileNotFoundError — a live database removed a dir/file (WAL/tmp
-        #     recycling) between the parent scandir and our visit. Benign and
-        #     expected on a best-effort live snapshot: skip + record it,
-        #     never fail the capture (finding #8).
-        #   * PermissionError — the daemon user cannot read this tree. Under the
-        #     adopted daemon-uid posture the data is daemon-owned so
-        #     this should not occur, but a data dir left by a pre-amendment
-        #     feat/p15 build (owned by the in-image uid) still would. Left
-        #     silent the walk yields an empty tar that falsely claims to hold
-        #     "all database data" — so re-raise and fail LOUDLY rather than ship
-        #     a lying backup (the ddeea7a contract, kept as defense in depth).
-        if isinstance(err, FileNotFoundError):
-            name = os.path.basename(err.filename) if err.filename else "?"
-            skipped.append(name)
-            return
-        raise err
-
-    for root, dirs, files in os.walk(service_root, followlinks=False, onerror=_walk_error):
-        root_path = Path(root)
-        real_dirs: list[str] = []
-        for name in list(dirs):
-            dpath = root_path / name
-            try:
-                is_link = dpath.is_symlink()
-                mode = dpath.lstat().st_mode
-            except FileNotFoundError:
-                # Vanished between scandir and lstat — a live DB rewriting itself.
-                skipped.append(name)
-                continue
-            if not is_link and stat.S_ISDIR(mode):
-                real_dirs.append(name)
-                entries.append(dpath)
-            else:
-                skipped.append(name)
-        dirs[:] = real_dirs
-        for name in files:
-            fpath = root_path / name
-            try:
-                is_link = fpath.is_symlink()
-                mode = fpath.lstat().st_mode
-            except FileNotFoundError:
-                skipped.append(name)
-                continue
-            if not is_link and stat.S_ISREG(mode):
-                entries.append(fpath)
-            else:
-                skipped.append(name)
-    return entries
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None
+        raise
+    fst = os.fstat(fd)
+    if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+        os.close(fd)
+        return None
+    # A filesystem that honours O_NONBLOCK on regular files (FUSE) could end
+    # the copy early on EAGAIN; the fd is a verified regular file now.
+    os.set_blocking(fd, True)
+    return fd, fst
 
 
 #: Snapshot a regular file into memory up to this size, then spill to a temp file
@@ -485,121 +462,124 @@ def _collect_volume_entries(service_root: Path, skipped: list[str]) -> list[Path
 _SNAPSHOT_SPOOL_MAX = 16 * 1024 * 1024
 
 
-def _snapshot_regular(path: Path, *, spool_dir: Path) -> tuple[Any, int] | None:
-    """Copy a regular file into a bounded spooled tempfile; return `(spool, size)`.
+def _snapshot_regular(fd: int, *, spool_dir: Path) -> tuple[Any, int]:
+    """Copy the open file *fd* into a bounded spooled tempfile; return `(spool, size)`.
 
-    The snapshot is taken FIRST so the `TarInfo` size we then record is EXACTLY
-    the number of bytes we hold. A live database truncating the file mid-capture
-    (`VACUUM`, WAL recycling) between our `lstat` and the read would otherwise
+    Takes ownership of *fd*. The snapshot is taken FIRST so the `TarInfo` size
+    we then record is EXACTLY the number of bytes we hold. A live database
+    truncating the file mid-capture (`VACUUM`, WAL recycling) would otherwise
     make the header claim more bytes than exist — `tarfile` raises "unexpected
     end of data" AFTER emitting the header + partial payload, misaligning the
-    whole stream into a silently corrupt archive (finding #2). `None` when the
-    file vanished before we could open it (a live DB removing WAL/tmp files) — the
-    caller skips + manifest-reports it, never a partial member. A snapshot larger
-    than the in-RAM bound spills into *spool_dir* (the `0o700` backups dir, the
-    same filesystem the tar lands on) — never the system tempdir, which is often
-    a size-limited tmpfs a multi-GB database segment would exhaust.
+    whole stream into a silently corrupt archive (finding #2). A snapshot
+    larger than the in-RAM bound spills into *spool_dir* (the `0o700` backups
+    dir, the same filesystem the tar lands on) — never the system tempdir,
+    which is often a size-limited tmpfs a multi-GB database segment would exhaust.
     """
-    spool: Any = tempfile.SpooledTemporaryFile(max_size=_SNAPSHOT_SPOOL_MAX, dir=str(spool_dir))
-    try:
-        with open(path, "rb") as fh:
+    with os.fdopen(fd, "rb") as fh:
+        spool: Any = tempfile.SpooledTemporaryFile(max_size=_SNAPSHOT_SPOOL_MAX, dir=str(spool_dir))
+        try:
             shutil.copyfileobj(fh, spool)
-    except FileNotFoundError:
-        spool.close()
-        return None
-    except BaseException:
-        spool.close()
-        raise
+        except BaseException:
+            spool.close()
+            raise
     size = spool.tell()
     spool.seek(0)
     return spool, size
 
 
-def _pack_volume_tar(
-    service_root: Path,
-    service: str,
-    entries: list[Path],
-    manifest: dict[str, Any],
-    tmp_tar: Path,
-) -> None:
-    """Pack the service tree + manifest into *tmp_tar* — fd-based so the fsync is real.
+def _pack_volume_tar(root_fd: int, service: str, manifest: dict[str, Any], tmp_tar: Path) -> int:
+    """Walk *root_fd* by directory fd and pack it + the manifest into *tmp_tar*.
 
-    Members: the service tree under `services/<service>/**` (dirs `0o700`,
-    files `0o600`, arcnames sorted) then `volume-manifest.json` (`0o600`)
-    LAST — so a file that vanishes between capture and pack (a live database
-    rewriting its files) is recorded in the manifest `skipped` list before it is
-    serialized, never dropped silently (finding #2 / #8). Each regular file is
-    snapshotted via `_snapshot_regular` so its recorded size matches its
-    payload exactly (no misaligned partial member). Numeric `uid`/`gid` are
-    recorded for forensics; they are NOT re-applied on restore — under the
-    daemon-uid posture plain extraction as the daemon user yields the
-    correct ownership (finding #3). `O_CREAT|O_EXCL` opens at `0o600`, then
-    flush + fsync before the caller's `os.replace`.
+    Every name is opened relative to its directory fd with `O_NOFOLLOW`
+    (folders also `O_DIRECTORY`), so a folder the database swaps for a link
+    or a special file mid-walk is refused before its target is opened, and
+    nothing outside the service tree is ever read. Members:
+    `services/<service>/**` (dirs `0o700`, files `0o600`, names sorted within
+    each directory, a directory's files before its subdirectories) then
+    `volume-manifest.json` (`0o600`) LAST, so every entry skipped during the
+    walk — a link, a special file, or one a live database removed — is in its
+    `skipped` list. Numeric `uid`/`gid` are recorded for forensics; they are
+    NOT re-applied on restore — under the daemon-uid posture plain extraction
+    as the daemon user yields the correct ownership (finding #3). `O_CREAT|O_EXCL` opens at `0o600`,
+    then flush + fsync before the caller's `os.replace`.
+
+    Returns:
+        The number of regular files packed.
     """
-    prefix = PurePosixPath("services") / service
-    ordered = sorted(entries, key=lambda p: p.relative_to(service_root).as_posix())
-    now = int(datetime.now(timezone.utc).timestamp())
+    skipped: list[str] = manifest["skipped"]
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    packed = 0
+
+    def _pack_dir(tar: tarfile.TarFile, dirfd: int, arcdir: PurePosixPath) -> None:
+        # One open fd per level of depth, like `os.fwalk`, which opens a folder
+        # without `O_NOFOLLOW` and so cannot be used here.
+        nonlocal packed
+        st = os.fstat(dirfd)
+        info = tarfile.TarInfo(name=arcdir.as_posix())
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o700
+        info.uid, info.gid, info.mtime = st.st_uid, st.st_gid, int(st.st_mtime)
+        tar.addfile(info)
+        with os.scandir(dirfd) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        subdirs = []
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                subdirs.append(entry.name)
+                continue
+            opened = _open_regular_at(entry.name, dirfd)
+            if opened is None:
+                skipped.append(entry.name)
+                continue
+            src_fd, st = opened
+            spool, size = _snapshot_regular(src_fd, spool_dir=tmp_tar.parent)
+            try:
+                info = tarfile.TarInfo(name=(arcdir / entry.name).as_posix())
+                info.type = tarfile.REGTYPE
+                info.mode = 0o600
+                info.uid, info.gid, info.mtime = st.st_uid, st.st_gid, int(st.st_mtime)
+                info.size = size
+                tar.addfile(info, spool)
+            finally:
+                spool.close()
+            packed += 1
+        for name in subdirs:
+            try:
+                subfd = os.open(name, dir_flags, dir_fd=dirfd)
+            except FileNotFoundError:
+                # Removed by a live database: benign on a best-effort live
+                # snapshot, so skip + record it (finding #8).
+                skipped.append(name)
+                continue
+            except OSError as exc:
+                # Swapped for a link or a non-directory since the listing:
+                # Linux refuses it (ELOOP/ENOTDIR) before opening any target.
+                # Anything else (EACCES: a tree the daemon user cannot read)
+                # fails LOUDLY — never a tar silently missing data (ddeea7a).
+                if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+                    raise
+                skipped.append(name)
+                continue
+            try:
+                _pack_dir(tar, subfd, arcdir / name)
+            finally:
+                os.close(subfd)
 
     fd = os.open(tmp_tar, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "wb") as fobj:
         with tarfile.open(fileobj=fobj, mode="w:gz") as tar:
-            # The top-level service dir, so the tree always round-trips.
-            top = tarfile.TarInfo(name=prefix.as_posix())
-            top.type = tarfile.DIRTYPE
-            top.mode = 0o700
-            top.mtime = now
-            try:
-                root_st = service_root.lstat()
-                top.uid = root_st.st_uid
-                top.gid = root_st.st_gid
-            except OSError:  # pragma: no cover — service_root validated by the caller
-                pass
-            tar.addfile(top)
-            for path in ordered:
-                arcname = (prefix / path.relative_to(service_root).as_posix()).as_posix()
-                try:
-                    st = path.lstat()
-                except FileNotFoundError:
-                    # Removed by a live database between capture and pack —
-                    # best-effort live copy by design: skip + manifest-report it.
-                    manifest["skipped"].append(path.name)
-                    continue
-                if stat.S_ISDIR(st.st_mode):
-                    info = tarfile.TarInfo(name=arcname)
-                    info.type = tarfile.DIRTYPE
-                    info.mode = 0o700
-                    info.uid = st.st_uid
-                    info.gid = st.st_gid
-                    info.mtime = int(st.st_mtime)
-                    tar.addfile(info)
-                elif stat.S_ISREG(st.st_mode):
-                    snap = _snapshot_regular(path, spool_dir=tmp_tar.parent)
-                    if snap is None:  # vanished between the lstat and the open
-                        manifest["skipped"].append(path.name)
-                        continue
-                    spool, size = snap
-                    try:
-                        info = tarfile.TarInfo(name=arcname)
-                        info.type = tarfile.REGTYPE
-                        info.mode = 0o600
-                        info.uid = st.st_uid
-                        info.gid = st.st_gid
-                        info.size = size
-                        info.mtime = int(st.st_mtime)
-                        tar.addfile(info, spool)
-                    finally:
-                        spool.close()
-                # Anything else was filtered by the capture; skip silently.
-            # Manifest LAST: its `skipped` list now reflects pack-time vanishes.
+            _pack_dir(tar, root_fd, PurePosixPath("services") / service)
+            # Manifest LAST: its `skipped` list is complete now.
             manifest_bytes = json.dumps(manifest, indent=2).encode("utf-8")
             minfo = tarfile.TarInfo(name="volume-manifest.json")
             minfo.type = tarfile.REGTYPE
             minfo.mode = 0o600
             minfo.size = len(manifest_bytes)
-            minfo.mtime = now
+            minfo.mtime = int(datetime.now(timezone.utc).timestamp())
             tar.addfile(minfo, io.BytesIO(manifest_bytes))
         fobj.flush()
         os.fsync(fobj.fileno())
+    return packed
 
 
 def create_volume_backup(
@@ -610,13 +590,13 @@ def create_volume_backup(
 ) -> VolumeBackupResult:
     """Stage + pack a per-database volume tar; return its metadata.
 
-    Captures `<data_dir>/services/<service>/**` under the P14c lstat allowlist
-    (regular files + dirs only; symlinks/specials skipped + manifest-reported)
-    and promotes it via tmp-then-`os.replace` (dir `0o700`, tar `0o600`).
-    The tar holds all database data **and the SCRAM password verifiers** but
-    NEVER the secrets master key or `.enc` ciphertexts. Every failure is
-    wrapped in `BackupError` with a path-free message (M3); a leftover
-    `.tmp` tar is always unlinked.
+    Captures `<data_dir>/services/<service>/**` by directory fd (regular files
+    + dirs only; links are never followed and specials never read, they are
+    skipped + manifest-reported) and promotes it via tmp-then-`os.replace`
+    (dir `0o700`, tar `0o600`). The tar holds all database data **and the SCRAM
+    password verifiers** but NEVER the secrets master key or `.enc`
+    ciphertexts. Every failure is wrapped in `BackupError` with a path-free
+    message (M3); a leftover `.tmp` tar is always unlinked.
     """
     backups = data_dir / "backups"
     backups.mkdir(parents=True, exist_ok=True)
@@ -633,31 +613,35 @@ def create_volume_backup(
         # data tree. A row created but never launched has no data dir (or an empty
         # one); restoring such a "backup" later would rmtree + replace real data
         # with an empty tree. Fail loudly with an actionable, path-free message.
-        if service_root.is_symlink():
+        try:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            root_fd = os.open(service_root, flags)
+        except FileNotFoundError:
+            raise BackupError(_NO_VOLUME_DATA) from None
+        except OSError as exc:
+            # Linux reports a symlink opened O_DIRECTORY|O_NOFOLLOW as ENOTDIR,
+            # the same as a regular file.
+            if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+                raise
+            if not service_root.is_symlink():
+                raise BackupError(_NO_VOLUME_DATA) from None
             raise BackupError(
                 "volume backup failed: the database data path is a symlink — refusing to capture it"
-            )
-        if not service_root.is_dir():
-            raise BackupError(
-                "volume backup failed: this database has no on-disk data yet — "
-                "has it launched? (create and start it, then back it up)"
-            )
-        skipped: list[str] = []
-        entries = _collect_volume_entries(service_root, skipped)
-        if not any(p.is_file() for p in entries):
-            raise BackupError(
-                "volume backup failed: this database has no on-disk data yet — "
-                "has it launched? (create and start it, then back it up)"
-            )
-        manifest: dict[str, Any] = {
-            "version": 1,
-            "service": service,
-            "backend": backend,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "contents": {"volumes": _volume_names(service_root)},
-            "skipped": skipped,
-        }
-        _pack_volume_tar(service_root, service, entries, manifest, tmp_tar)
+            ) from None
+        try:
+            manifest: dict[str, Any] = {
+                "version": 1,
+                "service": service,
+                "backend": backend,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "contents": {"volumes": _volume_names(service_root)},
+                "skipped": [],
+            }
+            packed = _pack_volume_tar(root_fd, service, manifest, tmp_tar)
+        finally:
+            os.close(root_fd)
+        if not packed:
+            raise BackupError(_NO_VOLUME_DATA)
         final = backups / basename
         os.replace(tmp_tar, final)
         fsync_dir(backups)

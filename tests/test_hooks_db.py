@@ -158,3 +158,39 @@ async def test_get_live_hook_returns_the_project_id(queries):
     assert row.hook_id == hook.hook_id
     assert project_id == "prj-1"
     assert await queries.get_live_hook(hook.hook_id, "other") is None
+
+
+async def test_apply_declared_hooks_refuses_the_seventeenth_under_the_lock(queries):
+    """F118: the declaration write re-judges the cap itself, so a racing add cannot pass it."""
+    from nerdit.db.queries.hooks import MAX_HOOKS_PER_SERVICE, HookLimitReached
+
+    job = await queries.create_job(_job("shop"))
+    for i in range(MAX_HOOKS_PER_SERVICE):
+        assert (await _add(queries, job, name=f"h{i}"))[0] == "inserted"
+
+    with pytest.raises(HookLimitReached):
+        await queries.apply_declared_hooks(
+            "shop", job.id, {"h0": {**SPEC, "path": "/v2"}, "x": SPEC}
+        )
+    hooks = {h.name: h for h in await queries.list_hooks("shop")}
+    # Nothing written: neither the new row nor the update of the live one.
+    assert len(hooks) == MAX_HOOKS_PER_SERVICE and hooks["h0"].path == SPEC["path"]
+    # Re-declaring live names only still applies at the cap.
+    await queries.apply_declared_hooks("shop", job.id, {"h0": {**SPEC, "path": "/v2"}})
+    assert {h.name: h.path for h in await queries.list_hooks("shop")}["h0"] == "/v2"
+
+
+async def test_the_seventeenth_live_hook_is_refused_and_a_revoke_frees_a_slot(queries):
+    """F118: at most 16 live hooks per service; revoked rows are kept but do not count."""
+    from nerdit.db.queries.hooks import MAX_HOOKS_PER_SERVICE
+
+    job = await queries.create_job(_job("shop"))
+    for i in range(MAX_HOOKS_PER_SERVICE):
+        assert (await _add(queries, job, name=f"h{i}"))[0] == "inserted"
+
+    assert await _add(queries, job, name="h16") == ("limit_reached", None)
+    assert (await _add(queries, job, name="h0"))[0] == "exists"  # idempotent at the cap
+    assert len(await queries.list_hooks("shop")) == MAX_HOOKS_PER_SERVICE
+
+    assert await queries.remove_hook("shop", "h0") is True
+    assert (await _add(queries, job, name="h16"))[0] == "inserted"

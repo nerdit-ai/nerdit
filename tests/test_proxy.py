@@ -14,6 +14,10 @@ import hashlib
 import json
 import logging
 import os
+import re
+import stat
+import subprocess
+import sys
 import time
 
 import httpx
@@ -218,7 +222,8 @@ async def test_caddy_route_obj_path_mode():
 
 
 async def test_every_app_route_deletes_the_hook_carriers():
-    """Only the mux asserts X-Nerdit-Hook-*: a LAN or custom-domain request can't forge them."""
+    """Only the mux asserts X-Nerdit-Hook-* and only the daemon's own call sets
+    X-Nerdit-Schedule-*: a LAN or custom-domain request can forge neither."""
     from nerdit.core.proxy.routing import _strips_hook_carriers
 
     mgr = _manager()
@@ -231,7 +236,13 @@ async def test_every_app_route_deletes_the_hook_carriers():
         "x-nerdit-hook",
         "x-nerdit-hook-delivery",
         "x-nerdit-hook-received-at",
+        "x-nerdit-schedule",
+        "x-nerdit-schedule-run",
+        "x-nerdit-schedule-token",
     ]
+    # A route written before the schedule carriers reads as drift, so it is rewritten once.
+    proxy["headers"]["request"]["delete"] = proxy["headers"]["request"]["delete"][:3]
+    assert not _strips_hook_carriers(path_obj)
     # A route written by an older daemon reads as drift (no dial), so reconcile rewrites it.
     del proxy["headers"]
     assert not _strips_hook_carriers(path_obj)
@@ -608,9 +619,18 @@ async def test_caddy_admin_upsert_appends_then_replaces():
     await admin.aclose()
 
 
-#: The hook-carrier delete every app reverse_proxy carries (routing.HOOK_CARRIERS).
+#: The carrier delete every app reverse_proxy carries (routing.HOOK_CARRIERS).
 _STRIP = {
-    "request": {"delete": ["x-nerdit-hook", "x-nerdit-hook-delivery", "x-nerdit-hook-received-at"]}
+    "request": {
+        "delete": [
+            "x-nerdit-hook",
+            "x-nerdit-hook-delivery",
+            "x-nerdit-hook-received-at",
+            "x-nerdit-schedule",
+            "x-nerdit-schedule-run",
+            "x-nerdit-schedule-token",
+        ]
+    }
 }
 
 
@@ -770,6 +790,56 @@ async def test_caddy_admin_delete_route_retries_once_on_remote_protocol_error():
     assert await admin.delete_route("nerdit-route-a") is True
     assert calls["n"] == 2
     await admin.aclose()
+
+
+async def test_caddy_admin_ignores_environment_proxies(monkeypatch):
+    """F24: routes, edge-auth hashes and TLS config never go to an environment proxy.
+
+    Built without a transport: an explicit one already disables env proxies in httpx.
+    """
+    monkeypatch.setenv("ALL_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    admin = CaddyAdmin("localhost:2019")
+    assert admin._client._mounts == {}
+    await admin.aclose()
+    admin = CaddyAdmin("unix//tmp/nerdit-test/caddy/admin.sock")
+    assert admin._client._mounts == {}
+    await admin.aclose()
+
+
+async def test_caddy_admin_speaks_http_over_a_unix_socket(tmp_path):
+    """F49: a `unix/` admin address dials the socket; ping and a route upsert reach it."""
+    seen: list[str] = []
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:  # keep-alive: one connection carries every request
+                head = (await reader.readuntil(b"\r\n\r\n")).decode()
+                length = re.search(r"(?im)^content-length: *(\d+)", head)
+                await reader.readexactly(int(length[1]) if length else 0)
+                seen.append(" ".join(head.split(" ", 2)[:2]))
+                writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                await writer.drain()
+        except asyncio.IncompleteReadError:
+            writer.close()
+
+    sock = tmp_path / "admin.sock"
+    server = await asyncio.start_unix_server(serve, path=str(sock))
+    admin = CaddyAdmin(f"unix/{sock}")
+    try:
+        assert await admin.ping() is True
+        await admin.upsert_route({"@id": "nerdit-route-a"})
+    finally:
+        await admin.aclose()
+        server.close()
+        await server.wait_closed()
+    assert seen == ["GET /config/", "PATCH /id/nerdit-route-a"]
+    # Nothing listening on the path reads as "down", never as an error.
+    sock.unlink(missing_ok=True)  # 3.13 removes it on close
+    dead = CaddyAdmin(f"unix/{sock}")
+    assert await dead.ping() is False
+    await dead.aclose()
 
 
 async def test_caddy_admin_delete_route_propagates_after_one_retry():
@@ -2523,6 +2593,65 @@ async def test_start_fresh_spawn_then_becomes_available(queries):
     await admin.aclose()
 
 
+async def test_start_kills_a_live_pid_that_does_not_answer_before_spawning(queries):
+    # Upgrade path (F49): an older daemon's Caddy still runs on localhost:2019
+    # while the new admin socket is silent. It must be reaped before the spawn,
+    # or it keeps the old admin port and 80/443 and `_spawn` loses its pid.
+    order: list[str] = []
+    admin = CaddyAdmin(
+        "localhost:2019", transport=httpx.MockTransport(lambda r: httpx.Response(503))
+    )
+    mgr = ProxyManager(
+        queries, ProxySettings(enabled=True), hostname="box", data_dir="/tmp/n", admin=admin
+    )
+    mgr._binary = "/usr/bin/caddy"
+    mgr._pid_alive = lambda: True
+
+    async def fake_kill() -> None:
+        order.append("kill")
+
+    mgr._kill = fake_kill
+    mgr._spawn = lambda: order.append("spawn")
+    mgr._wait_ready = _never_ready
+    await mgr.start()
+
+    assert order == ["kill", "spawn"]
+    await admin.aclose()
+
+
+async def test_spawn_keeps_the_caddy_storage_root_0700(tmp_path, monkeypatch, umask_022):
+    """The admin socket and the CA key live in `caddy/`: a wider dir is tightened.
+
+    `caddy.log` is created 0600 whatever the process umask (F94).
+    """
+    (tmp_path / "caddy").mkdir()
+    (tmp_path / "caddy").chmod(0o755)
+    mgr = ProxyManager(None, ProxySettings(enabled=True), hostname="box", data_dir=tmp_path)
+    mgr._binary = "/usr/bin/caddy"
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: type("P", (), {"pid": 2**31 - 1})())
+
+    mgr._spawn()
+
+    assert stat.S_IMODE((tmp_path / "caddy").stat().st_mode) == 0o700
+    assert stat.S_IMODE((tmp_path / "caddy.log").stat().st_mode) == 0o600
+    listen = json.loads((tmp_path / "caddy-bootstrap.json").read_text())["admin"]["listen"]
+    assert listen == f"unix/{tmp_path}/caddy/admin.sock|0600"
+
+
+async def test_spawn_refuses_a_unix_admin_path_that_is_not_a_socket(tmp_path, monkeypatch):
+    """Caddy unlinks any non-directory at its listen path before binding."""
+    key = tmp_path / "secrets.key"
+    key.write_bytes(b"k")
+    settings = ProxySettings(enabled=True, admin_addr=f"unix/{key}")
+    mgr = ProxyManager(None, settings, hostname="box", data_dir=tmp_path)
+    mgr._binary = "/usr/bin/caddy"
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("spawned"))
+
+    with pytest.raises(RuntimeError, match="not a socket"):
+        mgr._spawn()
+    assert key.read_bytes() == b"k"
+
+
 async def test_start_refuses_foreign_caddy_when_pid_not_ours(queries):
     # start()'s OWN foreign-refusal branch (distinct from _ensure_alive's): the
     # admin port answers, carries no nerdit server, and we track no pid of our
@@ -2627,10 +2756,20 @@ async def test_pid_alive_false_when_no_pid_file(tmp_path):
     assert mgr._pid_alive() is False
 
 
-async def test_pid_alive_true_for_a_live_process(tmp_path):
+async def test_pid_alive_only_for_a_live_process_run_on_our_bootstrap(tmp_path):
+    """The pid file outlives a reboot, and callers kill what this accepts: a reused
+    pid of an unrelated process is not ours."""
     mgr = ProxyManager(None, ProxySettings(enabled=True), hostname="box", data_dir=tmp_path)
-    mgr._pid_file.write_text(str(os.getpid()))  # our own process is definitely alive
-    assert mgr._pid_alive() is True
+    mgr._pid_file.write_text(str(os.getpid()))  # alive, but not run on our bootstrap
+    assert mgr._pid_alive() is False
+    sleep = "import time; time.sleep(60)"
+    ours = subprocess.Popen([sys.executable, "-c", sleep, str(mgr._bootstrap_file)])
+    try:
+        mgr._pid_file.write_text(str(ours.pid))
+        assert mgr._pid_alive() is True
+    finally:
+        ours.kill()
+        ours.wait()
 
 
 async def test_pid_alive_false_for_garbage_or_dead_pid(tmp_path):
@@ -4307,9 +4446,16 @@ async def test_bootstrap_disables_admin_config_persistence(queries):
     """S-W7 / F5: Caddy must not autosave a config carrying bcrypt material."""
     mgr = _manager()
     assert mgr._bootstrap_config()["admin"] == {
-        "listen": mgr._settings.admin_addr,
+        "listen": "unix//tmp/nerdit-test/caddy/admin.sock|0600",
         "config": {"persist": False},
     }
+
+
+async def test_bootstrap_keeps_an_explicit_tcp_admin_addr_unsuffixed():
+    """The TCP opt-in reaches Caddy as written; the `|0600` suffix is unix-only."""
+    assert _manager(admin_addr="localhost:2019")._bootstrap_config()["admin"]["listen"] == (
+        "localhost:2019"
+    )
 
 
 async def test_tls_latch_skips_admin_io_when_converged(queries):
@@ -4694,7 +4840,10 @@ async def test_bootstrap_with_acme_off_is_byte_identical_to_wp1():
     mgr = _manager()
 
     assert mgr._bootstrap_config() == {
-        "admin": {"listen": "localhost:2019", "config": {"persist": False}},
+        "admin": {
+            "listen": "unix//tmp/nerdit-test/caddy/admin.sock|0600",
+            "config": {"persist": False},
+        },
         "storage": {"module": "file_system", "root": "/tmp/nerdit-test/caddy"},
         "apps": {
             "pki": {"certificate_authorities": {"local": {"install_trust": False}}},

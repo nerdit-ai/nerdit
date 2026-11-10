@@ -283,6 +283,15 @@ def test_acme_http_port_may_not_collide_with_the_admin_port():
     assert "[proxy].admin_addr" in str(exc.value)
 
 
+def test_the_admin_socket_has_no_port_to_clash_with():
+    """A ``:<digits>`` inside a unix socket path is not a port (F49)."""
+    ProxySettings(
+        enabled=True,
+        admin_addr="unix//run/admin.sock:2019",
+        acme={"enabled": True, "email": "ops@example.com", "http_port": 2019},
+    )
+
+
 def test_a_disabled_acme_block_is_inert_config():
     """Both cross-field rules are gated on ``acme.enabled``: an off block
     describes a listener that does not exist, so it cannot 422 a document that

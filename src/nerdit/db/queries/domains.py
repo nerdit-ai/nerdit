@@ -17,9 +17,15 @@ from nerdit.db.rows import ServiceDomain
 
 from ._base import QueriesBase, _serialized
 
-#: Outcome of `DomainQueries.add_service_domain` — four distinct facts the
-#: route maps to four distinct answers (200 created / 200 idempotent / 409 / 404).
-AddDomainOutcome = Literal["inserted", "exists", "taken", "no_service", "hosted_only"]
+#: Outcome of `DomainQueries.add_service_domain` — distinct facts the route
+#: maps to distinct answers (200 created / 200 idempotent / 409 / 404).
+AddDomainOutcome = Literal[
+    "inserted", "exists", "taken", "no_service", "hosted_only", "limit_reached"
+]
+
+#: (F118) Every proxy tick walks every domain row and emits one Caddy route each.
+# ponytail: fixed per-service constant, make it a [proxy] key if an operator needs more.
+MAX_DOMAINS_PER_SERVICE = 16
 
 _SELECT = "SELECT domain, service_name, acme, kind, created_at FROM service_domains"
 
@@ -52,9 +58,10 @@ class DomainQueries(QueriesBase):
 
         Returns:
             ("inserted", row), ("exists", row), ("taken", row),
-            ("no_service", None) or ("hosted_only", None). A taken response may
-            name the domain, never the other service; the returned row is for
-            internal comparison only.
+            ("no_service", None), ("hosted_only", None) or ("limit_reached", None)
+            when the service already holds `MAX_DOMAINS_PER_SERVICE`. A taken
+            response may name the domain, never the other service; the returned
+            row is for internal comparison only.
         """
         await self._db.conn.execute("BEGIN IMMEDIATE")
         try:
@@ -98,6 +105,14 @@ class DomainQueries(QueriesBase):
                     existing = existing.model_copy(update={"acme": resolved})
                 await self._db.conn.commit()
                 return "exists", existing
+
+            cursor = await self._db.conn.execute(
+                "SELECT COUNT(*) FROM service_domains WHERE service_name = ?", (service_name,)
+            )
+            held = await cursor.fetchone()
+            if held is not None and held[0] >= MAX_DOMAINS_PER_SERVICE:
+                await self._db.conn.execute("ROLLBACK")
+                return "limit_reached", None
 
             await self._db.conn.execute(
                 "INSERT INTO service_domains (domain, service_name, acme, kind) "

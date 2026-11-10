@@ -203,7 +203,7 @@ async def test_mcp_list_exposes_only_the_reviewed_surface(delegated):
         json=_rpc("tools/list"),
         headers={**_MCP_HEADERS, "Authorization": f"Bearer {LINK}"},
     )
-    assert len(_sse_result(node)["result"]["tools"]) == 67
+    assert len(_sse_result(node)["result"]["tools"]) == 76
 
 
 @pytest.mark.parametrize(
@@ -412,6 +412,27 @@ async def test_project_and_variable_native_tools_remain_usable(delegated):
     assert "remediation" in diagnosis.text and "error" not in _sse_result(diagnosis)["result"]
 
 
+async def test_the_cloud_actor_reaches_inner_hop_and_denial_rows(delegated):
+    d = delegated
+    d.headers = {
+        **d.headers,
+        "x-nerdit-actor": "ana@example.com",
+        "x-nerdit-actor-role": "deployer",
+    }
+    variable = await _mcp(d, "set_variable", {"project": d.project.id, "values": {"MODE": "ok"}})
+    assert variable.status_code == 200, variable.text
+    refused = await d.client.post(
+        PROJECT_MCP_PATH, json=_rpc("resources/list"), headers={**_MCP_HEADERS, **d.headers}
+    )
+    assert refused.status_code == 403
+    items, _ = await d.queries.list_audit_log(limit=10)
+    assert [(e.action, e.result, e.principal_id, e.actor_id, e.actor_role) for e in items] == [
+        ("POST /project-mcp", "denied", OWNER, "ana@example.com", "deployer"),
+        ("variable.set", "ok", OWNER, "ana@example.com", "deployer"),
+    ]
+    assert transport._REQUEST_ACTOR.get() is None
+
+
 @pytest.mark.parametrize("read", [False, True])
 async def test_service_variables_require_a_live_project_member(delegated, read):
     d = delegated
@@ -427,3 +448,30 @@ async def test_service_variables_require_a_live_project_member(delegated, read):
     assert result.status_code == 403, result.text
     assert "RETIRED_KEY" not in result.text and "retired-private-value" not in result.text
     assert d.mgr.load("asso") == {"RETIRED_KEY": "retired-private-value"}
+
+
+async def test_tunnel_bearer_cannot_be_swapped_for_a_local_admin_one(delegated):
+    """F19: the inner hop replays the link capability, never a second local bearer."""
+    d = delegated
+    call = _rpc(
+        "tools/call", name="set_variable", arguments={"project": d.project.id, "values": {"M": "1"}}
+    )
+    refused = await d.client.post(
+        "/api/mcp",
+        json=call,
+        headers=[
+            *_MCP_HEADERS.items(),
+            ("Authorization", f"Bearer {LINK}"),
+            ("Authorization", f"Bearer {LEGACY}"),
+        ],
+    )
+    assert refused.status_code == 400
+    assert refused.json()["code"] == "auth.duplicate_authorization"
+    ok = await d.client.post(
+        "/api/mcp", json=call, headers={**_MCP_HEADERS, "Authorization": f"Bearer {LINK}"}
+    )
+    assert ok.status_code == 200, ok.text
+    items, _ = await d.queries.list_audit_log(limit=10)
+    assert [(e.action, e.result, e.principal_id) for e in items if e.result == "ok"] == [
+        ("variable.set", "ok", OWNER)
+    ]

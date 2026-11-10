@@ -26,7 +26,6 @@ from nerdit.daemon.audit import audit_params, record_out_of_band
 from nerdit.daemon.auth import (
     QuotaExceeded,
     current_principal,
-    is_link_token_id,
     require_owner_or_admin,
 )
 from nerdit.daemon.errors import NerditError
@@ -225,13 +224,9 @@ async def run_service_command(
     # token's effective quota, which is the failure mode the claim exists to
     # prevent.
     try:
-        # A synthetic node-link principal (`link:<node_id>`) has no
-        # `api_tokens` row, and `count_active_jobs_public` is fail-closed
-        # (missing row => cap 0) — charging it there would refuse EVERY
-        # tunneled run. The tunnel's role ceiling is submitter and the
-        # daemon-wide D-P20-2 cap (claimed above) still binds; there is no
-        # per-token row cap to enforce.
-        if token_id is not None and not is_link_token_id(token_id):
+        # A `link:<node_id>` tunnel principal has no `api_tokens` row; the
+        # read charges it the operator's `[link].max_concurrent_jobs` instead.
+        if token_id is not None:
             active, cap = await queries.count_active_jobs_public(token_id)
             if cap is not None and active + pending > cap:
                 raise QuotaExceeded(
@@ -372,9 +367,10 @@ def _precondition_error(
 ) -> NerditError:
     """Map a controller-side `RunPreconditionError` to its §1.2 envelope.
 
-    The four reasons are the authoritative re-checks behind the route's fast
+    The five reasons are the authoritative re-checks behind the route's fast
     pre-flight: the row vanished (or was terminally stopped) between resolve and
-    launch, the image is gone, another run/release claimed the service first, or
+    launch, the image is gone, the image is another app's build on a non-admin
+    row, another run/release claimed the service first, or
     the daemon-wide `[services].max_concurrent_runs` cap is saturated. An
     unknown reason falls back to the same 409 the in-progress family uses rather
     than a bare 500 — a new reason must never escape as an unstructured error
@@ -388,6 +384,17 @@ def _precondition_error(
             "run.no_image",
             f"Service '{ident}' has no runnable image.",
             hint="Deploy it first (`nerdit deploy`); the image may also have been pruned.",
+        )
+    if exc.reason == "foreign_image":
+        return NerditError(
+            403,
+            "service.foreign_image",
+            f"Service '{ident}' runs another app's build or an image id; deploy your "
+            "own source or ask an admin.",
+            hint=(
+                "Deploy this app's source with `nerdit deploy`, or name a public image "
+                "with a tag (`name:tag`): a bare hex name reads as an image id."
+            ),
         )
     if exc.reason == "too_many_runs":
         return NerditError(

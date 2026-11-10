@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import signal
+import stat
 import subprocess
 import time
 from collections.abc import Sequence
@@ -27,11 +28,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _cmdline(pid: int) -> str:
+    """Return a process's command line, or "" when it cannot be read."""
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+    except OSError:
+        pass
+    try:  # macOS has no /proc
+        return subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 class CaddySupervisorMixin:
     """Owns the Caddy subprocess: spawn, kill, ready-poll, respawn backoff."""
 
     # -- state provided by ProxyManager.__init__ (composed, never set here) --
     _settings: ProxySettings
+    _admin_addr: str
     _admin: CaddyAdmin
     _binary: str | None
     _proc: subprocess.Popen[bytes] | None
@@ -69,29 +85,50 @@ class CaddySupervisorMixin:
     # -- process lifecycle ----------------------------------------------------
 
     def _pid_alive(self) -> bool:
-        """Return `True` when the recorded Caddy PID is a live process."""
+        """Return `True` when the recorded PID is a live Caddy run on our bootstrap.
+
+        Callers kill what this accepts, and the pid file outlives a crash or a
+        reboot, so a reused pid whose command line lacks our bootstrap path is not ours.
+        """
         if not self._pid_file.exists():
             return False
         try:
             pid = int(self._pid_file.read_text().strip())
             os.kill(pid, 0)
-            return True
         except (ValueError, ProcessLookupError, PermissionError):
             return False
+        return str(self._bootstrap_file) in _cmdline(pid)
 
     def _spawn(self) -> None:
         """Launch `caddy run --config <bootstrap.json>` detached.
 
         The bootstrap config (native JSON — no adapter) is written to disk and
-        passed at launch so Caddy binds *our* configured `admin_addr` (not the
-        hard-coded default :2019, which a system Caddy may already own) and comes
-        up with the `nerdit` server + internal-CA TLS already loaded. Every
-        subsequent route change still goes through the admin API, never a reload.
+        passed at launch so Caddy binds *our* admin address (not its built-in
+        :2019, which a system Caddy may already own) and comes up with the
+        `nerdit` server + internal-CA TLS already loaded. Every subsequent route
+        change still goes through the admin API, never a reload. The storage root
+        holds the admin socket and the CA key, so it is kept 0700, and a new
+        `caddy.log` is created 0600; Caddy itself replaces a stale socket file
+        when it binds.
+
+        Raises:
+            RuntimeError: The unix admin path holds something other than a socket,
+                which Caddy would unlink before binding.
         """
+        sock = self._admin_addr.removeprefix("unix/")
+        is_unix = sock != self._admin_addr
+        if is_unix and os.path.lexists(sock) and not stat.S_ISSOCK(os.lstat(sock).st_mode):
+            raise RuntimeError(
+                f"[proxy].admin_addr path {sock} exists and is not a socket; "
+                "refusing to start Caddy, which would delete it"
+            )
         self._data_dir.mkdir(parents=True, exist_ok=True)
-        self._storage_root.mkdir(parents=True, exist_ok=True)
+        self._storage_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self._storage_root.stat().st_mode & 0o077:  # pre-existing, wider
+            self._storage_root.chmod(0o700)
         self._bootstrap_file.write_text(json.dumps(self._bootstrap_config()))
-        log_fh = open(self._log_file, "a")
+        log_fd = os.open(self._log_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        log_fh = os.fdopen(log_fd, "a")
         try:
             self._proc = subprocess.Popen(
                 [
@@ -239,8 +276,8 @@ class CaddySupervisorMixin:
         """Make sure *our* Caddy is up; respawn with backoff if it died.
 
         Ownership is verified by *content* (`has_nerdit_server`), not just
-        reachability or the pid file: the admin port may be answered by a
-        *foreign* Caddy (e.g. a system `caddy.service` on the default :2019), in
+        reachability or the pid file: the admin address may be answered by a
+        *foreign* Caddy (e.g. a system `caddy.service` on a TCP opt-in :2019), in
         which case we must NOT respawn a doomed process or push routes into it.
         Adoption is content-first — mirroring `nerdit.core.proxy.ProxyManager.start` —
         so a live nerdit Caddy with a stale/missing pid file (e.g. an
@@ -269,9 +306,9 @@ class CaddySupervisorMixin:
             if not self._foreign_warned:
                 logger.error(
                     "[proxy] admin API %s is owned by a foreign process (not nerdit); "
-                    "proxy disabled. Set [proxy].admin_addr to a free port or stop the "
-                    "other Caddy.",
-                    self._settings.admin_addr,
+                    "proxy disabled. Stop the other Caddy or set [proxy].admin_addr to "
+                    "a free address.",
+                    self._admin_addr,
                 )
                 self._foreign_warned = True
             self._available = False
@@ -330,8 +367,8 @@ class CaddySupervisorMixin:
         """Tear down the Caddy process (best-effort) and close the admin client.
 
         Reaps our process whenever a pid is tracked — even when disabled — so a
-        leftover nerdit-owned Caddy never outlives the daemon (the pid file is
-        written only by `_spawn`, so a live pid there is ours).
+        leftover nerdit-owned Caddy never outlives the daemon (`_pid_alive` checks
+        the recorded pid is still a Caddy on our bootstrap).
         """
         if self._pid_alive():
             await self._kill()

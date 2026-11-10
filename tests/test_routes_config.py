@@ -8,6 +8,7 @@ auth_token block, validation diagnostics, and the audit row recorded on commit.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -21,15 +22,19 @@ from nerdit.daemon.auth import hash_token
 from nerdit.daemon.errors import RequestIdMiddleware, register_error_handlers
 from nerdit.daemon.middleware import ScopedTokenAuthMiddleware
 from nerdit.daemon.routes.config import router as config_router
-from nerdit.db.models import ApiToken, TokenRole
+from nerdit.db.models import ApiToken, Job, JobKind, TokenRole
 
 LEGACY = "legacy-global"
 ADMIN_RAW = "admin-raw"
 RO_RAW = "ro-raw"
+SUB_RAW = "sub-raw"
 
 _TOKENS = {
     hash_token(ADMIN_RAW): ApiToken(
         id="tok-admin", name="a", role=TokenRole.admin, token_hash=hash_token(ADMIN_RAW)
+    ),
+    hash_token(SUB_RAW): ApiToken(
+        id="tok-sub", name="s", role=TokenRole.submitter, token_hash=hash_token(SUB_RAW)
     ),
     hash_token(RO_RAW): ApiToken(
         id="tok-ro", name="r", role=TokenRole.readonly, token_hash=hash_token(RO_RAW)
@@ -82,6 +87,62 @@ def test_get_section_redacts_secret_and_sets_etag(tmp_path):
     assert resp.status_code == 200
     assert resp.json()["values"]["auth_token"] == "***"
     assert resp.headers.get("ETag")
+
+
+_HOOK = "https://hooks.example.com/services/T000/B000/hook-path-sentinel"
+
+
+def test_readonly_get_is_a_projection_admin_get_is_full(tmp_path):
+    path = _seed(
+        tmp_path,
+        f'[notifications]\ntargets = [{{url = "{_HOOK}"}}]\n'
+        '[proxy]\nadmin_addr = "127.0.0.1:2019"\n',
+    )
+    client = _client(path, _queries())
+    ro_notif = client.get("/api/config/daemon/notifications", headers=_auth(RO_RAW))
+    ro_proxy = client.get("/api/config/daemon/proxy", headers=_auth(RO_RAW))
+    assert ro_notif.json()["values"]["targets"][0]["url"] == "https://hooks.example.com"
+    assert "hook-path-sentinel" not in ro_notif.text
+    assert "admin_addr" not in ro_proxy.json()["values"]
+    ro_all = client.get("/api/config/daemon", headers=_auth(RO_RAW))
+    assert "hook-path-sentinel" not in ro_all.text and "127.0.0.1:2019" not in ro_all.text
+    # submitter is the tunnel principal's permanent cap: Cloud-proxied reads land here.
+    sub_notif = client.get("/api/config/daemon/notifications", headers=_auth(SUB_RAW))
+    assert sub_notif.json()["values"]["targets"][0]["url"] == "https://hooks.example.com"
+
+    admin_notif = client.get("/api/config/daemon/notifications", headers=_auth(ADMIN_RAW))
+    admin_proxy = client.get("/api/config/daemon/proxy", headers=_auth(ADMIN_RAW))
+    assert admin_notif.json()["values"]["targets"][0]["url"] == _HOOK
+    assert admin_proxy.json()["values"]["admin_addr"] == "127.0.0.1:2019"
+
+
+def test_etag_is_not_a_bare_hash_of_the_file(tmp_path):
+    path = _seed(tmp_path, '[daemon]\nauth_token = "weak-token"\n')
+    etag = (
+        _client(path, _queries()).get("/api/config/daemon", headers=_auth(RO_RAW)).headers["ETag"]
+    )
+    store = ConfigStore(path)
+    assert etag != hashlib.sha256(store._serialize(store.load_raw())).hexdigest()
+    # Keyed per store (= per boot): another instance on the same file disagrees.
+    assert etag != store.current_etag()
+
+
+def test_returned_etag_satisfies_the_next_if_match(tmp_path):
+    path = _seed(tmp_path, "[monitor]\ninterval_seconds = 5\n")
+    client = _client(path, _queries())
+    etag = client.get("/api/config/daemon/monitor", headers=_auth(ADMIN_RAW)).headers["ETag"]
+    first = client.put(
+        "/api/config/daemon/monitor",
+        json={"interval_seconds": 7},
+        headers={**_auth(ADMIN_RAW), "Idempotency-Key": "k1", "If-Match": etag},
+    )
+    assert first.status_code == 200
+    second = client.put(
+        "/api/config/daemon/monitor",
+        json={"interval_seconds": 8},
+        headers={**_auth(ADMIN_RAW), "Idempotency-Key": "k2", "If-Match": first.headers["ETag"]},
+    )
+    assert second.status_code == 200
 
 
 def test_get_all_sections(tmp_path):
@@ -310,6 +371,7 @@ def test_section_put_rejection_never_records_the_submitted_value(tmp_path):
         "section": "notifications",
         "dry_run": False,
         "submitted_keys": ["enabled", "targets"],
+        "submitted_key_count": 2,
     }
 
 
@@ -329,7 +391,47 @@ def test_section_put_dry_run_never_records_the_submitted_value(tmp_path):
     assert resp.json()["applied"] is False
     row, frame = _recorded(q, bus)
     assert _CANARY not in row and _CANARY not in frame
-    assert json.loads(row) == {"section": "proxy", "dry_run": True, "submitted_keys": ["acme"]}
+    assert json.loads(row) == {
+        "section": "proxy",
+        "dry_run": True,
+        "submitted_keys": ["acme"],
+        "submitted_key_count": 1,
+    }
+
+
+def test_section_put_stamp_keeps_64_names_and_the_count(tmp_path):
+    """F113: the names stamp is bounded at the route; the count keeps the real size."""
+    q, bus = _queries(), _RecordingBus()
+    _audited_client(_seed(tmp_path, ""), q, bus).put(
+        "/api/config/daemon/proxy",
+        json={f"k{i:03d}": 1 for i in range(70)},
+        params={"dry_run": "true"},
+        headers=_auth(ADMIN_RAW),
+    )
+    row = json.loads(_recorded(q, bus)[0])
+    assert (row["submitted_keys"], row["submitted_key_count"]) == (
+        [f"k{i:03d}" for i in range(64)],
+        70,
+    )
+
+
+def test_apply_stamp_bounds_sections_names_and_name_length(tmp_path):
+    """F113: an over-long section name is cut in the stamp, never used as a lookup key."""
+    q, bus = _queries(), _RecordingBus()
+    sections = {
+        "s" * 100_000: {"k": 1},
+        **{f"x{i:03d}": {f"k{j:03d}": 1 for j in range(70)} for i in range(70)},
+    }
+    resp = _audited_client(_seed(tmp_path, ""), q, bus).post(
+        "/api/config/daemon/apply",
+        json={"sections": sections},
+        params={"dry_run": "true"},
+        headers=_auth(ADMIN_RAW),
+    )
+    assert resp.status_code == 422, resp.text
+    stamp = json.loads(_recorded(q, bus)[0])["submitted_keys"]
+    assert list(stamp) == ["s" * 128] + [f"x{i:03d}" for i in range(63)]
+    assert stamp["x000"] == [f"k{j:03d}" for j in range(64)]
 
 
 def test_section_put_commit_records_changed_key_names_only(tmp_path):
@@ -351,3 +453,39 @@ def test_section_put_commit_records_changed_key_names_only(tmp_path):
         "dry_run": False,
         "changed_keys": ["proxy.acme"],
     }
+
+
+def test_notifications_put_refuses_a_key_an_app_reads(tmp_path):
+    """F48 mirror: a webhook ref may not take a shared key an app references."""
+    path = _seed(tmp_path, "")
+    q = _queries()
+    q.list_jobs = AsyncMock(
+        return_value=[
+            Job(
+                kind=JobKind.service,
+                name="web",
+                service_name="web",
+                config=json.dumps({"env": {"K": "${secrets.shared.HOOK_KEY}"}}),
+            )
+        ]
+    )
+    target = {"url": "https://hooks.example.com/x", "auth_header_ref": "${secrets.shared.HOOK_KEY}"}
+    headers = {**_auth(ADMIN_RAW), "Idempotency-Key": "k1"}
+    for params in ({"dry_run": "true"}, {}):
+        resp = _client(path, q).put(
+            "/api/config/daemon/notifications",
+            json={"enabled": True, "targets": [target]},
+            params=params,
+            headers=headers,
+        )
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "secret.in_use_by_app"
+        assert resp.json()["apps"] == ["web"]
+    assert path.read_text() == ""
+    target["auth_header_ref"] = "${secrets.shared.DAEMON_HOOK_KEY}"
+    resp = _client(path, q).put(
+        "/api/config/daemon/notifications",
+        json={"enabled": True, "targets": [target]},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text

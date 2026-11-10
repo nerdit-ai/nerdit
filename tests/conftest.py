@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from nerdit.db.database import Database
-from nerdit.db.models import Gpu, Job, JobKind, JobStatus
+from nerdit.db.models import ApiToken, Gpu, Job, JobKind, JobStatus
 from nerdit.db.queries import Queries
 
 
@@ -41,6 +42,26 @@ def _isolate_mcp_transport_mode(_mcp_transport_defaults):
     transport._HTTP_MODE, transport._HTTP_HOST, transport._HTTP_PORT = _mcp_transport_defaults
 
 
+@pytest.fixture(autouse=True)
+def _isolate_loopback_dial_state():
+    """Undo the process-wide boot state of `nerdit.utils.net` after each test.
+
+    A daemon lifespan writes `NO_PROXY`/`no_proxy` into `os.environ` and
+    `dial_host` caches its pins; neither may leak into later tests.
+    """
+    from nerdit.utils.net import dial_host
+
+    saved = {name: os.environ.get(name) for name in ("NO_PROXY", "no_proxy")}
+    dial_host.cache_clear()
+    yield
+    dial_host.cache_clear()
+    for name, value in saved.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+
 @pytest.fixture
 async def db():
     """In-memory database fixture."""
@@ -55,6 +76,13 @@ async def db():
 async def queries(db):
     """Queries fixture with in-memory DB."""
     return Queries(db)
+
+
+@pytest.fixture
+async def live_tokens(queries):
+    """Live, uncapped `tok-a`/`tok-b` rows: a reserve fails closed on an unknown owner (F77)."""
+    for token_id in ("tok-a", "tok-b"):
+        await queries.create_api_token(ApiToken(id=token_id, name=token_id, token_hash=token_id))
 
 
 @pytest.fixture
@@ -102,6 +130,14 @@ def sample_service():
         )
 
     return _make
+
+
+@pytest.fixture
+def umask_022():
+    """A permissive umask, so a mode test fails when its explicit mode is reverted."""
+    previous = os.umask(0o022)
+    yield
+    os.umask(previous)
 
 
 @pytest.fixture

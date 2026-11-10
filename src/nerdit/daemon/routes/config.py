@@ -3,7 +3,9 @@
 Admin-only writes are validated, audited and idempotent. Section PUT supports
 If-Match; atomic multi-section apply requires it. Real writes require an
 Idempotency-Key; dry-runs write nothing and waive apply preconditions.
-Restart-required changes are reported explicitly. Mounted under /api only.
+Restart-required changes are reported explicitly. A `[notifications]` ref to a
+shared key an app references is a 409 `secret.in_use_by_app`, dry runs
+included. Mounted under /api only.
 """
 
 from __future__ import annotations
@@ -13,9 +15,15 @@ import logging
 from fastapi import APIRouter, Body, Query, Request, Response
 
 from nerdit.config.store import ConfigError, ConfigStore
-from nerdit.daemon.audit import audit_params
+from nerdit.daemon.audit import (
+    AUDIT_STAMP_NAME_CHARS,
+    AUDIT_STAMP_NAMES,
+    audit_params,
+    stamp_names,
+)
 from nerdit.daemon.auth import require_role
 from nerdit.daemon.errors import NerditError
+from nerdit.daemon.secret_scope import notification_shared_keys, reject_app_referenced
 from nerdit.db.models import (
     ConfigApplyRequest,
     ConfigApplyResponse,
@@ -51,13 +59,13 @@ def _as_nerdit_error(exc: ConfigError) -> NerditError:
 
 @router.get("/config/daemon", response_model=list[ConfigView], operation_id="get_daemon_config")
 async def get_daemon_config(request: Request, response: Response) -> list[ConfigView]:
-    """Return every daemon config section (secrets redacted)."""
-    require_role(request, TokenRole.readonly, TokenRole.submitter, TokenRole.admin)
+    """Return every daemon config section (secrets redacted, role-aware view)."""
+    admin = require_role(request, TokenRole.readonly, TokenRole.submitter, TokenRole.admin).is_admin
     store = _store(request)
     etag = store.current_etag()
     response.headers["ETag"] = etag
     return [
-        ConfigView(section=section, values=store.view_section(section), etag=etag)
+        ConfigView(section=section, values=store.view_section(section, admin=admin), etag=etag)
         for section in store.known_sections()
     ]
 
@@ -70,11 +78,11 @@ async def get_daemon_config(request: Request, response: Response) -> list[Config
 async def get_daemon_config_section(
     request: Request, response: Response, section: str
 ) -> ConfigView:
-    """Return one daemon config section (secrets redacted)."""
-    require_role(request, TokenRole.readonly, TokenRole.submitter, TokenRole.admin)
+    """Return one daemon config section (secrets redacted, role-aware view)."""
+    admin = require_role(request, TokenRole.readonly, TokenRole.submitter, TokenRole.admin).is_admin
     store = _store(request)
     try:
-        values = store.view_section(section)
+        values = store.view_section(section, admin=admin)
     except ConfigError as exc:
         raise _as_nerdit_error(exc) from exc
     etag = store.current_etag()
@@ -99,11 +107,12 @@ async def put_daemon_config_section(
     # Names, never submitted values: this stamp is what the AuditMiddleware
     # records on EVERY early exit (422 config.invalid, 409 config.stale, dry
     # run). A rejected body is exactly the one carrying a literal where a
-    # ${secrets.…} ref belonged, and `redact_section` masks three leaf names
-    # shallowly — too little to make a raw body safe to persist.
+    # ${secrets.…} ref belonged, and `redact_section` masks only three leaf
+    # names — too little to make a raw body safe to persist.
     request.state.audit_params = {
         **audit_params({"section": section, "dry_run": dry_run}),
-        "submitted_keys": sorted(str(key) for key in body),
+        "submitted_keys": stamp_names(body),
+        "submitted_key_count": len(body),
     }
 
     store = _store(request)
@@ -111,6 +120,11 @@ async def put_daemon_config_section(
         staged = store.stage(section, body)
     except ConfigError as exc:
         raise _as_nerdit_error(exc) from exc
+    if section == "notifications":
+        # F48 mirror: a key an app already reads must not sign or authorize a webhook.
+        await reject_app_referenced(
+            request, notification_shared_keys(staged.new_raw.get("notifications"))
+        )
 
     if_match = request.headers.get("If-Match")
     # RFC 7232: "*" = write-if-exists — the representation exists here, so proceed.
@@ -185,7 +199,8 @@ async def apply_daemon_config(
     request.state.audit_params = {
         **audit_params({"dry_run": dry_run}),
         "submitted_keys": {
-            section: sorted(str(key) for key in values) for section, values in body.sections.items()
+            section[:AUDIT_STAMP_NAME_CHARS]: stamp_names(body.sections[section])
+            for section in sorted(body.sections)[:AUDIT_STAMP_NAMES]
         },
     }
 
@@ -194,6 +209,10 @@ async def apply_daemon_config(
         staged = store.stage_many({s: dict(v) for s, v in body.sections.items()})
     except ConfigError as exc:
         raise _as_nerdit_error(exc) from exc
+    if "notifications" in body.sections:
+        await reject_app_referenced(
+            request, notification_shared_keys(staged.new_raw.get("notifications"))
+        )
 
     if dry_run:
         etag = store.current_etag()

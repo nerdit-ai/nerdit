@@ -1,4 +1,4 @@
-"""Service config writes with shared transactional GPU-quota checks."""
+"""Service config writes with the shared transactional quota check."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from datetime import datetime
 
 from nerdit.db.models import ErrorClass, JobStatus
 
-from ._base import _ACTIVE_STATUSES, QueriesBase, _serialized
+from ._base import QueriesBase, _serialized
+from .workloads import _quota_check_locked
 
 _CONFIG_KEY_RE = re.compile(r"[a-z_][a-z0-9_]*")
 
@@ -47,14 +48,17 @@ def _redeploy_sets(
     """Build the SET clause shared by the guarded and unguarded config rewrites.
 
     Rewrite GPU/health columns only when supplied, so a caller that passes
-    neither leaves them untouched.
+    neither leaves them untouched. Keep `last_exit_at`: under `restarting`,
+    `ROUTABLE_JOB_SQL` reads an exit after `started_at` as "no container on the
+    port", so clearing it would route a crash-looping app's freed port for the
+    whole build (F11/F81). With `restart_count = 0` the leftover backoff is
+    `_backoff_seconds(0)`, and the relaunch stamps a later `started_at`.
     """
     sets = [
         "config = ?",
         "status = ?",
         "desired_state = ?",
         "restart_count = 0",
-        "last_exit_at = NULL",
         "restart_window_start = NULL",
         "finished_at = NULL",
         "exit_code = NULL",
@@ -77,32 +81,6 @@ def _redeploy_sets(
 class ServiceConfigQueries(QueriesBase):
     """Service/app config rewrites, including the guarded revert and quota re-check."""
 
-    async def _recheck_gpu_quota_locked(self, token_id: str, job_id: str, gpu_count: int) -> None:
-        """Check the owner's GPU cap inside the caller's open BEGIN IMMEDIATE transaction.
-
-        Exclude this job's existing footprint to avoid double charging. Raise
-        QuotaExceeded on breach; never open, commit or roll back the transaction here.
-        """
-        from nerdit.daemon.auth import QuotaExceeded
-
-        cursor = await self._db.conn.execute(
-            "SELECT max_gpus FROM api_tokens WHERE id = ? AND revoked = 0",
-            (token_id,),
-        )
-        caps = await cursor.fetchone()
-        max_gpus = caps["max_gpus"] if caps else None
-        placeholders = ",".join("?" for _ in _ACTIVE_STATUSES)
-        cursor = await self._db.conn.execute(
-            f"SELECT COALESCE(SUM(gpu_count), 0) AS gpus FROM jobs "
-            f"WHERE submitted_by_token = ? AND id != ? "
-            f"AND status IN ({placeholders})",
-            (token_id, job_id, *_ACTIVE_STATUSES),
-        )
-        row = await cursor.fetchone()
-        sum_excl = row["gpus"] if row else 0
-        if max_gpus is not None and sum_excl + gpu_count > max_gpus:
-            raise QuotaExceeded("max_gpus", limit=max_gpus, current=sum_excl)
-
     @_serialized
     async def update_service_config(
         self,
@@ -115,12 +93,13 @@ class ServiceConfigQueries(QueriesBase):
         health_check: dict | None = None,
         token_id: str | None = None,
     ) -> None:
-        """Replace deploy config and clear restart bookkeeping for redeploy or rollback.
+        """Replace deploy config and reset restart bookkeeping for redeploy or rollback.
 
         Preserve row identity and its durable endpoint. Rewrite GPU/health columns only
-        when supplied. When token_id and gpu_count are set, recheck the owner's GPU
-        quota and update in one BEGIN IMMEDIATE transaction, excluding this row's old
-        footprint. Concurrency count does not change. Do not nest in another transaction.
+        when supplied. When token_id and gpu_count are set, recheck the owner's quota
+        (concurrency and GPUs, this row counted once) and update in one BEGIN IMMEDIATE
+        transaction, so a stopped row cannot come back past the caps (F5). Do not nest
+        in another transaction.
         """
         sets, params = _redeploy_sets(
             config=config,
@@ -135,7 +114,7 @@ class ServiceConfigQueries(QueriesBase):
         if token_id is not None and gpu_count is not None:
             await self._db.conn.execute("BEGIN IMMEDIATE")
             try:
-                await self._recheck_gpu_quota_locked(token_id, job_id, gpu_count)
+                await _quota_check_locked(self, token_id, gpu_count, exclude_job_id=job_id)
                 await self._db.conn.execute(sql, params)
                 await self._db.conn.execute("COMMIT")
             except Exception:
@@ -200,7 +179,7 @@ class ServiceConfigQueries(QueriesBase):
         if token_id is not None and gpu_count is not None:
             await self._db.conn.execute("BEGIN IMMEDIATE")
             try:
-                await self._recheck_gpu_quota_locked(token_id, job_id, gpu_count)
+                await _quota_check_locked(self, token_id, gpu_count, exclude_job_id=job_id)
                 cursor = await self._db.conn.execute(sql, params)
                 await self._db.conn.execute("COMMIT")
             except Exception:
@@ -238,7 +217,7 @@ class ServiceConfigQueries(QueriesBase):
             "desired_state = CASE WHEN desired_state IN ('stopped', 'failed')"
             " THEN desired_state ELSE ? END",
             "restart_count = 0",
-            "last_exit_at = NULL",
+            # Keeps `last_exit_at`, as `_redeploy_sets` does.
             "restart_window_start = NULL",
             "finished_at = NULL",
             "exit_code = NULL",
@@ -273,11 +252,15 @@ class ServiceConfigQueries(QueriesBase):
         health_check: dict | None = None,
         clear_health: bool = False,
         token_id: str | None = None,
+        restart: bool = False,
     ) -> None:
-        """Update app config without resetting lifecycle or implicitly restarting it.
+        """Update app config; only `restart=True` also reactivates the row.
 
         Rewrite GPU/health only when supplied; clear_health sets health to NULL.
-        GPU quota recheck and update are atomic and exclude the row's current footprint.
+        With `token_id` and `gpu_count`, the owner's quota recheck and the update are
+        one BEGIN IMMEDIATE, this row counted once: GPUs only for a plain edit, which
+        activates nothing, plus concurrency when `restart` writes what
+        `reactivate_service_guarded` does. A refusal writes nothing.
         """
         sets = ["config = ?"]
         params: list[object] = [config]
@@ -289,13 +272,21 @@ class ServiceConfigQueries(QueriesBase):
             params.append(json.dumps(health_check))
         elif clear_health:
             sets.append("health_check = NULL")
+        if restart:
+            sets.append(
+                "desired_state = 'running', status = ?, restart_count = 0, "
+                "restart_window_start = NULL"
+            )
+            params.append(JobStatus.restarting.value)
         params.append(job_id)
         sql = f"UPDATE jobs SET {', '.join(sets)} WHERE id = ?"
 
         if token_id is not None and gpu_count is not None:
             await self._db.conn.execute("BEGIN IMMEDIATE")
             try:
-                await self._recheck_gpu_quota_locked(token_id, job_id, gpu_count)
+                await _quota_check_locked(
+                    self, token_id, gpu_count, exclude_job_id=job_id, concurrency=restart
+                )
                 await self._db.conn.execute(sql, params)
                 await self._db.conn.execute("COMMIT")
             except Exception:

@@ -15,17 +15,30 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any
 
+from starlette.datastructures import Headers
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
-from nerdit.daemon.auth import current_principal
+from nerdit.config.build import _CREDENTIAL
+from nerdit.daemon.auth import Principal, current_principal, is_link_token_id
 from nerdit.daemon.errors import request_id_of
 
 logger = logging.getLogger(__name__)
+
+# The cloud's audit carrier: the person signed in to the cloud and their cloud
+# role. Audit metadata only, never an authorization input. Only the relay can
+# set it for a link principal, so any other principal's copy is ignored.
+# `x-nerdit-actor-assertion` is reserved for a signed assertion and ignored.
+ACTOR_HEADER = "x-nerdit-actor"
+ACTOR_ROLE_HEADER = "x-nerdit-actor-role"
+# Printable ASCII without spaces: no control characters or whitespace, and
+# nothing the inner MCP hop's httpx client would refuse to re-send.
+_ACTOR_RE = re.compile(r"[!-~]{1,254}")
+_ACTOR_ROLES = frozenset({"owner", "admin", "deployer", "reader"})
 
 # Methods that mutate state — the only ones the audit middleware acts on.
 _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -143,6 +156,17 @@ _ROUTE_RULES: list[tuple[str, re.Pattern[str], str, str | None, int | None]] = [
     # a decoded '%2F' must still map here, never to the raw-path fallback.
     ("POST", re.compile(r"^/services/([^/]+)/hooks$"), "hook.created", "service", 1),
     ("DELETE", re.compile(r"^/services/([^/]+)/hooks/(.+)$"), "hook.removed", "service", 1),
+    # App schedules; the DELETE group is `.+` for the same reason. Automatic
+    # firings are `schedule_runs` rows, never audit rows.
+    ("POST", re.compile(r"^/services/([^/]+)/schedules$"), "schedule.created", "service", 1),
+    ("POST", re.compile(r"^/services/([^/]+)/schedules/(.+)/run$"), "schedule.run", "service", 1),
+    (
+        "DELETE",
+        re.compile(r"^/services/([^/]+)/schedules/(.+)$"),
+        "schedule.removed",
+        "service",
+        1,
+    ),
     ("POST", re.compile(r"^/daemon/restart$"), "daemon.restart", "daemon", None),
     ("POST", re.compile(r"^/system/gc$"), "system.gc", "system", None),
     # Literal /system/backup/volumes must sit ABOVE /system/backup so it is not
@@ -227,6 +251,9 @@ _ROUTE_RULES: list[tuple[str, re.Pattern[str], str, str | None, int | None]] = [
         1,
     ),
     ("DELETE", re.compile(r"^/ai-gateway/keys/([^/]+)$"), "ai_gateway.key_revoked", "service", 1),
+    # Monthly token limits; params `{service, tokens_month, previous}`, hand-built.
+    ("PUT", re.compile(r"^/ai-gateway/budgets/([^/]+)$"), "ai_budget.set", "service", 1),
+    ("DELETE", re.compile(r"^/ai-gateway/budgets/([^/]+)$"), "ai_budget.removed", "service", 1),
     # The provider model list: a read, but a POST (its body carries the
     # secret ref) that spends a provider call with a key, so it leaves a row
     # with the host and the ref name.
@@ -315,6 +342,10 @@ _REDACT_MAP_KEYS = {
     "env",
     "environment",
 }
+# Command fields masked only when they look like they embed a credential. The
+# deploy routes stamp `start` before validation, so the very value the 422
+# refuses (`--token=…`, `scheme://user:pass@`) would otherwise be stored.
+_REDACT_CREDENTIAL_KEYS = {"start", "release"}
 _REDACTED = "***"
 
 
@@ -393,8 +424,9 @@ def _mask_map_values(value: Any) -> Any:
 
 
 def redact(value: Any) -> Any:
-    """Recursively mask values whose key is in `_REDACT_KEYS`, and mask
-    every value of an opaque secret map (`_REDACT_MAP_KEYS`, e.g. `env`).
+    """Recursively mask values whose key is in `_REDACT_KEYS`, every value of an
+    opaque secret map (`_REDACT_MAP_KEYS`, e.g. `env`) and credential-shaped
+    commands (`_REDACT_CREDENTIAL_KEYS`).
     """
     if isinstance(value, dict):
         out: dict[Any, Any] = {}
@@ -404,12 +436,46 @@ def redact(value: Any) -> Any:
                 out[key] = _REDACTED
             elif lk in _REDACT_MAP_KEYS:
                 out[key] = _mask_map_values(val)
+            elif lk in _REDACT_CREDENTIAL_KEYS and isinstance(val, str) and _CREDENTIAL.search(val):
+                out[key] = _REDACTED
             else:
                 out[key] = redact(val)
         return out
     if isinstance(value, (list, tuple)):
         return [redact(item) for item in value]
     return value
+
+
+def actor_of(principal: Principal | None, headers: Headers) -> tuple[str | None, str | None]:
+    """Return the `(actor_id, actor_role)` the cloud asserted for this request.
+
+    Both are `None` unless `principal` is a link principal, so a local token
+    cannot forge an actor. A missing, repeated or malformed value is `None`
+    for that field alone.
+    """
+    if not is_link_token_id(getattr(principal, "token_id", None)):
+        return None, None
+    actor = headers.getlist(ACTOR_HEADER)
+    role = headers.getlist(ACTOR_ROLE_HEADER)
+    return (
+        actor[0] if len(actor) == 1 and _ACTOR_RE.fullmatch(actor[0]) else None,
+        role[0] if len(role) == 1 and role[0] in _ACTOR_ROLES else None,
+    )
+
+
+#: Caller-chosen names an audit stamp keeps, and the characters it keeps of
+#: each (F113); a count records the rest.
+AUDIT_STAMP_NAMES = 64
+AUDIT_STAMP_NAME_CHARS = 128
+
+
+def stamp_names(names: Iterable[Any]) -> list[str]:
+    """Return the first `AUDIT_STAMP_NAMES` sorted names, each cut to `AUDIT_STAMP_NAME_CHARS`.
+
+    Both bounds cap the stamp, whatever size the body is.
+    """
+    kept = sorted(map(str, names))[:AUDIT_STAMP_NAMES]
+    return [name[:AUDIT_STAMP_NAME_CHARS] for name in kept]
 
 
 def audit_params(model: Any) -> dict[str, Any]:
@@ -443,6 +509,7 @@ async def record_out_of_band(
     logging failure here must never mask the caller's own response.
     """
     principal = current_principal(request)
+    actor_id, actor_role = actor_of(principal, request.headers)
     queries = request.app.state.queries
     try:
         await queries.insert_audit_log(
@@ -450,6 +517,8 @@ async def record_out_of_band(
             result="ok",
             principal_id=principal.token_id,
             principal_role=principal.role.value,
+            actor_id=actor_id,
+            actor_role=actor_role,
             target_type=target_type,
             target_id=target_id,
             params_redacted=json.dumps(params),
@@ -474,6 +543,8 @@ async def record_denial(  # noqa: PLR0913
     principal_id: str | None,
     principal_role: str | None,
     request_id: str | None,
+    actor_id: str | None = None,
+    actor_role: str | None = None,
 ) -> None:
     """Append a `result='denied'` audit row and mirror it on the `audit.*` bus.
 
@@ -484,7 +555,8 @@ async def record_denial(  # noqa: PLR0913
     or out-of-scope caller hammering a write tool leaves no trace at all.
 
     Best effort in both halves: an audit failure must never mask the denial it
-    is recording. Carries no request body and no token material.
+    is recording. Carries no request body and no token material. The caller
+    holds the headers, so it passes the `actor_of` pair.
     """
     if queries is not None:
         try:
@@ -495,6 +567,8 @@ async def record_denial(  # noqa: PLR0913
                 result="denied",
                 principal_id=principal_id,
                 principal_role=principal_role,
+                actor_id=actor_id,
+                actor_role=actor_role,
                 status_code=status_code,
                 request_id=request_id,
             )
@@ -512,6 +586,8 @@ async def record_denial(  # noqa: PLR0913
                     "status_code": status_code,
                     "principal_id": principal_id,
                     "principal_role": principal_role,
+                    "actor_id": actor_id,
+                    "actor_role": actor_role,
                     "target_type": target_type,
                     "target_id": target_id,
                     "params": None,
@@ -635,6 +711,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
             target_type = _TARGET_STAMP_ALLOWED[action]
             target_id = stamp
         principal = current_principal(request)
+        actor_id, actor_role = actor_of(principal, request.headers)
         params = getattr(request.state, "audit_params", None)
         params_json = json.dumps(params) if params is not None else None
         rid = request_id_of(request)
@@ -648,6 +725,8 @@ class AuditMiddleware(BaseHTTPMiddleware):
                     result=result,
                     principal_id=principal.token_id,
                     principal_role=principal.role.value,
+                    actor_id=actor_id,
+                    actor_role=actor_role,
                     target_type=target_type,
                     target_id=target_id,
                     params_redacted=params_json,
@@ -670,6 +749,8 @@ class AuditMiddleware(BaseHTTPMiddleware):
                         "status_code": status_code,
                         "principal_id": principal.token_id,
                         "principal_role": principal.role.value,
+                        "actor_id": actor_id,
+                        "actor_role": actor_role,
                         "target_type": target_type,
                         "target_id": target_id,
                         "params": params,

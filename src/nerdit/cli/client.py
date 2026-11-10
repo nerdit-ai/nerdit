@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import ssl
 import tomllib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -13,6 +14,7 @@ from urllib.parse import quote
 import httpx
 
 from nerdit.config.defaults import DEFAULT_HOST, DEFAULT_PORT
+from nerdit.config.settings import is_loopback_name
 from nerdit.core.project_identity import (
     PRODUCTION,
     PROJECT_DELEGATION_HEADER,
@@ -42,15 +44,23 @@ def _encode_dot_segment(segment: str) -> str:
     return quoted.replace(".", "%2E") if segment in (".", "..") else quoted
 
 
-def _http_base_url(host: str, port: int) -> str:
+def _http_base_url(host: str, port: int | str, scheme: str = "http") -> str:
     """Build the daemon base URL, bracketing an IPv6 literal (already-bracketed too).
 
     `httpx` raises `InvalidURL` — NOT a subclass of `HTTPError` — on an
     unbracketed `http://::1:9321`, so it would escape every caller's error
-    mapping. Mirrors the daemon's own `_loopback_base_url`.
+    mapping.
     """
     host = host.strip().strip("[]")
-    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+    return f"{scheme}://[{host}]:{port}" if ":" in host else f"{scheme}://{host}:{port}"
+
+
+class InsecureTransportError(ValueError):
+    """A token would cross the network over plain http (F8/F99).
+
+    The message names the host and the remedies, never the token. `cli/app.py`
+    renders it as one line.
+    """
 
 
 class QualifiedNameError(ValueError):
@@ -63,7 +73,16 @@ class QualifiedNameError(ValueError):
 
 
 class NerditClient:
-    """Async HTTP client wrapping the nerditd REST API."""
+    """Async HTTP client wrapping the nerditd REST API.
+
+    `trust_env` defaults to off for a loopback `host`, so a loopback daemon is
+    never reached through an environment proxy; a remote one may need it.
+
+    Raises:
+        InsecureTransportError: A token, `scheme="http"` and a non-loopback
+            `host` without `insecure_http`. Same-host hops to the daemon's own
+            bind address pass `insecure_http=True`.
+    """
 
     def __init__(
         self,
@@ -73,10 +92,27 @@ class NerditClient:
         transport: httpx.BaseTransport | None = None,
         *,
         project_id: str | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+        trust_env: bool | None = None,
+        scheme: str = "http",
+        ca_file: str | None = None,
+        insecure_http: bool = False,
     ) -> None:
+        # Anything but https is clear text to httpx (it lowercases "HTTP").
+        if token and scheme != "https" and not insecure_http and not is_loopback_name(host):
+            raise InsecureTransportError(
+                f"Refusing to send the auth token over plain HTTP to {host}. Use "
+                f"'nerdit connect {_http_base_url(host, '<https_port>', 'https')} "
+                "--ca-file <ca.crt>' (the daemon's proxy dashboard apex; see 'nerdit trust "
+                f"--output'), or opt in with 'nerdit connect {host} --insecure-http' "
+                "([client].insecure_http = true)."
+            )
         self.host = host
-        self._base_url = _http_base_url(host, port)
-        self._headers: dict[str, str] = {}
+        self._trust_env = not is_loopback_name(host) if trust_env is None else trust_env
+        self._base_url = _http_base_url(host, port, scheme)
+        self._ca_file = ca_file
+        # Set first so they can never override the auth headers below.
+        self._headers: dict[str, str] = dict(extra_headers or {})
         if token:
             self._headers["Authorization"] = f"Bearer {token}"
         if project_id is not None:
@@ -87,7 +123,11 @@ class NerditClient:
         """Create an httpx.AsyncClient with auth headers (and optional test transport)."""
         if self._transport is not None:
             kwargs.setdefault("transport", self._transport)
-        return httpx.AsyncClient(headers=self._headers, **kwargs)
+        if self._ca_file:
+            # Trust this CA alone; httpx 0.28 deprecates a path for `verify`.
+            ca = Path(self._ca_file).expanduser()
+            kwargs.setdefault("verify", ssl.create_default_context(cafile=ca))
+        return httpx.AsyncClient(headers=self._headers, trust_env=self._trust_env, **kwargs)
 
     async def _request_json(
         self, method: str, url: str, *, idempotency_key: str | None = None, **kwargs
@@ -142,12 +182,17 @@ class NerditClient:
         return _encode_dot_segment(cls.wire_name(name))
 
     async def health(self) -> dict:
-        """Call `GET /health` and return the parsed JSON response."""
-        return await self._request_json("GET", f"{self._base_url}/health", timeout=5.0)
+        """Call `GET /api/health` and return the parsed JSON response.
+
+        Every bearer-carrying request stays under `/api/`: through the HTTPS
+        dashboard apex a path-mode app named `health` or `gpus` would otherwise
+        match before the daemon catch-all and receive the token.
+        """
+        return await self._request_json("GET", f"{self._base_url}/api/health", timeout=5.0)
 
     async def list_gpus(self) -> list[dict]:
         """Fetch all GPUs from the daemon."""
-        return await self._request_json("GET", f"{self._base_url}/gpus", timeout=5.0)
+        return await self._request_json("GET", f"{self._base_url}/api/gpus", timeout=5.0)
 
     async def cluster_stats(self) -> dict:
         """Fetch aggregate cluster metrics from the API-only `/api/cluster/stats` route."""
@@ -569,6 +614,16 @@ class NerditClient:
         `proxy.admin_addr`. Pure read, no idempotency key.
         """
         return await self._request_json("GET", f"{self._base_url}/api/capabilities", timeout=10.0)
+
+    async def list_guides(self) -> dict:
+        """List the daemon's agent guides (`GET /api/guides`)."""
+        return await self._request_json("GET", f"{self._base_url}/api/guides", timeout=10.0)
+
+    async def get_guide(self, topic: str) -> dict:
+        """Fetch one agent guide's Markdown (`GET /api/guides/{topic}`)."""
+        return await self._request_json(
+            "GET", f"{self._base_url}/api/guides/{_encode_dot_segment(topic)}", timeout=10.0
+        )
 
     async def require_build_settings_support(
         self,
@@ -996,6 +1051,71 @@ class NerditClient:
             f"{self._base_url}/api/services/{self._segment(name)}/hooks/{_encode_dot_segment(hook)}",
             idempotency_key=idempotency_key,
             timeout=15.0,
+        )
+
+    async def list_schedules(self, name: str) -> dict:
+        """List an app's schedules with their next and last run (owner or admin)."""
+        return await self._request_json(
+            "GET", f"{self._base_url}/api/services/{self._segment(name)}/schedules", timeout=10.0
+        )
+
+    async def add_schedule(  # noqa: PLR0913 - the request body's fields, keyword-only
+        self,
+        name: str,
+        schedule: str,
+        *,
+        cron: str,
+        path: str,
+        timezone: str | None = None,
+        timeout_s: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict:
+        """Add or update a schedule by name; requires an idempotency key."""
+        body: dict[str, object] = {"name": schedule, "cron": cron, "path": path}
+        if timezone is not None:
+            body["timezone"] = timezone
+        if timeout_s is not None:
+            body["timeout_s"] = timeout_s
+        return await self._request_json(
+            "POST",
+            f"{self._base_url}/api/services/{self._segment(name)}/schedules",
+            json=body,
+            idempotency_key=idempotency_key,
+            timeout=15.0,
+        )
+
+    async def remove_schedule(
+        self, name: str, schedule: str, *, idempotency_key: str | None = None
+    ) -> dict:
+        """Remove a schedule; idempotent (`removed: false` when absent)."""
+        return await self._request_json(
+            "DELETE",
+            f"{self._base_url}/api/services/{self._segment(name)}/schedules/"
+            f"{_encode_dot_segment(schedule)}",
+            idempotency_key=idempotency_key,
+            timeout=15.0,
+        )
+
+    async def run_schedule(
+        self, name: str, schedule: str, *, idempotency_key: str | None = None
+    ) -> dict:
+        """Start a manual run; answers 202 `{run_id, outcome}` at once."""
+        return await self._request_json(
+            "POST",
+            f"{self._base_url}/api/services/{self._segment(name)}/schedules/"
+            f"{_encode_dot_segment(schedule)}/run",
+            idempotency_key=idempotency_key,
+            timeout=15.0,
+        )
+
+    async def list_schedule_runs(self, name: str, schedule: str, *, limit: int = 20) -> dict:
+        """A schedule's runs, newest first."""
+        return await self._request_json(
+            "GET",
+            f"{self._base_url}/api/services/{self._segment(name)}/schedules/"
+            f"{_encode_dot_segment(schedule)}/runs",
+            params={"limit": limit},
+            timeout=10.0,
         )
 
     async def install_license(self, blob: str, *, idempotency_key: str | None = None) -> dict:
@@ -1603,6 +1723,33 @@ class NerditClient:
             "GET", f"{self._base_url}/api/ai-gateway/usage", params=params, timeout=10.0
         )
 
+    async def list_ai_budgets(self) -> dict:
+        """Monthly token limits and this month's use via `GET /api/ai-gateway/budgets`."""
+        return await self._request_json(
+            "GET", f"{self._base_url}/api/ai-gateway/budgets", timeout=10.0
+        )
+
+    async def set_ai_budget(
+        self, service: str, tokens_month: int, *, idempotency_key: str | None = None
+    ) -> dict:
+        """Set an app's monthly token limit via `PUT /api/ai-gateway/budgets/{service}`."""
+        return await self._request_json(
+            "PUT",
+            f"{self._base_url}/api/ai-gateway/budgets/{self._segment(service)}",
+            json={"tokens_month": tokens_month},
+            idempotency_key=idempotency_key,
+            timeout=10.0,
+        )
+
+    async def remove_ai_budget(self, service: str, *, idempotency_key: str | None = None) -> dict:
+        """Remove an app's own monthly limit via `DELETE /api/ai-gateway/budgets/{service}`."""
+        return await self._request_json(
+            "DELETE",
+            f"{self._base_url}/api/ai-gateway/budgets/{self._segment(service)}",
+            idempotency_key=idempotency_key,
+            timeout=10.0,
+        )
+
     # --- Projects (P40b) --------------------------------------------------------
     #
     # ``/projects`` is mounted under ``/api`` only. A project is the grouping a
@@ -2072,12 +2219,22 @@ class NerditClient:
 def get_configured_client() -> NerditClient:
     """Create a client from `~/.nerdit/config.toml`.
 
-    Use the configured remote host and token, otherwise localhost.
-    """
-    from nerdit.config.settings import get_client_config
+    Use the configured remote target and token, otherwise localhost.
 
-    host, port, token = get_client_config()
-    return NerditClient(host=host, port=port, token=token)
+    Raises:
+        InsecureTransportError: A remote plain-http target without `insecure_http`.
+    """
+    from nerdit.config.settings import get_client_settings
+
+    target = get_client_settings()
+    return NerditClient(
+        host=target.remote_host or DEFAULT_HOST,
+        port=target.remote_port,
+        token=target.auth_token,
+        scheme=target.scheme,
+        ca_file=target.ca_file,
+        insecure_http=target.insecure_http,
+    )
 
 
 async def upload_limit(client: NerditClient) -> int:

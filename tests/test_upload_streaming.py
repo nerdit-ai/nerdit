@@ -9,8 +9,10 @@ one ingress.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import tempfile
+import threading
 import zipfile
 from pathlib import Path
 
@@ -18,7 +20,8 @@ import pytest
 from fastapi import APIRouter, FastAPI, Request, UploadFile
 from fastapi.testclient import TestClient
 
-from nerdit.daemon.errors import register_error_handlers
+from nerdit.daemon import uploads
+from nerdit.daemon.errors import NerditError, register_error_handlers
 from nerdit.daemon.uploads import extract_upload
 from nerdit.utils.ids import generate_id
 
@@ -34,6 +37,7 @@ def _extract_router() -> APIRouter:
             max_bytes=settings["max_upload_bytes"],
             upload_root=Path(settings["upload_dir"]).expanduser(),
             dest_id=generate_id(),
+            max_concurrent=4,
         )
         return {"dir": str(context_dir)}
 
@@ -123,9 +127,9 @@ class TestUploadStreaming:
         assert list(Path(upload_root).iterdir()) == []
 
     def test_upload_zip_bomb_still_rejected(self, tmp_path):
-        """Zip-bomb detection (uncompressed size > 10x cap) still fires."""
+        """Zip-bomb detection (uncompressed size > 4x cap) still fires."""
         upload_root = str(tmp_path / "uploads")
-        # 4 KB cap → 40 KB uncompressed max.
+        # 4 KB cap → 16 KB uncompressed max.
         client = TestClient(_make_app(upload_dir=upload_root, max_upload_bytes=4 * 1024))
 
         # Highly-compressible payload → large uncompressed, small compressed
@@ -280,12 +284,79 @@ class TestValidateAndExtractOffLoop:
                 max_bytes=50 * 1024 * 1024,
                 upload_root=tmp_path,
                 dest_id="ctx1",
+                max_concurrent=4,
             )
         finally:
             ticker.cancel()
 
         assert (out / "pkg" / "mod_999.py").is_file()
         assert ticks > 0, "the event loop never ran another task during the extraction"
+
+
+class TestIngressBounds:
+    """(F31) Expansion and member caps, the free-disk floor and the ingress slot."""
+
+    def test_expansion_past_4x_is_refused(self, tmp_path):
+        # 5x the cap uncompressed: under the old 10x bound, over the new 4x one.
+        buf = io.BytesIO(_make_zip({"a.txt": "A" * (20 * 1024)}, compress=True))
+        assert len(buf.getvalue()) < 4 * 1024
+        with pytest.raises(NerditError) as exc:
+            uploads._validate_and_extract(buf, tmp_path, 4 * 1024)
+        assert exc.value.code == "payload_too_large"
+        assert "16384 bytes" in exc.value.message
+
+    def test_member_count_is_capped_in_extraction_and_preflight(self, tmp_path):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for i in range(uploads.MAX_ZIP_MEMBERS + 1):
+                zf.writestr(f"f{i}", "")
+        for check in (
+            lambda: uploads._validate_and_extract(buf, tmp_path, 1 << 30),
+            lambda: uploads._read_member(buf, "nerdit.toml"),
+        ):
+            with pytest.raises(NerditError) as exc:
+                check()
+            assert exc.value.status_code == 413
+            assert exc.value.message == "Archive has 50001 members; the limit is 50000."
+        assert list(tmp_path.iterdir()) == []
+
+    def test_low_free_disk_is_409_and_leaves_no_directory(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(uploads, "free_bytes_for", lambda _root: 1024)
+        upload_root = tmp_path / "uploads"
+        resp = _post(TestClient(_make_app(upload_dir=str(upload_root))), _make_zip({"a": "b"}))
+        assert resp.status_code == 409
+        body = resp.json()
+        assert body["code"] == "deploy.insufficient_disk"
+        assert body["free_bytes"] == 1024
+        assert body["required_bytes"] == 1 + uploads.INGRESS_DISK_MARGIN_BYTES
+        assert str(upload_root) not in resp.text
+        assert list(upload_root.iterdir()) == []
+
+    async def test_one_slot_serializes_extractions(self, tmp_path, monkeypatch):
+        started: list[str] = []
+        release = threading.Event()
+
+        def fake_extract(_tmp, upload_dir, _max_bytes):
+            started.append(upload_dir.name)
+            if upload_dir.name == "a":
+                release.wait(5)
+
+        monkeypatch.setattr(uploads, "_validate_and_extract", fake_extract)
+
+        def extract(dest_id: str):
+            upload = UploadFile(filename="app.zip", file=io.BytesIO(b""))
+            return extract_upload(
+                upload, max_bytes=1, upload_root=tmp_path, dest_id=dest_id, max_concurrent=1
+            )
+
+        first = asyncio.ensure_future(extract("a"))
+        second = asyncio.ensure_future(extract("b"))
+        await asyncio.sleep(0.2)
+        # The second waits for the slot before it creates anything.
+        assert started == ["a"] and not (tmp_path / "b").exists()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 5)
+        assert started == ["a", "b"]
 
 
 @pytest.mark.parametrize("path", ["/api/deploy", "/api/projects/asso/apply"])
@@ -346,3 +417,14 @@ async def test_upload_routes_bounded_before_parsing(path, declared, status, code
         assert called == []
         body = json.loads(b"".join(m.get("body", b"") for m in sent[1:]))
         assert body["code"] == code
+
+
+@pytest.mark.asyncio
+async def test_a_removed_upload_root_is_recreated_private(tmp_path, umask_022):
+    """F94: boot makes upload_dir 0700; one removed at runtime must not come back 0755."""
+    root = tmp_path / "uploads"
+    upload = UploadFile(filename="app.zip", file=io.BytesIO(_make_zip({"app.py": "x = 1\n"})))
+    await extract_upload(
+        upload, max_bytes=1 << 20, upload_root=root, dest_id="ctx", max_concurrent=4
+    )
+    assert root.stat().st_mode & 0o777 == 0o700

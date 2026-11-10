@@ -16,6 +16,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Query, Request, Response
 
+from nerdit.config.defaults import foreign_app_image
 from nerdit.core.volumes import VolumeSpecError, service_data_root
 from nerdit.daemon.audit import audit_params, record_shared_referenced
 from nerdit.daemon.auth import (
@@ -33,6 +34,7 @@ from nerdit.daemon.routes.service_run import router as run_router
 from nerdit.daemon.routes.service_stats import router as stats_router
 from nerdit.daemon.routes.service_wait import router as wait_router
 from nerdit.daemon.secret_scope import (
+    composed_name_error,
     name_claimed_error,
     project_owned_error,
     reject_foreign_claim,
@@ -55,7 +57,12 @@ from nerdit.db.models import (
     ServiceResponse,
     TokenRole,
 )
-from nerdit.db.queries import ProjectOwned, ServiceNameClaimed, ServiceNameTaken
+from nerdit.db.queries import (
+    ProjectOwned,
+    ServiceNameClaimed,
+    ServiceNameComposed,
+    ServiceNameTaken,
+)
 from nerdit.utils.disk import du_bytes, spawn_walk
 
 logger = logging.getLogger(__name__)
@@ -167,6 +174,20 @@ async def create_service(request: Request, body: ServiceCreateRequest) -> Servic
             hint="Use a prebuilt --image instead; folder/script upload arrives in P4.",
         )
 
+    # F34: another app's build (its source and baked-in files) is not the
+    # caller's to run. Before the existence probe, so a foreign tag is refused
+    # whether or not it exists. Admins keep the freedom (they can run anything).
+    if principal.role != TokenRole.admin and foreign_app_image(body.image, body.name):
+        raise NerditError(
+            403,
+            "service.foreign_image",
+            f"Image '{body.image}' is another app's build or an image id; deploy your "
+            "own source or ask an admin.",
+            hint=(
+                "Deploy this app's source with `nerdit deploy`, or name a public image "
+                "with a tag (`name:tag`): a bare hex name reads as an image id."
+            ),
+        )
     await _require_image_exists(request.app.state.runtime, body.image)
 
     config: dict = {"image": body.image, "port": body.port}
@@ -203,6 +224,8 @@ async def create_service(request: Request, body: ServiceCreateRequest) -> Servic
         ) from exc
     except ServiceNameClaimed as exc:
         raise name_claimed_error(body.name) from exc
+    except ServiceNameComposed as exc:
+        raise composed_name_error(body.name) from exc
     except ProjectOwned as exc:
         raise project_owned_error(body.name) from exc
     except QuotaExceeded as exc:
@@ -245,6 +268,8 @@ async def restart_service(request: Request, ident: str) -> ServiceResponse:
     `restart_count`/`restart_window_start`. The reconciler then replaces a
     still-running container (the `restarting` + live path) or relaunches a
     `failed`/`stopped` one promptly — so restart is never a silent no-op.
+    Reactivating counts against the owner's `max_concurrent_jobs`/`max_gpus`
+    (403 `quota_exceeded`), and a revoked owner's quota is 0.
     """
     request.state.audit_params = audit_params({"service": ident})
     queries = request.app.state.queries
@@ -254,11 +279,14 @@ async def restart_service(request: Request, ident: str) -> ServiceResponse:
         raise _not_found(ident)
     require_owner_or_admin(request, job)
 
-    await queries.set_desired_state(job.id, "running")
-    # Mark restarting so a *running* service is actually replaced (not just left
-    # as-is) and clear the rate-cap + backoff window so the controller relaunches.
-    await queries.update_job_status(job.id, JobStatus.restarting)
-    await queries.bump_restart_count(job.id, 0, None)
+    # `restarting` makes a *running* service actually be replaced; the owner is
+    # charged, never the actor, so an admin restart does not launder a quota.
+    try:
+        await queries.reactivate_service_guarded(
+            job.id, token_id=job.submitted_by_token, gpu_count=job.gpu_count
+        )
+    except QuotaExceeded as exc:
+        raise exc.to_error() from exc
     job = await queries.get_job(job.id) or job
     return await service_view(request, job, hosted=await load_hosted_context(request))
 

@@ -58,6 +58,17 @@ _JOB_SELECT = (
     "LEFT JOIN projects ON projects.id = jobs.project_id"
 )
 
+#: "A container still serves this job" (alias ``j``), shared by the Caddy desired
+#: set and the hosted resolver so they cannot drift (F11/F81). A redeploy,
+#: rollback, restart or cutover keeps the old container serving under
+#: `restarting`; crash backoff stamps `last_exit_at` after `started_at` and frees
+#: the loopback port for any local process. julianday() compares differing ISO
+#: spellings as instants; an exit beside a NULL `started_at` fails closed.
+ROUTABLE_JOB_SQL = (
+    "(j.status IN ('running', 'degraded') OR (j.status = 'restarting' "
+    "AND (j.last_exit_at IS NULL OR julianday(j.last_exit_at) < julianday(j.started_at))))"
+)
+
 
 class ServiceNameTaken(Exception):  # noqa: N818 — domain error mapped to a 409 envelope
     """Raised when a service INSERT collides with the unique `service_name` index.
@@ -81,8 +92,37 @@ class ServiceNameClaimed(Exception):  # noqa: N818 — domain error mapped to a 
     """
 
     def __init__(self, service_name: str | None) -> None:
-        super().__init__(f"Secrets for '{service_name}' were set by another token")
+        super().__init__(
+            f"Service name '{service_name}' is reserved by another token "
+            "whose secrets or data survive"
+        )
         self.service_name = service_name
+
+
+class ServiceNameComposed(Exception):  # noqa: N818 — domain error mapped to a 422 envelope
+    """Raised when a non-admin mints a NEW legacy name containing `--` (F75).
+
+    `--` is the project service-label separator (`<service>--<project>`):
+    project and service names never contain it, so a legacy name holding it
+    would squat a label of another token's project. Value-free: names the
+    service only.
+    """
+
+    def __init__(self, service_name: str | None) -> None:
+        super().__init__(
+            f"Service name '{service_name}' contains '--', the project label separator"
+        )
+        self.service_name = service_name
+
+
+def _refuse_composed_legacy_name(name: str | None, *, admin: bool) -> None:
+    """Raise `ServiceNameComposed` for a non-admin name holding `--` (F75).
+
+    Run before any statement, so a refusal consumes nothing. Existing rows,
+    claims and projects are never re-judged: only a NEW name meets it.
+    """
+    if not admin and name and "--" in name:
+        raise ServiceNameComposed(name)
 
 
 class ProjectOwned(Exception):  # noqa: N818 — domain error mapped to a 409 envelope
@@ -231,7 +271,14 @@ def _serialized(
 
 
 class QueriesBase:
-    """Shared connection and row conversion for domain query mixins."""
+    """Shared connection and row conversion for domain query mixins.
+
+    Attributes:
+        link_caps: `(max_gpus, max_concurrent_jobs)` charged to every `link:`
+            tunnel id; the daemon sets it from `[link]` at boot, `None` = unlimited.
+    """
+
+    link_caps: tuple[int | None, int | None] = (None, None)
 
     def __init__(self, db: Database) -> None:
         self._db = db

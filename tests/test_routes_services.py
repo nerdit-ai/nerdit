@@ -57,7 +57,7 @@ from nerdit.db.models import (
     ServiceShare,
     TokenRole,
 )
-from nerdit.db.queries import ServiceNameClaimed, ServiceNameTaken
+from nerdit.db.queries import ServiceNameClaimed, ServiceNameComposed, ServiceNameTaken
 
 LEGACY = "legacy-global"
 
@@ -122,7 +122,7 @@ def _queries(service: Job | None = None) -> AsyncMock:
     # return a truthy MagicMock and read as a foreign project.
     q.get_project_by_name = AsyncMock(return_value=None)
     q.set_desired_state = AsyncMock()
-    q.bump_restart_count = AsyncMock()
+    q.reactivate_service_guarded = AsyncMock()
     q.release_gpus = AsyncMock()
     q.release_service_endpoint = AsyncMock()
     q.delete_service_checked = AsyncMock(return_value=[])
@@ -333,6 +333,35 @@ def test_missing_image_locally_returns_400():
     assert resp.json()["code"] == "image_not_found"
 
 
+@pytest.mark.parametrize("bearer", [SUB_RAW, "tunnel"])
+@pytest.mark.parametrize("image", ["nerdit-app/victim:3", "sha256:" + "a" * 64])
+def test_non_admin_cannot_register_another_apps_image(bearer, image):
+    """F34: refused before the existence probe, so the 403 is no tag oracle."""
+    q = _queries()
+    app = _tunnel_app(q)
+    raw = TUNNEL_CAP if bearer == "tunnel" else bearer
+    resp = TestClient(app, raise_server_exceptions=False).post(
+        "/services", json=_body(image=image), headers=_auth(raw)
+    )
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["code"] == "service.foreign_image"
+    app.state.runtime.image_exists.assert_not_awaited()
+    q.reserve_service_for_token.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("raw", "image"),
+    [
+        (ADMIN_RAW, "nerdit-app/victim:3"),
+        (LEGACY, "nerdit-app/victim:3"),
+        (SUB_RAW, "nerdit-app/demo:1"),
+    ],
+)
+def test_admin_or_own_repo_image_registers(raw, image):
+    resp = _client(_queries()).post("/services", json=_body(image=image), headers=_auth(raw))
+    assert resp.status_code == 201, resp.text
+
+
 # --- write quartet: owner gate (stop / restart / delete) ---------------------
 
 
@@ -375,8 +404,21 @@ def test_restart_owner_gate():
 def test_restart_clears_backoff():
     q = _queries(_service("tok-sub"))
     _client(q).post("/services/svc-1/restart", headers=_auth(SUB_RAW))
-    q.set_desired_state.assert_awaited_with("svc-1", "running")
-    q.bump_restart_count.assert_awaited_with("svc-1", 0, None)
+    # (F5) One quota-checked write (running + restarting + cleared window),
+    # charged to the row's owner.
+    q.reactivate_service_guarded.assert_awaited_once_with("svc-1", token_id="tok-sub", gpu_count=0)
+
+
+def test_restart_over_the_owners_quota_is_the_shared_403():
+    """F5: a breach is the `quota_exceeded` envelope every reserve path uses."""
+    q = _queries(_service("tok-sub"))
+    q.reactivate_service_guarded = AsyncMock(
+        side_effect=QuotaExceeded("max_concurrent_jobs", limit=2, current=2)
+    )
+    resp = _client(q).post("/services/svc-1/restart", headers=_auth(SUB_RAW))
+    assert resp.status_code == 403
+    body = resp.json()
+    assert (body["code"], body["limit"], body["current"]) == ("quota_exceeded", 2, 2)
 
 
 def test_delete_owner_gate():
@@ -2430,6 +2472,13 @@ def test_run_precondition_no_image_is_409():
     assert resp.json()["code"] == "run.no_image"
 
 
+def test_run_precondition_foreign_image_is_403():
+    app, _q, _controller = _run_env(run_once=RunPreconditionError("foreign_image"))
+    resp = _post_run(app)
+    assert resp.status_code == 403
+    assert resp.json()["code"] == "service.foreign_image"
+
+
 def test_run_unknown_precondition_reason_is_still_structured():
     """Invariant #3: a reason added at the controller tier and not yet mapped
     must degrade to a structured 409, never escape as a bare 500."""
@@ -3054,15 +3103,14 @@ def test_run_audit_bounds_argv0_so_a_one_element_argv_cannot_leak_a_command_line
     assert len(argv0) < len(flat)
 
 
-def test_run_from_a_tunnel_principal_skips_the_row_backed_quota_read():
-    """PR #114 review: a synthetic node-link principal (``link:<node_id>``) has
-    no ``api_tokens`` row, and ``count_active_jobs_public`` is fail-closed
-    (missing row => cap 0) — charging it there refused EVERY tunneled run.
-    The route must route link principals around the row-backed read; the
-    daemon-wide D-P20-2 cap still binds."""
+def test_run_from_a_tunnel_principal_is_charged_the_link_cap():
+    """F12: a ``link:<node_id>`` principal has no ``api_tokens`` row, so the
+    read charges it ``[link].max_concurrent_jobs`` (unset = ``None``, never the
+    missing-row 0 that refused EVERY tunneled run, PR #114); the route asks it
+    like any token's."""
     from types import SimpleNamespace
 
-    app, q, controller = _run_env(job=_service("link:node-golden"), cap=0, active=0)
+    app, q, controller = _run_env(job=_service("link:node-golden"), cap=None, active=0)
     app.state.link_manager = SimpleNamespace(
         validate_capability=lambda token, role: token == "cap-tunnel-token" and role == "submitter",
         status=lambda: SimpleNamespace(node_id="node-golden"),
@@ -3075,8 +3123,7 @@ def test_run_from_a_tunnel_principal_skips_the_row_backed_quota_read():
     )
 
     assert resp.status_code == 200, resp.text
-    # The fail-closed row read was never consulted for the synthetic principal.
-    assert q.count_active_jobs_public.await_count == 0
+    q.count_active_jobs_public.assert_awaited_once_with("link:node-golden")
     controller.run_once.assert_awaited()
 
 
@@ -3322,6 +3369,19 @@ def test_create_claim_raced_into_the_transaction_returns_409():
     assert resp.json()["code"] == "service.name_claimed"
 
 
+def test_create_composed_name_raised_by_the_reserve_returns_422(monkeypatch):
+    """(F75) The reserve is the boundary, not the pre-ingress fast path: with that
+    path gone, its `ServiceNameComposed` must still map to 422, never a 500."""
+    import nerdit.daemon.routes.services as svc_routes
+
+    monkeypatch.setattr(svc_routes, "reject_foreign_claim", AsyncMock())
+    q = _queries()
+    q.reserve_service_for_token = AsyncMock(side_effect=ServiceNameComposed("api--blog"))
+    resp = _client(q).post("/services", json=_body(name="api--blog"), headers=_auth(SUB_RAW))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "service.name_composed"
+
+
 def test_create_refuses_embedded_env_ref():
     q = _queries()
     resp = _client(q).post(
@@ -3363,3 +3423,34 @@ def test_create_audits_shared_env_ref_before_launch():
     ]
     assert len(rows) == 1
     assert json.loads(rows[0]["params_redacted"]) == {"service": "demo", "keys": ["STRIPE_KEY"]}
+
+
+@pytest.mark.parametrize("raw", [SUB_RAW, ADMIN_RAW])
+def test_create_refuses_a_daemon_reserved_shared_env_ref(raw):
+    """F48: a gateway provider key never enters a container, an admin's included."""
+    q = _queries()
+    q.list_ai_routes = AsyncMock(return_value=[SimpleNamespace(api_key_ref="${secrets.shared.PK}")])
+    client = _env_ref_client(q, {"PK": "sk-provider-SENTINEL", "APPK": "v"})
+    resp = client.post("/services", json=_body(env={"K": "${vars.shared.PK}"}), headers=_auth(raw))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "secret.reserved_for_daemon"
+    assert resp.json()["keys"] == ["PK"] and "SENTINEL" not in resp.text
+    q.reserve_service_for_token.assert_not_called()
+    resp = client.post(
+        "/services", json=_body(env={"K": "${secrets.shared.APPK}"}), headers=_auth(raw)
+    )
+    assert resp.status_code == 201, resp.text
+    [row] = [
+        c.kwargs
+        for c in q.insert_audit_log.await_args_list
+        if c.kwargs.get("action") == "secret.shared_referenced"
+    ]
+    assert json.loads(row["params_redacted"])["keys"] == ["APPK"]
+    # A service variable of the same name shadows the ref: never read, so accepted.
+    q.get_secret_claim = AsyncMock(return_value=SimpleNamespace(token_id="tok-sub"))
+    scopes = {"_shared": ["APPK", "PK"], "demo": ["PK"]}
+    client.app.state.secret_manager.list_keys = MagicMock(side_effect=lambda s: scopes.get(s, []))
+    resp = client.post(
+        "/services", json=_body(env={"K": "${secrets.shared.PK}"}), headers=_auth(raw)
+    )
+    assert resp.status_code == 201, resp.text

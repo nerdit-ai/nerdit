@@ -1075,3 +1075,77 @@ def test_find_dockerfile_ignores_the_working_directory(monkeypatch, tmp_path):
 
     found = _find_dockerfile()
     assert found is None or not found.is_relative_to(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# _install_docker: docker group membership (C17)
+# ---------------------------------------------------------------------------
+
+
+def _patch_docker_install(monkeypatch, uid, sudo_user, returncode=0):
+    """`returncode` may be an exception: KeyError from `pwd`, others from `subprocess.run`."""
+    from nerdit.cli.commands import check_deps as check_deps_mod
+
+    def getpwuid(u):
+        if isinstance(returncode, KeyError):
+            raise returncode
+        return SimpleNamespace(pw_name="root" if u == 0 else "operator")
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        if isinstance(returncode, BaseException):
+            raise returncode
+        return _completed(returncode)
+
+    monkeypatch.setattr(check_deps_mod, "_run_install", lambda cmd: True)
+    monkeypatch.setattr("os.getuid", lambda: uid)
+    monkeypatch.setattr("pwd.getpwuid", getpwuid)
+    monkeypatch.setenv("HOME", "/srv/app")  # $HOME's basename is not the login
+    if sudo_user is None:
+        monkeypatch.delenv("SUDO_USER", raising=False)
+    else:
+        monkeypatch.setenv("SUDO_USER", sudo_user)
+    calls: list[list[str]] = []
+    monkeypatch.setattr("subprocess.run", run)
+    return check_deps_mod, calls
+
+
+@pytest.mark.parametrize(
+    ("uid", "sudo_user", "expected"),
+    [
+        (1000, None, "operator"),
+        (0, "operator", "operator"),  # under sudo: the operator, not root
+        (1000, "someone-else", "operator"),  # SUDO_USER only counts when running as root
+        (0, None, "root"),
+    ],
+)
+def test_install_docker_adds_the_calling_user_to_the_docker_group(
+    monkeypatch, uid, sudo_user, expected
+):
+    check_deps_mod, calls = _patch_docker_install(monkeypatch, uid, sudo_user)
+
+    assert check_deps_mod._install_docker() is True
+    assert calls == [["sudo", "usermod", "-aG", "docker", expected]]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "who", "detail", "target", "ran"),
+    [
+        (6, "operator", "exit 6", "operator", True),
+        (subprocess.TimeoutExpired("usermod", 10), "operator", "TimeoutExpired", "operator", True),
+        # No passwd entry: no usermod at all, and no traceback after Docker installed.
+        (KeyError(1000), "uid 1000", "no passwd entry", "<your-login>", False),
+    ],
+)
+def test_install_docker_prints_a_hint_when_usermod_fails(
+    monkeypatch, outcome, who, detail, target, ran
+):
+    check_deps_mod, calls = _patch_docker_install(monkeypatch, 1000, None, returncode=outcome)
+
+    with check_deps_mod.console.capture() as cap:
+        assert check_deps_mod._install_docker() is True
+    out = " ".join(cap.get().split())
+    assert f"Could not add {who} to the docker group ({detail})" in out
+    assert f"run: sudo usermod -aG docker {target}" in out
+    assert "Log out and back in" not in out
+    assert bool(calls) is ran

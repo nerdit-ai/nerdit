@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from typer.testing import CliRunner
 
 from nerdit.cli.client import NerditClient
 from nerdit.cli.display import display_service_submitted, display_service_table
@@ -547,3 +548,31 @@ async def test_deploy_wait_still_maps_through_the_extracted_helper(monkeypatch, 
             await deploy_mod._maybe_wait(fake, "demo", service, True, 60)
         assert ei.value.exit_code == expected
     assert fake.wait_calls == [{"ident": "demo", "version": 5, "timeout": 60}]
+
+
+# ---- services run --env (C16) ----
+
+
+def test_services_run_env_bare_key_reads_the_cli_environment(monkeypatch):
+    """``--env FOO`` sends ``$FOO`` without the value ever riding argv; a missing key exits 1."""
+    from nerdit.cli.commands import services as services_mod
+
+    seen: dict = {}
+
+    async def fake_run(name, command, **kwargs):
+        seen.update(kwargs)
+
+    monkeypatch.setattr(services_mod, "_run_async", fake_run)
+    monkeypatch.setenv("FOO", "s3cret")
+    monkeypatch.delenv("NOPE", raising=False)
+    runner = CliRunner()
+
+    result = runner.invoke(
+        services_mod.services_app, ["run", "web", "--env", "FOO", "--env", "EMPTY=", "--", "true"]
+    )
+    assert result.exit_code == 0, result.output
+    assert seen["env"] == {"FOO": "s3cret", "EMPTY": ""}
+
+    result = runner.invoke(services_mod.services_app, ["run", "web", "--env", "NOPE", "--", "true"])
+    assert result.exit_code == 1
+    assert "NOPE is not set in the environment" in result.output

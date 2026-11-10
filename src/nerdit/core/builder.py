@@ -50,12 +50,13 @@ PYTHON_BASE_IMAGE = "python:3.11-slim"
 _TREE_REF = re.compile(r"^(-e|--editable|-r|--requirement|-c|--constraint)\b|^\.{1,2}(/|$)|^file:")
 
 
-def _read_regular(path: Path, cap: int = 1_048_576) -> str | None:
+def _read_regular(path: Path, cap: int = 1_048_576, errors: str = "replace") -> str | None:
     """Read a small regular file without following a symlink.
 
     A git clone keeps symlinks, so a context file may point at `/dev/zero` or a
     huge host file; this reads neither. Returns None on OSError, a symlink or
-    non-regular file, or content over `cap` bytes.
+    non-regular file, or content over `cap` bytes. `errors="strict"` lets
+    `UnicodeDecodeError` propagate.
     """
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -72,7 +73,7 @@ def _read_regular(path: Path, cap: int = 1_048_576) -> str | None:
         os.close(fd)
     if len(data) > cap:
         return None
-    return data.decode("utf-8", errors="replace")
+    return data.decode("utf-8", errors=errors)
 
 
 def _requirements_reference_tree(requirements: Path) -> bool:
@@ -247,10 +248,14 @@ def _pyproject_defines_project(pyproject: Path) -> bool:
         (pyproject.parent / marker).is_file() for marker in ("setup.py", "setup.cfg")
     ):
         return True
+    # Only change precedence when we can establish the file is tooling-only:
+    # unreadable, over 1 MiB (bounded read, F30) or invalid counts as a project.
     try:
-        metadata = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-    except (ValueError, OSError):
-        # Only change precedence when we can establish the file is tooling-only.
+        text = _read_regular(pyproject, errors="strict")
+        if text is None:
+            return True
+        metadata = tomllib.loads(text)
+    except ValueError:  # UnicodeDecodeError included
         return True
     tool = metadata.get("tool", {})
     return (
@@ -265,7 +270,8 @@ def _node_manifest(package_json: Path) -> tuple[dict, dict, str]:
     try:
         if package_json.is_symlink():
             raise BuildpackNotSupported("package.json must be a regular file inside the project.")
-        pkg = json.loads(package_json.read_text(encoding="utf-8"))
+        # Bounded read (F30): unreadable or over 1 MiB is the invalid outcome.
+        pkg = json.loads(_read_regular(package_json, errors="strict") or "")
     except (ValueError, OSError):
         raise BuildpackNotSupported("package.json is not valid JSON or cannot be read.") from None
     if not isinstance(pkg, dict):

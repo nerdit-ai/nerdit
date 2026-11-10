@@ -91,12 +91,26 @@ from nerdit.mcp.tools.system import _restart_daemon_impl as _restart_daemon_impl
 from nerdit.mcp.tools.system import _system_disk_impl as _system_disk_impl
 from nerdit.mcp.tools.system import _system_gc_impl as _system_gc_impl
 from nerdit.mcp.transport import McpHttpAuthError as McpHttpAuthError
+from nerdit.utils.net import dial_host
 
 if TYPE_CHECKING:
     from nerdit.config.settings import NerditSettings
 
 
 # --- FastMCP wiring (requires the bundled SDK) ---------------------------
+
+#: Sent at initialize on stdio and on /api/mcp alike (D-GUI-6: at most 800 characters).
+INSTRUCTIONS = (
+    "Nerdit deploys and runs apps, models and databases on this machine; these tools "
+    "are its API. Before you write a nerdit.toml or deploy anything, call "
+    "get_guide('index'), then the guide it names (list_guides lists them): they give "
+    "the exact keys, the order of calls and the failure codes for this daemon "
+    "version (a project-only session has neither guide tool and deploys nothing: "
+    "skip that step there). Never ask the user for a secret value (an API key, a password, a "
+    "token): name the key and ask a human to set it with a hidden prompt "
+    "(nerdit secrets set <app> --prompt KEY) or in the console. In nerdit.toml a "
+    "credential is always a ${secrets.KEY} reference."
+)
 
 
 def build_server(*, http: bool = False) -> Any:
@@ -150,7 +164,7 @@ def build_server(*, http: bool = False) -> Any:
                 }
             return await super().call_tool(name, arguments)
 
-    mcp = ProjectAwareMCP("nerdit", **kwargs)
+    mcp = ProjectAwareMCP("nerdit", instructions=INSTRUCTIONS, **kwargs)
 
     # Registered from the domain-grouped ALL_TOOLS tuple (mcp/tools/__init__.py) —
     # each function's docstring becomes the tool description and its signature
@@ -175,7 +189,7 @@ def build_http_app(settings: NerditSettings) -> tuple[Any, Any]:
     server = build_server(http=True)
     transport._HTTP_MODE = True
     transport._HTTP_PORT = settings.daemon.port
-    transport._HTTP_HOST = transport._inner_hop_host(settings.daemon.host)
+    transport._HTTP_HOST = dial_host(settings.daemon.host)
     inner = server.streamable_http_app()
     guard = transport._TransportGuard(
         inner,

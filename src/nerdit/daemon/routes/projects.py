@@ -38,7 +38,7 @@ from nerdit.core.project_identity import (
 )
 from nerdit.core.secrets import SecretDecryptError, project_storage_name
 from nerdit.core.variables import load_scoped, plain_keys
-from nerdit.daemon.audit import audit_params
+from nerdit.daemon.audit import audit_params, stamp_names
 from nerdit.daemon.auth import (
     current_principal,
     may_manage_job,
@@ -86,11 +86,17 @@ from nerdit.daemon.secret_scope import (
     variable_write_lock,
 )
 from nerdit.daemon.service_purge import _parse_purge, delete_service
-from nerdit.daemon.uploads import extract_upload, read_upload_member
+from nerdit.daemon.uploads import (
+    extract_upload,
+    ingress_slot,
+    read_upload_member,
+    require_free_disk,
+)
 from nerdit.daemon.views.hosted import HostedContext, load_hosted_context
 from nerdit.daemon.views.service import service_view
 from nerdit.db.models import Job, JobKind, JobStatus, LogEntry, Project, ServiceResponse, TokenRole
 from nerdit.db.queries import ProjectExists
+from nerdit.utils.disk import du_bytes
 from nerdit.utils.ids import generate_id
 
 logger = logging.getLogger(__name__)
@@ -759,7 +765,8 @@ async def set_variables(
             "project": project,
             "scope": scope,
             "service": service,
-            "keys": sorted(body.values),
+            "keys": stamp_names(body.values),
+            "key_count": len(body.values),
             "plain": plain,
         }
     )
@@ -902,6 +909,9 @@ async def delete_project(
 
 # --- The declaration apply (D-P40-12) -----------------------------------------
 
+# An archive apply extracts once per service (F31); the cap bounds that fan-out.
+MAX_APPLY_SERVICES = 32
+
 
 def _declaration_error(exc: DeclarationError) -> NerditError:
     return NerditError(
@@ -1022,7 +1032,7 @@ async def _preflight_service(request: Request, project: str, declared: DeclaredS
         require_owner_or_admin(request, existing)
     require_service_scope(request, label, project=project)
     if existing is None:
-        await reject_foreign_claim(request, label)
+        await reject_foreign_claim(request, label, declared=True)
     return existing is not None
 
 
@@ -1085,7 +1095,7 @@ async def _read_declaration(
     if source.workspace:
         # One locked snapshot serves the declaration read and every service's context.
         source.tree = await snapshot_own_workspace(request, project)
-        return _tree_declaration(source.tree, "workspace")
+        return await asyncio.to_thread(_tree_declaration, source.tree, "workspace")
     if source.archive is not None:
         return await _archive_declaration(request, source.archive)
     assert source.repo_url is not None
@@ -1113,7 +1123,7 @@ async def _read_declaration(
         token=source.token,
         installation=source.token_ref == GITHUB_INSTALLATION_REF,
     )
-    return _tree_declaration(source.info.context_dir, "repository")
+    return await asyncio.to_thread(_tree_declaration, source.info.context_dir, "repository")
 
 
 async def _service_context(
@@ -1124,12 +1134,17 @@ async def _service_context(
     # gets its own copy because the builder rmtrees its context after the build.
     settings = request.app.state.settings.daemon
     if source.tree is not None:
-        ctx = Path(settings.upload_dir).expanduser() / generate_id()
-        try:
-            await asyncio.to_thread(shutil.copytree, source.tree, ctx, symlinks=True)
-        except BaseException:
-            await asyncio.to_thread(shutil.rmtree, ctx, ignore_errors=True)
-            raise
+        upload_root = Path(settings.upload_dir).expanduser()
+        ctx = upload_root / generate_id()
+        # Each copy is an ingress write like an extraction (F31/F91): one slot, disk floor.
+        async with ingress_slot(settings.max_concurrent_ingress):
+            need = await asyncio.to_thread(du_bytes, source.tree)
+            await asyncio.to_thread(require_free_disk, upload_root, need)
+            try:
+                await asyncio.to_thread(shutil.copytree, source.tree, ctx, symlinks=True)
+            except BaseException:
+                await asyncio.to_thread(shutil.rmtree, ctx, ignore_errors=True)
+                raise
         if source.info is None:
             # Provenance stays `zip`: `workspace` on a row means "redeploy from
             # the workspace named after this LABEL", which no composed label has.
@@ -1144,6 +1159,7 @@ async def _service_context(
         max_bytes=settings.max_upload_bytes,
         upload_root=Path(settings.upload_dir).expanduser(),
         dest_id=generate_id(),
+        max_concurrent=settings.max_concurrent_ingress,
     )
     return context, None, {"type": "zip"}
 
@@ -1280,6 +1296,13 @@ async def apply_project(
             name, tables, required = parse_project_declaration(data, new_project=row is None)
         except DeclarationError as exc:
             raise _declaration_error(exc) from exc
+        if len(tables) > MAX_APPLY_SERVICES:
+            raise NerditError(
+                422,
+                "project.too_many_services",
+                f"The declaration has {len(tables)} services; the limit is {MAX_APPLY_SERVICES}.",
+                hint="Split the declaration into several projects.",
+            )
         if name != project:
             raise NerditError(
                 422,

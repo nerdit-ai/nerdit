@@ -17,9 +17,18 @@ from nerdit.daemon.audit import audit_params
 from nerdit.daemon.auth import Principal, QuotaExceeded, current_principal, require_role
 from nerdit.daemon.errors import NerditError
 from nerdit.daemon.routes.services import reject_reserved_name
-from nerdit.daemon.secret_scope import name_claimed_error, project_owned_error
+from nerdit.daemon.secret_scope import (
+    composed_name_error,
+    name_claimed_error,
+    project_owned_error,
+)
 from nerdit.db.models import Job, JobKind, JobStatus, TokenRole
-from nerdit.db.queries import ProjectOwned, ServiceNameClaimed, ServiceNameTaken
+from nerdit.db.queries import (
+    ProjectOwned,
+    ServiceNameClaimed,
+    ServiceNameComposed,
+    ServiceNameTaken,
+)
 
 __all__ = [
     "authorize_create",
@@ -105,8 +114,9 @@ async def reserve_or_conflict(
 
     Maps `ServiceNameTaken` to the shared 409 `service.name_taken` code +
     message (the hint stays per-side), `ServiceNameClaimed` to 409
-    `service.name_claimed`, `ProjectOwned` to 409 `project.owned` (P40b), and
-    `QuotaExceeded` to its own error envelope.
+    `service.name_claimed`, `ServiceNameComposed` to 422
+    `service.name_composed` (F75), `ProjectOwned` to 409 `project.owned` (P40b),
+    and `QuotaExceeded` to its own error envelope.
     """
     try:
         return await queries.reserve_service_for_token(
@@ -121,6 +131,8 @@ async def reserve_or_conflict(
         ) from exc
     except ServiceNameClaimed as exc:
         raise name_claimed_error(service_name) from exc
+    except ServiceNameComposed as exc:
+        raise composed_name_error(service_name) from exc
     except ProjectOwned as exc:
         raise project_owned_error(service_name) from exc
     except QuotaExceeded as exc:

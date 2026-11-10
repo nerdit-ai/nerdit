@@ -39,7 +39,7 @@ from nerdit.daemon.idempotency import IdempotencyMiddleware
 from nerdit.daemon.middleware import ScopedTokenAuthMiddleware
 from nerdit.daemon.routes.workspaces import router as workspaces_router
 from nerdit.db.models import ApiToken, Job, JobKind, JobStatus, Project, TokenRole
-from nerdit.db.queries import ServiceNameClaimed
+from nerdit.db.queries import ServiceNameClaimed, ServiceNameComposed
 
 LEGACY = "legacy-global"
 SUB_RAW = "sub-raw"
@@ -1096,8 +1096,8 @@ def test_body_limit_matches_only_the_write_route(method, path, bounded):
     assert (_limit_for(method, path) == WORKSPACE_MAX_BODY_BYTES) is bounded
 
 
-async def test_other_routes_are_unbounded(tmp_path, monkeypatch):
-    """A chunked body on a neighbouring workspace route is not the bound's business."""
+async def test_other_routes_skip_the_workspace_bound(tmp_path, monkeypatch):
+    """A neighbouring route takes the default bucket: no length and no framing pass."""
     _finalize_spy(monkeypatch)
     app = _make_app(_queries(), tmp_path, with_body_limit=True)
     with TestClient(app) as sync_client:
@@ -1290,3 +1290,101 @@ def test_workspace_deploy_over_a_foreign_claim_409(tmp_path):
     assert resp.status_code == 409, resp.text
     assert resp.json()["code"] == "service.name_claimed"
     assert q.reserve_service_for_token.call_args.kwargs == {"admin": False}
+
+
+# --- F80: the first write reserves the name; deploy parity binds admins --------
+
+
+def test_first_write_reserves_the_name_as_the_callers_project(tmp_path):
+    """A rowless first write creates the project for the writer, so a stranger's
+    later deploy of the name meets `project.owned`; later writes find it."""
+    q = _queries()
+    project = Project(id=PRJ_ID, name="demo", submitted_by_token="tok-sub")
+    q.create_project = AsyncMock(return_value=project)
+    client = _client(q, tmp_path)
+    assert _write(client).status_code == 200
+    q.create_project.assert_awaited_once_with("demo", "tok-sub", admin=False)
+    q.get_project_by_name = AsyncMock(return_value=project)
+    assert _write(client, files={"b.py": "x\n"}).status_code == 200
+    assert q.create_project.await_count == 1
+
+
+def test_owner_write_re_reserves_a_rowless_projectless_workspace(tmp_path):
+    """After `nerdit projects delete` (or on a tree written before F80) the owner's
+    next write re-creates the project, else a stranger's deploy takes the name
+    again. An admin writing someone else's tree reserves nothing for itself."""
+    q = _queries()
+    client = _client(q, tmp_path)
+    assert _write(client).status_code == 200
+    q.create_project.reset_mock()
+    assert _write(client, ADMIN_RAW, files={"b.py": "x\n"}).status_code == 200
+    q.create_project.assert_not_awaited()
+    assert _write(client, files={"c.py": "x\n"}).status_code == 200
+    q.create_project.assert_awaited_once_with("demo", "tok-sub", admin=False)
+
+
+def test_first_write_over_a_foreign_claim_is_refused_before_the_batch(tmp_path):
+    """A stranger's claim used to be silently accepted, leaving a tree nobody may deploy."""
+    q = _queries()
+    q.create_project = AsyncMock(side_effect=ServiceNameClaimed("demo"))
+    client = _client(q, tmp_path)
+    resp = _write(client)
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["code"] == "service.name_claimed"
+    assert not (Path(tmp_path) / "data" / "workspaces" / "demo").exists()
+
+
+def test_first_write_of_a_composed_name_422(tmp_path):
+    q = _queries()
+    q.create_project = AsyncMock(side_effect=ServiceNameComposed("api--blog"))
+    resp = _write(_client(q, tmp_path), name="api--blog")
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "service.name_composed"
+    assert not (Path(tmp_path) / "data" / "workspaces" / "api--blog").exists()
+
+
+def test_deploy_refuses_a_mismatched_row_even_to_an_admin(tmp_path, monkeypatch):
+    """The F80 shape (sidecar S, row a stranger's): an admin deploy would ship S's
+    source into the stranger's row, so parity binds admins on deploy only."""
+    spy = _finalize_spy(monkeypatch)
+    q = _queries()
+    client = _client(q, tmp_path)
+    assert _write(client).status_code == 200
+    q.get_service_by_name = AsyncMock(return_value=_svc(owner="tok-other"))
+    for raw in (ADMIN_RAW, SUB_RAW, LEGACY):
+        resp = client.post("/workspaces/demo/deploy", json={}, headers=_auth(raw))
+        assert resp.status_code == 403, (raw, resp.text)
+        assert resp.json()["code"] == "forbidden"
+    spy.assert_not_awaited()
+    assert not (Path(tmp_path) / "uploads").exists()  # refused before the snapshot
+    assert client.get("/workspaces/demo", headers=_auth(ADMIN_RAW)).status_code == 200
+
+
+def test_deploy_of_a_matching_pair_still_works_for_owner_and_admin(tmp_path, monkeypatch):
+    spy = _finalize_spy(monkeypatch)
+    q = _queries()
+    client = _client(q, tmp_path)
+    assert _write(client).status_code == 200
+    q.get_service_by_name = AsyncMock(return_value=_svc(owner="tok-sub"))
+    for raw in (SUB_RAW, ADMIN_RAW):
+        resp = client.post("/workspaces/demo/deploy", json={}, headers=_auth(raw))
+        assert resp.status_code == 201, (raw, resp.text)
+    assert spy.await_count == 2
+
+
+def test_null_sidecar_redeploy_by_the_admin_whose_row_it_is(tmp_path, monkeypatch):
+    """A NULL sidecar's fresh row falls back to the deploying admin; strict parity
+    must not lock that admin out of its own redeploy, nor admit a stranger's row."""
+    spy = _finalize_spy(monkeypatch)
+    q = _queries()
+    client = _client(q, tmp_path)
+    assert _write(client, LEGACY).status_code == 200  # NULL owner
+    q.get_service_by_name = AsyncMock(return_value=_svc(owner="tok-admin"))
+    assert (
+        client.post("/workspaces/demo/deploy", json={}, headers=_auth(ADMIN_RAW)).status_code == 201
+    )
+    q.get_service_by_name = AsyncMock(return_value=_svc(owner="tok-other"))
+    assert (
+        client.post("/workspaces/demo/deploy", json={}, headers=_auth(ADMIN_RAW)).status_code == 403
+    )
+    assert spy.await_count == 1

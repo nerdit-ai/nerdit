@@ -514,7 +514,11 @@ async def test_shutdown_cancels_inflight_tasks(queries, tmp_path):
     assert controller._ensure_tasks == {}
 
 
-async def test_build_container_config_sets_bridge_bind(queries, tmp_path):
+@pytest.mark.parametrize(("publish", "binds"), [(False, None), (True, ["172.17.0.1"])])
+async def test_build_container_config_bridge_bind_only_when_published(
+    queries, tmp_path, publish, binds
+):
+    """F37/F53: Ollama's whole API is on the bridge only in the direct posture."""
     from nerdit.core.models.backend import OllamaBackend
     from nerdit.db.models import GpuVendor
 
@@ -525,13 +529,54 @@ async def test_build_container_config_sets_bridge_bind(queries, tmp_path):
         # Pinned: "auto" resolves per platform (the darwin path is tested below).
         models_settings=ModelsSettings(bridge_host="172.17.0.1"),
         data_dir=str(tmp_path),
+        publish_on_bridge=publish,
     )
     config = controller.build_container_config("llama3.1:8b", [], GpuVendor.nvidia, 9412)
 
-    # Loopback + bridge gateway dual bind (S0-validated design).
-    assert config.extra_port_bind_ips == ["172.17.0.1"]
+    # Loopback always (the AI gateway's upstream); the bridge gateway only if published.
+    assert config.extra_port_bind_ips == binds
     assert config.ports == {11434: 9412}
     assert config.volumes == {str(tmp_path / "models" / "ollama"): "/root/.ollama"}
+
+
+@pytest.mark.parametrize(
+    ("models", "gateway", "published"),
+    [
+        ({}, {}, False),
+        ({}, {"enabled": False}, True),
+        ({"direct_bridge_access": True}, {}, True),
+    ],
+)
+async def test_bootstrap_publishes_models_only_in_the_direct_posture(
+    queries, tmp_path, models, gateway, published
+):
+    """One bool drives both the bind and the `[ai.*]` ollama URL (gateway or direct)."""
+    from nerdit.config.settings import NerditSettings
+    from nerdit.config.store import ConfigStore
+    from nerdit.core.eventlog import set_recorder
+    from nerdit.core.events import EventBus
+    from nerdit.core.secrets import SecretManager
+    from nerdit.daemon.bootstrap import build_controllers
+
+    # An explicit IP, not "auto": the F26 pin below must hold off Linux too.
+    models = {"bridge_host": "10.9.8.7", **models}
+    settings = NerditSettings(data_dir=str(tmp_path), models=models, ai_gateway=gateway)
+    try:
+        model_controller, _, service_controller, _, _ = build_controllers(
+            settings,
+            FakeRuntime(),
+            queries,
+            EventBus(),
+            None,
+            SecretManager(tmp_path / "secrets"),
+            ConfigStore(tmp_path / "config.toml"),
+        )
+    finally:
+        set_recorder(None)
+    assert model_controller.publish_on_bridge is published
+    assert service_controller._direct_models is published
+    # (F26) Path-mode apps trust only the bridge gateway where it is known.
+    assert service_controller._forwarded_allow_ips == "10.9.8.7"
 
 
 async def test_build_container_config_darwin_no_extra_bind(queries, tmp_path, monkeypatch):
@@ -541,7 +586,9 @@ async def test_build_container_config_darwin_no_extra_bind(queries, tmp_path, mo
     # macOS + "auto": no extra bind (172.17.0.1 doesn't exist on the host);
     # apps reach the loopback-published port via host.docker.internal.
     monkeypatch.setattr("nerdit.config.defaults.sys.platform", "darwin")
-    controller = ModelController(OllamaBackend(), FakeRuntime(), queries, data_dir=str(tmp_path))
+    controller = ModelController(
+        OllamaBackend(), FakeRuntime(), queries, data_dir=str(tmp_path), publish_on_bridge=True
+    )
     config = controller.build_container_config("llama3.1:8b", [], GpuVendor.nvidia, 9412)
 
     assert config.extra_port_bind_ips is None

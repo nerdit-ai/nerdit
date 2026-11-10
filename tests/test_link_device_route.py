@@ -979,6 +979,20 @@ def test_device_poll_survives_a_transport_failure_and_keeps_the_slot(tmp_path: P
     assert h.poll(session, nonce="poll-2").json()["status"] == "linked"
 
 
+def test_device_poll_refuses_an_oversized_cloud_answer(tmp_path: Path) -> None:
+    """F98: the poll hop shares the claim's 1 MiB cap; a padded approval is never parsed."""
+    approved = {"node_id": NODE_ID, "node_slug": SLUG, "nodes_base_domain": DOMAIN}
+    padded = httpx.Response(200, json={**approved, "pad": "x" * (2 << 20)})
+    h = _build(tmp_path, cloud=FakeCloud(polls=[padded]))
+    session = h.start().json()["session"]
+
+    response = h.poll(session)
+
+    assert response.status_code == 502, response.text
+    assert response.json()["code"] == "link.cloud_protocol"
+    assert DEVICE_CODE not in response.text
+
+
 def test_device_poll_terminal_refusal_clears_only_its_own_flow_never_a_replacement(
     tmp_path: Path,
 ) -> None:

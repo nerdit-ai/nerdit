@@ -22,7 +22,7 @@ import re
 import secrets
 import stat
 import tarfile
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -767,7 +767,7 @@ def _no_disk_pressure(monkeypatch):
     the same session.
     """
     monkeypatch.setattr(databases_routes, "du_bytes", lambda _p: 1024)
-    monkeypatch.setattr(databases_routes, "_free_bytes_for", lambda _p: 10 * 1024**3)
+    monkeypatch.setattr(databases_routes, "free_bytes_for", lambda _p: 10 * 1024**3)
 
 
 # --- auth matrix --------------------------------------------------------------
@@ -1060,7 +1060,7 @@ async def test_dump_insufficient_disk_is_409_with_detail(tmp_path, monkeypatch):
     q = _dump_queries()
     controller = _FakeDumpController(tmp_path / "data")
     monkeypatch.setattr(databases_routes, "du_bytes", lambda _p: 5 * 1024**3)
-    monkeypatch.setattr(databases_routes, "_free_bytes_for", lambda _p: 1024)
+    monkeypatch.setattr(databases_routes, "free_bytes_for", lambda _p: 1024)
     async with _client(_dump_app(q, tmp_path, controller=controller)) as client:
         resp = await client.post(
             "/databases/pg/dump", json={}, headers={**_auth(ADMIN_RAW), **_key()}
@@ -1085,7 +1085,7 @@ async def test_disk_recheck_refusal_carries_the_numbers_top_level(tmp_path, monk
     Both raise sites must stay in step: ``detail`` never survives the MCP error
     mapper, so an agent branching on free space reads the envelope fields.
     """
-    monkeypatch.setattr(databases_routes, "_free_bytes_for", lambda _p: 1024)
+    monkeypatch.setattr(databases_routes, "free_bytes_for", lambda _p: 1024)
     artifact = tmp_path / "dump.bin"
     artifact.write_bytes(b"x" * 2048)
 
@@ -1120,7 +1120,7 @@ async def test_disk_preflight_runs_off_the_event_loop(tmp_path, monkeypatch):
         raise AssertionError("du_bytes ran on the event loop")
 
     monkeypatch.setattr(databases_routes, "du_bytes", _probe)
-    monkeypatch.setattr(databases_routes, "_free_bytes_for", lambda _p: 10 * 1024**3)
+    monkeypatch.setattr(databases_routes, "free_bytes_for", lambda _p: 10 * 1024**3)
     q = _dump_queries()
     controller = _FakeDumpController(tmp_path / "data")
     async with _client(_dump_app(q, tmp_path, controller=controller)) as client:
@@ -1542,9 +1542,13 @@ async def test_restore_audit_params_shape_and_denials_are_recorded(tmp_path):
 # --- GET /databases/{name}/dumps ----------------------------------------------
 
 
+# The listing hides tars older than the row (F60); these fixtures stamp 2023 mtimes.
+_BORN_2023 = datetime(2023, 1, 1, tzinfo=UTC)
+
+
 @pytest.mark.asyncio
 async def test_list_dumps_filters_by_service_and_sorts_newest_first(tmp_path):
-    q = _dump_queries()
+    q = _dump_queries(_ready_db_job(created_at=_BORN_2023))
     backups = tmp_path / "data" / "backups"
     backups.mkdir(parents=True)
     names = [
@@ -1582,7 +1586,7 @@ async def test_list_dumps_is_capped_and_reports_truncation(tmp_path, monkeypatch
     is not a bounded read. The cap is lowered here rather than writing 501 tars.
     """
     monkeypatch.setattr(databases_routes, "DUMP_LIST_MAX", 3)
-    q = _dump_queries()
+    q = _dump_queries(_ready_db_job(created_at=_BORN_2023))
     backups = tmp_path / "data" / "backups"
     backups.mkdir(parents=True)
     for i in range(5):
@@ -1607,6 +1611,29 @@ async def test_list_dumps_is_capped_and_reports_truncation(tmp_path, monkeypatch
         resp = await client.get("/databases/pg/dumps", headers=_auth(ADMIN_RAW))
     assert resp.json()["truncated"] is False
     assert len(resp.json()["dumps"]) == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tz", [UTC, None])  # None: a row stored by the SQLite default
+async def test_list_dumps_hides_tars_older_than_the_row(tmp_path, tz):
+    """F60: a recreated name must not list the previous holder's dumps."""
+    born = datetime.fromtimestamp(1_700_000_000, tz=UTC).replace(tzinfo=tz)
+    q = _dump_queries(_ready_db_job(created_at=born))
+    backups = tmp_path / "data" / "backups"
+    backups.mkdir(parents=True)
+    for name, mtime in (
+        ("nerdit-dump-pg-20231114T000000Z-aaaaaa.tar.gz", 1_699_999_000),
+        ("nerdit-dump-pg-20231115T000000Z-bbbbbb.tar.gz", 1_700_001_000),
+    ):
+        (backups / name).write_bytes(b"x")
+        os.utime(backups / name, (mtime, mtime))
+
+    async with _client(_dump_app(q, tmp_path)) as client:
+        resp = await client.get("/databases/pg/dumps", headers=_auth(ADMIN_RAW))
+    assert resp.status_code == 200, resp.text
+    assert [d["dump"] for d in resp.json()["dumps"]] == [
+        "nerdit-dump-pg-20231115T000000Z-bbbbbb.tar.gz"
+    ]
 
 
 @pytest.mark.asyncio

@@ -17,14 +17,13 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Request
 
-from nerdit.config.settings import LOOPBACK_HOSTS
+from nerdit.config.settings import exposed_without_token
 from nerdit.core.eventlog import get_recorder
 from nerdit.core.jobconfig import parse_job_config
 from nerdit.core.link.hosted import hosted_host, hosted_label_fits
 from nerdit.core.proxy import EdgeAuthInvalid, load_edge_auth
 from nerdit.daemon.audit import audit_params
 from nerdit.daemon.auth import require_owner_or_admin, require_role
-from nerdit.daemon.deploy_pipeline import apex_shadow_active
 from nerdit.daemon.errors import NerditError
 from nerdit.daemon.schemas.exposure import (
     ShareOrigin,
@@ -91,7 +90,7 @@ def _require_addressable(link: Any, manager: Any) -> Any:
     entitlement off it without a second existence check.
     """
     if not (link.node_id and link.slug):
-        raise _link_required("Link this node first: run `nerdit link <code>`.")
+        raise _link_required("Link this node first: run `nerdit link --code`.")
     if not link.nodes_base_domain:
         raise _link_required(
             "Run `nerdit link refresh` to learn the hosted domain, then restart the daemon."
@@ -149,20 +148,6 @@ def _origin(job: Job) -> ShareOrigin:
     )
 
 
-def _exposed_without_token(settings: Any) -> bool:
-    """Whether a client off this machine can reach the daemon API with no token (lot 5).
-
-    Bound off loopback, or behind the path-mode dashboard apex: either way a
-    forged loopback Host gets admin, so a lock this daemon reports could be lifted
-    by anyone on the LAN. Reads `settings.daemon` directly: a missing section is
-    a harness bug, never "not exposed".
-    """
-    daemon = settings.daemon
-    return daemon.auth_token is None and (
-        daemon.host not in LOOPBACK_HOSTS or apex_shadow_active(settings)
-    )
-
-
 async def _local_routes(
     request: Request, service_name: str
 ) -> Literal["absent", "present", "unknown"]:
@@ -171,7 +156,7 @@ async def _local_routes(
     A token-less exposed daemon is `unknown` whatever the table says (D10), and
     so is a daemon with no proxy manager to ask (D19).
     """
-    if _exposed_without_token(request.app.state.settings):
+    if exposed_without_token(request.app.state.settings):
         return "unknown"
     manager = getattr(request.app.state, "proxy_manager", None)
     if manager is None:
@@ -316,7 +301,7 @@ async def set_share(request: Request, name: str, body: ShareRequest) -> ShareVie
                 ),
             )
 
-    if body.hosted_only is True and _exposed_without_token(request.app.state.settings):
+    if body.hosted_only is True and exposed_without_token(request.app.state.settings):
         raise NerditError(
             409,
             "share.hosted_only_no_token",

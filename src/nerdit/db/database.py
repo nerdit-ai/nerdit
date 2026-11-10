@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
+import stat
 from pathlib import Path
 
 import aiosqlite
 
 # Stdlib-only module (no ``nerdit.db`` import), so this cannot cycle.
 from nerdit.core.project_identity import mint_project_id
+
+logger = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS gpus (
@@ -141,7 +146,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
     result          TEXT,
     status_code     INTEGER,
     request_id      TEXT,
-    idempotency_key TEXT
+    idempotency_key TEXT,
+    actor_id        TEXT,
+    actor_role      TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
@@ -242,9 +249,10 @@ CREATE TABLE IF NOT EXISTS service_domains (
 );
 CREATE INDEX IF NOT EXISTS idx_service_domains_service ON service_domains(service_name);
 
--- Secret claims (P39 D-P39-1): one row per service name that has secrets but
--- no ``jobs`` row yet. The first ``POST /secrets/{name}`` on a rowless name
--- mints it for the caller's token; ``reserve_service_for_token`` consumes it
+-- Secret claims (P39 D-P39-1): one row per service name that has secrets (or
+-- a data dir a delete left behind) but no ``jobs`` row. The first
+-- ``POST /secrets/{name}`` on a rowless name mints it for the caller's token,
+-- a delete re-mints it for the row's owner; ``reserve_service_for_token`` consumes it
 -- inside the row-insert transaction, so a stranger can never deploy over a
 -- name whose secrets someone else set. No FK to ``jobs``, for the
 -- ``service_shares`` reason above -- and because a claim exists precisely
@@ -313,30 +321,37 @@ CREATE TABLE IF NOT EXISTS variables (
 );
 
 -- AI gateway (machine-level aliases, per-service virtual keys, daily usage).
--- Wholly new tables, so they ride ``_SCHEMA`` with no ``_migrate`` block.
 -- ``api_key_ref`` holds a ``${secrets[.shared].KEY}`` reference, never a
 -- value; ``services`` is reserved for per-service alias visibility (NULL =
--- every service; always NULL in V1).
+-- every service; always NULL in V1). ``owner_token_id`` is the writing
+-- token's id; NULL marks an alias from before ownership, which its next
+-- writer claims. ``_migrate`` adds it to databases that predate it.
 CREATE TABLE IF NOT EXISTS ai_gateway_routes (
-    alias       TEXT PRIMARY KEY,
-    provider    TEXT NOT NULL CHECK (provider IN ('api', 'ollama')),
-    base_url    TEXT,
-    model       TEXT NOT NULL,
-    api_key_ref TEXT,
-    services    TEXT,
-    created_at  TEXT NOT NULL,
-    updated_at  TEXT NOT NULL
+    alias          TEXT PRIMARY KEY,
+    provider       TEXT NOT NULL CHECK (provider IN ('api', 'ollama')),
+    base_url       TEXT,
+    model          TEXT NOT NULL,
+    api_key_ref    TEXT,
+    services       TEXT,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    owner_token_id TEXT
 );
 
 -- Virtual keys are stored as SHA-256 hashes only. Keyed on the hash (not the
 -- service) so a one-off run, a release or a cutover green can hold its own
 -- key while the serving container keeps its own; a main-container launch
--- revokes every other key of the service.
+-- revokes every other key of the service. ``models`` snapshots the served
+-- model refs the key's container was launched with (JSON ``{ref: binding}``):
+-- a running container keeps calling the models it declared until its key is
+-- replaced, whatever the service's config says since. NULL on keys from
+-- before the column (``_migrate`` adds it): they read the current config.
 CREATE TABLE IF NOT EXISTS ai_gateway_keys (
     key_hash     TEXT PRIMARY KEY,
     service_name TEXT NOT NULL,
     created_at   TEXT NOT NULL,
-    revoked_at   TEXT
+    revoked_at   TEXT,
+    models       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ai_gateway_keys_service ON ai_gateway_keys(service_name);
 
@@ -349,6 +364,19 @@ CREATE TABLE IF NOT EXISTS ai_gateway_usage (
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     upstream_errors   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (day, service_name, alias)
+);
+
+-- Optional monthly token limit per app (prompt + completion, every alias, UTC
+-- calendar month). ``warned_month`` / ``blocked_month`` are the 'YYYY-MM' of
+-- the last 80 % / exceeded event, so each fires once a month. No FK, for the
+-- ``service_shares`` reason; the cascade lives in ``delete_service_checked``.
+-- A wholly new table: ``_SCHEMA`` only, no ``_migrate`` block.
+CREATE TABLE IF NOT EXISTS ai_gateway_budgets (
+    service_name  TEXT PRIMARY KEY,
+    tokens_month  INTEGER NOT NULL CHECK (tokens_month > 0),
+    warned_month  TEXT,
+    blocked_month TEXT,
+    updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 -- Inbound webhooks: one row per hook address (``hook_id`` is the random path
@@ -372,6 +400,44 @@ CREATE TABLE IF NOT EXISTS hooks (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_hooks_live_name
     ON hooks(service_name, name) WHERE revoked_at IS NULL;
+
+-- App schedules: a timed POST from the daemon to a running app. The table is
+-- the truth; ``[schedules.<name>]`` is upserted at deploy and never revokes an
+-- undeclared row. No FK, for the ``service_shares`` reason; the cascade lives
+-- in ``delete_service_checked``. ``last_fired_minute`` is local to
+-- ``timezone`` (a repeated DST hour fires once). Wholly new tables: ``_SCHEMA``
+-- only, no ``_migrate`` block.
+CREATE TABLE IF NOT EXISTS schedules (
+    schedule_id   TEXT PRIMARY KEY,
+    service_name  TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    cron          TEXT NOT NULL,
+    path          TEXT NOT NULL,
+    timezone      TEXT NOT NULL DEFAULT 'UTC',
+    timeout_s     INTEGER NOT NULL DEFAULT 300,
+    last_fired_minute TEXT,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    revoked_at    TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_schedules_live_name
+    ON schedules(service_name, name) WHERE revoked_at IS NULL;
+
+-- One row per firing, 50 kept per schedule (pruned at insert). The app's
+-- response body is never stored.
+CREATE TABLE IF NOT EXISTS schedule_runs (
+    run_id       TEXT PRIMARY KEY,
+    schedule_id  TEXT NOT NULL,
+    service_name TEXT NOT NULL,
+    trigger      TEXT NOT NULL CHECK (trigger IN ('cron', 'manual', 'catchup')),
+    started_at   TEXT NOT NULL,
+    finished_at  TEXT,
+    outcome      TEXT NOT NULL CHECK (outcome IN
+                 ('running', 'ok', 'accepted', 'failed', 'timeout',
+                  'unreachable', 'skipped_overlap')),
+    status_code  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_runs_schedule
+    ON schedule_runs(schedule_id, started_at);
 """
 
 
@@ -391,9 +457,28 @@ class Database:
         return self._write_lock
 
     async def connect(self) -> None:
-        """Open the database connection and configure pragmas."""
+        """Open the database connection and configure pragmas.
+
+        A file database is created, or tightened, to 0600 in a 0700 parent
+        before SQLite opens it; SQLite gives a new `-wal`/`-shm` the main
+        file's mode. A symlinked database file is refused (`O_NOFOLLOW`), and
+        so is any non-regular file (`O_NONBLOCK` + `S_ISREG`: a FIFO must not
+        block the event loop, a device must not be chmod'ed).
+
+        Raises:
+            OSError: The path is a symlink or not a regular file.
+        """
         if self._db_path != ":memory:":
-            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(self._db_path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(
+                self._db_path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600
+            )
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"Database path {self._db_path} is not a regular file.")
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
         self._conn = await aiosqlite.connect(self._db_path)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.execute("PRAGMA journal_mode=WAL")
@@ -423,7 +508,7 @@ class Database:
             await self._conn.close()
             self._conn = None
 
-    async def _migrate(self) -> None:
+    async def _migrate(self) -> None:  # noqa: C901, PLR0912, PLR0915 — a flat per-table ADD COLUMN ladder
         """Add columns introduced after the initial schema if missing."""
         assert self._conn is not None
         project_info = await self._conn.execute("PRAGMA table_info(projects)")
@@ -441,6 +526,14 @@ class Database:
                 "ALTER TABLE service_shares ADD COLUMN hosted_only "
                 "INTEGER NOT NULL DEFAULT 0 CHECK (hosted_only IN (0, 1))"
             )
+        route_info = await self._conn.execute("PRAGMA table_info(ai_gateway_routes)")
+        if "owner_token_id" not in {row[1] for row in await route_info.fetchall()}:
+            # NULL on every older alias: its next writer claims it.
+            await self._conn.execute("ALTER TABLE ai_gateway_routes ADD COLUMN owner_token_id TEXT")
+        key_info = await self._conn.execute("PRAGMA table_info(ai_gateway_keys)")
+        if "models" not in {row[1] for row in await key_info.fetchall()}:
+            # NULL on every older key: it reads the service's current config.
+            await self._conn.execute("ALTER TABLE ai_gateway_keys ADD COLUMN models TEXT")
         jobs_table_info = await self._get_jobs_table_info()
         existing = {row[1] for row in jobs_table_info}
         migrations = [
@@ -518,6 +611,12 @@ class Database:
                 # edit alone would silently no-op on every existing install (the
                 # P22 WP-B lesson).
                 await self._conn.execute(f"ALTER TABLE api_tokens ADD COLUMN {col} {typedef}")
+        audit_cursor = await self._conn.execute("PRAGMA table_info(audit_log)")
+        audit_existing = {row[1] for row in await audit_cursor.fetchall()}
+        for col in ("actor_id", "actor_role"):
+            if col not in audit_existing:
+                # NULL on every older row: no cloud actor was recorded then.
+                await self._conn.execute(f"ALTER TABLE audit_log ADD COLUMN {col} TEXT")
         await self._ensure_nullable_script_path()
         # Created LAST: ``_ensure_nullable_script_path`` does ``DROP TABLE jobs``,
         # so an index declared in ``_SCHEMA`` would be dropped with it. The
@@ -559,20 +658,35 @@ class Database:
         # ids stable across boots; ``project_id IS NULL`` makes a second boot a
         # no-op. A row with ``service_name`` NULL (the P1-P2 window) stays
         # tripleless: unreachable by name today, fails closed in auth.
+        # (F78) An existing project is adopted only from the same owner (NULL is
+        # admin): otherwise the row stays tripleless the same way and is logged
+        # on every boot. ``projects.name`` is UNIQUE, so no second one is minted.
         cursor = await self._conn.execute(
             "SELECT id, service_name, submitted_by_token FROM jobs "
             "WHERE kind = 'service' AND service_name IS NOT NULL AND project_id IS NULL"
         )
         for job_id, name, owner in await cursor.fetchall():
             row = await (
-                await self._conn.execute("SELECT id FROM projects WHERE name = ?", (name,))
+                await self._conn.execute(
+                    "SELECT id, submitted_by_token FROM projects WHERE name = ?", (name,)
+                )
             ).fetchone()
-            project_id = row[0] if row else mint_project_id()
             if row is None:
+                project_id = mint_project_id()
                 await self._conn.execute(
                     "INSERT INTO projects (id, name, submitted_by_token) VALUES (?, ?, ?)",
                     (project_id, name, owner),
                 )
+            elif row[1] != owner:  # NULL-safe: None == None is the admin match
+                # Names only: token ids never reach the log.
+                logger.warning(
+                    "Boot backfill left service %r without a project: the project of "
+                    "that name has another owner.",
+                    name,
+                )
+                continue
+            else:
+                project_id = row[0]
             await self._conn.execute(
                 "UPDATE jobs SET project_id = ?, environment = 'production', service = 'web' "
                 "WHERE id = ?",

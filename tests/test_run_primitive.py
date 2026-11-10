@@ -354,8 +354,16 @@ _SHARED_FIELDS = (
         ContainerSettings(read_only_rootfs=True),
         ContainerSettings(default_memory_limit="256m", default_cpu_limit=0.5),
         ContainerSettings(pids_limit=None),
+        ContainerSettings(max_memory_limit="768m", max_cpu_limit=1.0),
     ],
-    ids=["defaults", "caps-off", "read-only-rootfs", "daemon-defaults", "pids-unlimited"],
+    ids=[
+        "defaults",
+        "caps-off",
+        "read-only-rootfs",
+        "daemon-defaults",
+        "pids-unlimited",
+        "ceiling",
+    ],
 )
 @pytest.mark.parametrize("cfg", [{}, {"memory_limit": "1g", "cpu_limit": 2.0}], ids=["bare", "row"])
 def test_run_container_hardening_is_field_equal_to_the_service_container(cs, cfg):
@@ -408,6 +416,64 @@ def test_pids_limit_defaults_to_4096_and_reaches_the_overlay():
     config = ContainerConfig(image="postgres:16", gpu_ids=[])
     apply_platform_overlay(config, {}, ContainerSettings(pids_limit=128), 5432, 9500)
     assert config.pids_limit == 128
+
+
+@pytest.mark.parametrize(
+    ("defaults", "cfg", "memory", "cpu"),
+    [
+        ({}, {"memory_limit": "2g", "cpu_limit": 4.0}, "1g", 2.0),
+        ({}, {"memory_limit": "1024m", "cpu_limit": 2.0}, "1024m", 2.0),
+        ({}, {"memory_limit": "512m", "cpu_limit": 0.5}, "512m", 0.5),
+        ({}, {}, "1g", 2.0),
+        ({}, {"memory_limit": "0"}, "1g", 2.0),
+        # docker turns it into NanoCpus=0, which is unlimited.
+        ({}, {"cpu_limit": 1e-10}, "1g", 2.0),
+        ({"default_memory_limit": "32g", "default_cpu_limit": 8.0}, {}, "1g", 2.0),
+    ],
+    ids=[
+        "above",
+        "equal",
+        "under",
+        "unlimited",
+        "zero-is-unlimited",
+        "sub-nano-cpu-is-unlimited",
+        "default-above",
+    ],
+)
+def test_ceilings_clamp_every_launch_path(defaults, cfg, memory, cpu):
+    """F39: a limit above [containers].max_* (or none) launches at the ceiling, on all paths.
+
+    A row stored before the ceiling was lowered is not refused anywhere else,
+    so the launch is where it is held to the ceiling.
+    """
+    cs = ContainerSettings(max_memory_limit="1g", max_cpu_limit=2.0, **defaults)
+    spec = AppContainerSpec(
+        command=None,
+        volumes=None,
+        env=None,
+        workdir=None,
+        gpu_ids=[],
+        vendor=GpuVendor.nvidia,
+        container_port=8000,
+        host_port=9400,
+    )
+    overlay = ContainerConfig(image="postgres:16", gpu_ids=[])
+    apply_platform_overlay(overlay, cfg, cs, 5432, 9500)
+    for config in (
+        build_app_container_config(cfg, cs, spec),
+        build_run_container_config(
+            cfg, cs, image="nerdit-app/demo:3", command=["true"], env=None, workdir=None
+        ),
+        overlay,
+    ):
+        assert (config.memory_limit, config.cpu_limit) == (memory, cpu)
+
+
+def test_no_ceiling_keeps_an_unlimited_workload_unlimited():
+    """Without max_*, a workload with no limit still gets none (models, databases)."""
+    config = ContainerConfig(image="postgres:16", gpu_ids=[])
+    apply_platform_overlay(config, {}, ContainerSettings(), 5432, 9500)
+    assert (config.memory_limit, config.cpu_limit) == (None, None)
 
 
 # --- where the bounds constants live -----------------------------------------
@@ -758,6 +824,34 @@ async def test_run_once_no_image(queries, mode):
     assert exc.value.reason == "no_image"
     assert controller.has_active_run(job.id) is False
     assert runtime.run_configs == []
+    await controller.shutdown()
+
+
+async def test_run_once_refuses_another_apps_image_on_an_owned_row(queries):
+    """F34: refused before the existence probe; a NULL-owner row keeps the freedom."""
+    from nerdit.daemon.auth import generate_token, hash_token
+    from nerdit.db.models import ApiToken, TokenRole
+
+    token = await queries.create_api_token(
+        ApiToken(name="bot", role=TokenRole.submitter, token_hash=hash_token(generate_token()))
+    )
+    runtime = FakeRuntime()
+    controller = _controller(queries, runtime)
+    job = _deploy_svc("app", image="nerdit-app/victim:3")
+    job.submitted_by_token = token.id
+    await queries.create_job(job)
+
+    with pytest.raises(RunPreconditionError) as exc:
+        await _run(controller, job)
+
+    assert exc.value.reason == "foreign_image"
+    assert controller.has_active_run(job.id) is False
+    assert runtime.run_configs == []
+
+    legacy = _deploy_svc("legacy", image="nerdit-app/victim:3")  # NULL owner
+    await queries.create_job(legacy)
+    await _run(controller, legacy)
+    assert runtime.run_configs[-1].image == "nerdit-app/victim:3"
     await controller.shutdown()
 
 

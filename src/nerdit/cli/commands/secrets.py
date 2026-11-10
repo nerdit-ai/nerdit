@@ -69,7 +69,9 @@ def prompt_values(keys: list[str]) -> dict[str, str]:
 @secrets_app.command("set")
 def secrets_set(
     service: Optional[str] = typer.Argument(None, help="Service name"),
-    pairs: Optional[list[str]] = typer.Argument(None, help="Secret KEY=VAL pairs"),
+    pairs: Optional[list[str]] = typer.Argument(
+        None, help="Secret KEY=VAL pairs, or KEY to read it from your environment"
+    ),
     shared: bool = typer.Option(
         False, "--shared", help="Target the global shared scope instead of a service."
     ),
@@ -83,7 +85,9 @@ def secrets_set(
     """Set/merge secrets for a service (values are write-only).
 
     On a name that is not deployed yet, the name is reserved for your token
-    until you deploy it.
+    until you deploy it. A shared key an AI gateway alias, a notification
+    target or a git token_ref uses is reserved for the daemon: no app may
+    reference it, so give apps a key of their own.
     """
     pairs = list(pairs or [])
     # Click cannot know `secrets set --shared KEY=VAL` has no positional

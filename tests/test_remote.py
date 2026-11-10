@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from nerdit.cli.upload import check_upload_size, create_dir_zip, should_exclude
-from nerdit.config.settings import generate_auth_token, get_client_config
+from nerdit.config.settings import generate_auth_token, get_client_settings
 from nerdit.daemon.errors import register_error_handlers
 from nerdit.daemon.middleware import ScopedTokenAuthMiddleware
 from nerdit.daemon.routes.auth import router as auth_router
@@ -244,11 +244,12 @@ class TestClientConfig:
 
     def test_localhost_fallback(self, tmp_path):
         """Without config, falls back to localhost with no token."""
-        config_path = tmp_path / "config.toml"
-        host, port, token = get_client_config(config_path)
-        assert host == "127.0.0.1"
-        assert port == 9321
-        assert token is None
+        target = get_client_settings(tmp_path / "config.toml")
+        assert (target.remote_host, target.remote_port, target.auth_token) == (
+            "127.0.0.1",
+            9321,
+            None,
+        )
 
     def test_remote_config_resolution(self, tmp_path):
         """With [client] section, resolves to remote host."""
@@ -265,10 +266,10 @@ class TestClientConfig:
         with open(config_path, "wb") as f:
             tomli_w.dump(config_data, f)
 
-        host, port, token = get_client_config(config_path)
-        assert host == "192.168.1.100"
-        assert port == 9321
-        assert token == "my-secret-token"
+        target = get_client_settings(config_path)
+        assert target.remote_host == "192.168.1.100"
+        assert target.remote_port == 9321
+        assert target.auth_token == "my-secret-token"
 
     def test_local_config_with_daemon_token(self, tmp_path):
         """Without [client], daemon.auth_token is used."""
@@ -285,9 +286,44 @@ class TestClientConfig:
         with open(config_path, "wb") as f:
             tomli_w.dump(config_data, f)
 
-        host, port, token = get_client_config(config_path)
-        assert host == "127.0.0.1"  # no remote_host → localhost
-        assert token == "daemon-token"
+        target = get_client_settings(config_path)
+        assert target.remote_host == "127.0.0.1"  # no remote_host → localhost
+        assert target.auth_token == "daemon-token"
+
+    @pytest.mark.parametrize(
+        ("client", "expected"), [('auth_token = "scoped-ro"\n', "scoped-ro"), ("", "daemon-token")]
+    )
+    def test_client_token_wins_for_the_local_daemon(self, tmp_path, client, expected):
+        """F21: a scoped `[client].auth_token` bounds local CLI verbs and `nerdit mcp`."""
+        config_path = tmp_path / "config.toml"
+        config_path.write_text(
+            f'[client]\n{client}[daemon]\nport = 9333\nauth_token = "daemon-token"\n'
+        )
+        target = get_client_settings(config_path)
+        assert (target.remote_host, target.remote_port, target.auth_token) == (
+            "127.0.0.1",
+            9333,
+            expected,
+        )
+
+    def test_transport_keys_load_and_stay_remote_only(self, tmp_path):
+        config_path = tmp_path / "config.toml"
+        client = '[client]\nscheme = "https"\nca_file = "/ca.crt"\ninsecure_http = true\n'
+        config_path.write_text(client + 'remote_host = "box.lan"\n')
+        target = get_client_settings(config_path)
+        assert (target.scheme, target.ca_file, target.insecure_http) == ("https", "/ca.crt", True)
+        # Without remote_host the CLI dials the local daemon over loopback http.
+        config_path.write_text(client)
+        target = get_client_settings(config_path)
+        assert (target.scheme, target.ca_file, target.insecure_http) == ("http", None, False)
+
+    def test_unknown_scheme_is_refused(self, tmp_path):
+        from pydantic import ValidationError
+
+        config_path = tmp_path / "config.toml"
+        config_path.write_text('[client]\nremote_host = "box.lan"\nscheme = "ftp"\n')
+        with pytest.raises(ValidationError):
+            get_client_settings(config_path)
 
 
 def test_create_dir_zip_drops_env_files_and_escaping_symlinks(tmp_path):
@@ -334,16 +370,26 @@ class TestClientConfigTolerance:
         path.write_text(
             self.BAD + '[client]\nremote_host = "10.0.0.2"\nremote_port = 9400\nauth_token = "t"\n'
         )
-        assert get_client_config(path) == ("10.0.0.2", 9400, "t")
+        target = get_client_settings(path)
+        assert (target.remote_host, target.remote_port, target.auth_token) == (
+            "10.0.0.2",
+            9400,
+            "t",
+        )
 
     def test_local_triple_survives_bad_section(self, tmp_path):
         path = tmp_path / "config.toml"
         path.write_text(self.BAD + '[daemon]\nport = 9500\nauth_token = "d"\n')
-        assert get_client_config(path) == ("127.0.0.1", 9500, "d")
+        target = get_client_settings(path)
+        assert (target.remote_host, target.remote_port, target.auth_token) == (
+            "127.0.0.1",
+            9500,
+            "d",
+        )
 
 
 class TestConnect:
-    """`nerdit connect`: token off argv, 0600 config, plain-HTTP warning."""
+    """`nerdit connect`: token off argv, 0600 config, https or an explicit plain-HTTP opt-in."""
 
     @staticmethod
     def _stub(monkeypatch, tmp_path):
@@ -376,9 +422,98 @@ class TestConnect:
         assert tomllib.loads(path.read_text())["client"]["auth_token"] == "tok"
         assert "plain HTTP" not in result.output
 
-    async def test_non_loopback_warns_plain_http(self, monkeypatch, tmp_path, capsys):
-        from nerdit.cli.commands.connect import _connect_async
+    @staticmethod
+    def _invoke(monkeypatch, tmp_path, *args: str):
+        """Run `connect` against the real client, with only `health` stubbed."""
+        import typer
+        from typer.testing import CliRunner
 
-        self._stub(monkeypatch, tmp_path)
-        await _connect_async("192.168.1.5", 9321, "tok")
-        assert "plain HTTP" in capsys.readouterr().out
+        from nerdit.cli.commands.connect import connect
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setattr(
+            "nerdit.cli.client.NerditClient.health",
+            AsyncMock(return_value={"version": "x", "gpu_count": 0}),
+        )
+        app = typer.Typer()
+        app.command()(connect)
+        return CliRunner().invoke(app, list(args), input="zz-connect-secret\n")
+
+    @staticmethod
+    def _client_section(tmp_path) -> dict:
+        import tomllib
+
+        return tomllib.loads((tmp_path / ".nerdit" / "config.toml").read_text())["client"]
+
+    def test_lan_plain_http_is_refused_before_saving(self, monkeypatch, tmp_path):
+        result = self._invoke(monkeypatch, tmp_path, "192.168.1.5")
+        assert result.exit_code == 1
+        assert "--insecure-http" in result.output
+        assert "zz-connect-secret" not in result.output
+        assert not (tmp_path / ".nerdit" / "config.toml").exists()
+
+    def test_insecure_http_opt_in_is_saved_and_warned(self, monkeypatch, tmp_path):
+        result = self._invoke(monkeypatch, tmp_path, "192.168.1.5", "--insecure-http")
+        assert result.exit_code == 0, result.output
+        assert "plain HTTP" in result.output
+        client = self._client_section(tmp_path)
+        assert client["insecure_http"] is True
+        assert (client["scheme"], client["remote_port"]) == ("http", 9321)
+
+    @pytest.mark.parametrize(
+        "target, port, host, expected_port",
+        [
+            ("https://box.lan", [], "box.lan", 443),
+            ("https://box.lan:8443", ["--port", "9999"], "box.lan", 8443),
+            ("https://[fd00::5]:8443/", [], "fd00::5", 8443),
+            ("https://box.lan", ["--port", "9443"], "box.lan", 9443),
+        ],
+    )
+    def test_https_target_is_saved_without_warning(
+        self, monkeypatch, tmp_path, target, port, host, expected_port
+    ):
+        ca = tmp_path / "ca.crt"
+        ca.write_text("pem")  # health is stubbed: the file is stored, never loaded
+        result = self._invoke(monkeypatch, tmp_path, target, *port, "--ca-file", str(ca))
+        assert result.exit_code == 0, result.output
+        assert "plain HTTP" not in result.output
+        assert "Server: https://" in result.output
+        assert "zz-connect-secret" not in result.output
+        assert self._client_section(tmp_path) == {
+            "scheme": "https",
+            "remote_host": host,
+            "remote_port": expected_port,
+            "auth_token": "zz-connect-secret",
+            "insecure_http": False,
+            "ca_file": str(ca.resolve()),
+        }
+
+    def test_bare_ipv6_literal_is_a_host(self, monkeypatch, tmp_path):
+        result = self._invoke(monkeypatch, tmp_path, "fd00::5", "--insecure-http")
+        assert result.exit_code == 0, result.output
+        assert self._client_section(tmp_path)["remote_host"] == "fd00::5"
+
+    def test_reconnect_drops_stale_transport_keys(self, monkeypatch, tmp_path):
+        ca = tmp_path / "ca.crt"
+        ca.write_text("pem")
+        self._invoke(monkeypatch, tmp_path, "https://box.lan", "--ca-file", str(ca))
+        result = self._invoke(monkeypatch, tmp_path, "http://127.0.0.1:9400")
+        assert result.exit_code == 0, result.output
+        client = self._client_section(tmp_path)
+        assert "ca_file" not in client
+        assert (client["scheme"], client["remote_port"]) == ("http", 9400)
+
+    @pytest.mark.parametrize(
+        "target", ["ftp://box.lan", "https://box.lan:x", "https://:8443", "box.lan:8443"]
+    )
+    def test_malformed_url_is_a_usage_error(self, monkeypatch, tmp_path, target):
+        result = self._invoke(monkeypatch, tmp_path, target)
+        assert result.exit_code == 2
+        assert not (tmp_path / ".nerdit" / "config.toml").exists()
+
+    def test_missing_ca_file_is_a_usage_error(self, monkeypatch, tmp_path):
+        result = self._invoke(
+            monkeypatch, tmp_path, "https://box.lan", "--ca-file", str(tmp_path / "nope")
+        )
+        assert result.exit_code == 2
+        assert not (tmp_path / ".nerdit" / "config.toml").exists()

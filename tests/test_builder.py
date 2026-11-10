@@ -8,6 +8,7 @@ from nerdit.config.defaults import (
     APP_IMAGE_REPO_PREFIX,
     app_image_repo,
     app_image_tag,
+    foreign_app_image,
 )
 from nerdit.config.project import DeployConfig
 from nerdit.core.builder import (
@@ -279,6 +280,40 @@ def test_node_invalid_package_json_raises(tmp_path):
         detect(tmp_path)
 
 
+def test_oversized_manifests_are_never_read_whole(tmp_path, monkeypatch):
+    """Past 1 MiB, package.json is invalid and pyproject.toml counts as a project (F30)."""
+    from pathlib import Path
+
+    def unbounded(*_args, **_kwargs):
+        raise AssertionError("unbounded read")
+
+    pad = "x" * (1 << 20)
+    node, mixed = tmp_path / "node", tmp_path / "mixed"
+    for root in (node, mixed):
+        root.mkdir()
+        (root / "package.json").write_text(json.dumps({"name": "x", "pad": pad}))
+    (mixed / "pyproject.toml").write_text(f"[tool.ruff]\n# {pad}\n")
+    monkeypatch.setattr(Path, "read_text", unbounded)
+
+    with pytest.raises(BuildpackNotSupported, match="not valid JSON"):
+        detect(node)
+    assert detect(mixed).language == "python"
+
+
+def test_invalid_utf8_manifests_keep_their_strict_outcome(tmp_path):
+    """Undecodable bytes: package.json is refused, pyproject.toml counts as a project."""
+    node, mixed = tmp_path / "node", tmp_path / "mixed"
+    for root in (node, mixed):
+        root.mkdir()
+    (node / "package.json").write_bytes(b'{"name": "x\xff"}')
+    (mixed / "package.json").write_text(json.dumps({"name": "x"}))
+    (mixed / "pyproject.toml").write_bytes(b"[tool.ruff]\n# \xff\n")
+
+    with pytest.raises(BuildpackNotSupported, match="not valid JSON"):
+        detect(node)
+    assert detect(mixed).language == "python"
+
+
 # --- F3-BUILDER: fallback ordering for workspaces / tree-referencing reqs ---
 
 
@@ -485,6 +520,39 @@ def test_app_image_helpers():
     assert APP_IMAGE_REPO_PREFIX == "nerdit-app"
     assert app_image_repo("my-app") == "nerdit-app/my-app"
     assert app_image_tag("my-app", 3) == "nerdit-app/my-app:3"
+
+
+@pytest.mark.parametrize(
+    ("image", "foreign"),
+    [
+        ("nerdit-app/demo:3", False),  # own tag
+        ("nerdit-app/demo", False),
+        ("nerdit-app/demo@sha256:" + "a" * 64, False),  # own digest
+        ("nerdit-app/demo:3@sha256:" + "a" * 64, False),
+        ("docker.io/nerdit-app/demo:3", False),
+        ("nerdit-app/victim:3", True),  # another app
+        ("nerdit-app/victim@sha256:" + "a" * 64, True),
+        ("nerdit-app/demo-2:1", True),
+        ("docker.io/nerdit-app/victim:3", True),  # Docker drops these prefixes
+        ("index.docker.io/nerdit-app/victim", True),
+        ("sha256:" + "b" * 64, True),  # an id names any local image
+        ("3f2a9c", True),
+        ("cafe", True),  # an all-hex bare name may resolve as an id prefix
+        ("cafe:latest", False),  # a tag makes it a name (the hint's advice)
+        ("localhost:5000/nerdit-app/victim:3", False),  # another registry
+        ("ghcr.io/nerdit-app/victim:3", False),
+        ("ollama/ollama:latest", False),  # models and databases untouched
+        ("postgres:16-alpine", False),
+        ("python:3.11-slim", False),
+    ],
+)
+def test_foreign_app_image(image, foreign):
+    assert foreign_app_image(image, "demo") is foreign
+
+
+def test_foreign_app_image_prefers_the_row_repo():
+    assert foreign_app_image("nerdit-app/old:2", "demo", "nerdit-app/old") is False
+    assert foreign_app_image("nerdit-app/demo:2", "demo", "nerdit-app/old") is True
 
 
 def test_preset_selects_node_in_mixed_root(tmp_path):

@@ -380,6 +380,33 @@ async def test_poll_failure_emits_the_code_and_backs_off(queries, tmp_path, fake
     assert len(fake_ls.calls) == 1
 
 
+async def test_a_refused_url_stops_being_polled_until_it_changes(
+    queries, tmp_path, fake_ls, caplog
+):
+    """(F92) A URL the clone guard refuses is reported once, then not probed again."""
+    job = _job(source=_source(repo_url="https://github.com:6379/o/r"))
+    await queries.create_job(job)
+    fake_ls.error = GitSourceError(422, "deploy.git_host_forbidden", "refused")
+    controller = _controller(queries, tmp_path)
+    row = {"id": job.id}
+
+    with caplog.at_level(logging.WARNING, logger="nerdit.core.gitwatch"):
+        await controller._poll_once(row, "svc-a")
+        await controller._poll_once(row, "svc-a")
+
+    assert len(fake_ls.calls) == 1
+    events = await _events(queries, "gitwatch.poll_failed")
+    assert [e.reason for e in events] == ["deploy.git_host_forbidden"]
+    assert "stopped polling service 'svc-a'" in caplog.text
+
+    # A redeploy that rewrites the source URL resumes polling.
+    config = {**json.loads(job.config or "{}"), "source": _source()}
+    await queries.update_job_config(job.id, json.dumps(config))
+    fake_ls.error = None
+    await controller._poll_once(row, "svc-a")
+    assert len(fake_ls.calls) == 2
+
+
 async def test_backoff_is_capped_at_thirty_minutes(queries, tmp_path):
     controller = _controller(queries, tmp_path, watch_interval_s=60)
     for _ in range(20):
@@ -702,10 +729,38 @@ async def test_recorded_token_resolves_through_the_rows_project_scope(queries, t
 
     row = await queries.get_service_by_name("svc-a")
     secrets.set("svc-a", {"GH_TOKEN": "ghp-service-ZQXJKW"})
-    assert controller._resolve_token(row, "svc-a", "${secrets.GH_TOKEN}") == "ghp-service-ZQXJKW"
+    token = await controller._resolve_token(row, "svc-a", "${secrets.GH_TOKEN}")
+    assert token == "ghp-service-ZQXJKW"
     dump = json.dumps([r.model_dump(mode="json") for r in await _audit(queries)])
     dump += json.dumps([e.model_dump(mode="json") for e in await _events(queries)])
     assert "ZQXJKW" not in dump
+
+
+async def test_the_probe_reads_only_a_project_scope_the_owner_owns(queries, tmp_path, fake_ls):
+    """F27: the redeploy runs as the row's owner, so the probe reads what it
+    may. A row adopted by name into a NULL-owner project polls without that
+    project's token (it would only go out on an ls-remote the owner chose)."""
+    secrets = SecretManager(tmp_path / "secrets")
+    project = await queries.create_project("svc-a", None, admin=True)
+    adopted = _job(source=_source(token_ref="${secrets.GH_TOKEN}"))
+    adopted.submitted_by_token = "tok-a"
+    await queries.create_job(adopted)
+    assert adopted.project_id == project.id
+    secrets.set(project_storage_name(project.id), {"GH_TOKEN": "ghp-project-ZQXJKW"})
+    controller = _controller(queries, tmp_path, secrets=secrets)
+
+    await _tick(controller)
+
+    assert fake_ls.calls == []
+    events = await _events(queries, "gitwatch.poll_failed")
+    assert [e.reason for e in events] == ["deploy.no_source_credential"]
+    own = _job("svc-b", source=_source(token_ref="${secrets.GH_TOKEN}"))
+    own.submitted_by_token = "tok-a"
+    await queries.create_job(own)  # stamps a project owned by tok-a
+    secrets.set(project_storage_name(own.project_id), {"GH_TOKEN": "ghp-own-ZQXJKW"})
+    assert await controller._resolve_token(own, "svc-b", "${secrets.GH_TOKEN}") == (
+        "ghp-own-ZQXJKW"
+    )
 
 
 async def test_missing_secret_is_a_credential_poll_failure(queries, tmp_path, fake_ls):

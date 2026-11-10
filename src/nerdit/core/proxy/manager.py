@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 
 from nerdit.config.defaults import DEFAULT_HOST, DEFAULT_PORT
 from nerdit.config.project import SECRET_REF_RE
-from nerdit.config.settings import LE_STAGING_DIRECTORY
+from nerdit.config.settings import LE_STAGING_DIRECTORY, default_admin_addr
 from nerdit.utils.certs import ca_fingerprint
 from nerdit.utils.install_layout import resolve_caddy_binary
 
@@ -131,7 +131,7 @@ class ProxyState(str, Enum):
     no_binary = "no_binary"  # enabled, binary resolution failed
     starting = "starting"  # enabled, no successful tick yet
     backoff = "backoff"  # respawn attempts > 0, waiting
-    foreign_conflict = "foreign_conflict"  # :2019 answered by a non-nerdit process
+    foreign_conflict = "foreign_conflict"  # admin address answered by a non-nerdit process
     available = "available"  # up and ours
 
 
@@ -167,7 +167,9 @@ class ProxyManager(CaddySupervisorMixin, CaddyTlsMixin):
         self._dashboard_upstream = dashboard_upstream
         self._data_dir = Path(data_dir).expanduser()
         self._audit = audit
-        self._admin = admin or CaddyAdmin(settings.admin_addr)
+        # The daemon hands in a resolved value; a standalone ProxySettings may not.
+        self._admin_addr = settings.admin_addr or default_admin_addr(self._data_dir)
+        self._admin = admin or CaddyAdmin(self._admin_addr)
         # Resolve the binary once; `enabled` re-uses it so the gate is cheap.
         # A frozen install prefers the Caddy bundled in its own tarball — the
         # one tested combination for that release — but ONLY while
@@ -820,8 +822,8 @@ class ProxyManager(CaddySupervisorMixin, CaddyTlsMixin):
             self._invalidate_convergence()
             self._conflict = False
             # Reap a leftover nerdit-owned Caddy from a previous (enabled) run that
-            # outlived an ungraceful daemon crash. Our pid file is written only by
-            # _spawn, so a live pid there is ours — without this it would keep
+            # outlived an ungraceful daemon crash (`_pid_alive` checks the pid is still
+            # a Caddy on our bootstrap) — without this it would keep
             # serving the old routes on the LAN while the new config reports the
             # proxy disabled.
             if self._pid_alive():
@@ -932,13 +934,18 @@ class ProxyManager(CaddySupervisorMixin, CaddyTlsMixin):
                 logger.error(
                     "[proxy] admin API %s is busy but not nerdit-owned; "
                     "refusing to load (would clobber a foreign config). Proxy disabled.",
-                    self._settings.admin_addr,
+                    self._admin_addr,
                 )
                 self._available = False
                 self._invalidate_convergence()
                 self._conflict = True
                 return
             # Nothing there → spawn with the bootstrap config loaded at launch.
+            # A live pid of ours that does not answer (hung, or an older daemon's
+            # Caddy on another admin address) goes first: it would keep 80/443
+            # (SO_REUSEPORT) and its pid would be lost when `_spawn` rewrites the file.
+            if self._pid_alive():
+                await self._kill()
             self._spawn()
             if await self._wait_ready():
                 # Defensive: the config is loaded at launch, but if the nerdit

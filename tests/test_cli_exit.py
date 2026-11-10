@@ -363,3 +363,36 @@ def test_service_stop_waits_for_daemon_without_pidfile_to_release_lock(
         assert not pid_file.exists()
     finally:
         os.close(held)
+
+
+async def test_services_up_count_dials_loopback_without_env_proxies(monkeypatch, tmp_path):
+    """A wildcard bind is not a dial address, and the admin token skips any proxy."""
+    settings = NerditSettings(data_dir=str(tmp_path), daemon={"host": "0.0.0.0", "port": 59997})
+    seen = {}
+
+    class Client:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        async def cluster_stats(self):
+            return {"services_up": 2}
+
+    monkeypatch.setattr("nerdit.config.settings.load_settings", lambda: settings)
+    monkeypatch.setattr("nerdit.cli.client.NerditClient", Client)
+    assert await exit_mod._services_up_count() == 2
+    assert (seen["host"], seen["trust_env"]) == ("127.0.0.1", False)
+
+
+async def test_services_up_count_reaches_a_lan_ip_bind(monkeypatch, tmp_path):
+    """The same-host hop opts in to plain http, or the running-workloads guard goes silent."""
+    from unittest.mock import AsyncMock
+
+    from nerdit.cli.client import NerditClient
+
+    settings = NerditSettings(
+        data_dir=str(tmp_path),
+        daemon={"host": "192.168.1.50", "port": 59997, "auth_token": "t"},
+    )
+    monkeypatch.setattr("nerdit.config.settings.load_settings", lambda: settings)
+    monkeypatch.setattr(NerditClient, "cluster_stats", AsyncMock(return_value={"services_up": 3}))
+    assert await exit_mod._services_up_count() == 3

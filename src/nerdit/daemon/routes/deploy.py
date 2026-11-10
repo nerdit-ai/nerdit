@@ -32,6 +32,7 @@ from nerdit.core.jobconfig import parse_job_config
 from nerdit.core.project_identity import PRODUCTION, SERVICE_NAME_RE, service_label
 from nerdit.daemon.audit import audit_params
 from nerdit.daemon.auth import (
+    QuotaExceeded,
     current_principal,
     require_owner_or_admin,
     require_role,
@@ -57,6 +58,7 @@ from nerdit.daemon.secret_scope import (
     lookup_project,
     project_owned_by_caller,
     project_owned_error,
+    reject_app_referenced,
     reject_foreign_claim,
     seat_taken_error,
 )
@@ -235,6 +237,7 @@ async def deploy(
         max_bytes=settings.daemon.max_upload_bytes,
         upload_root=Path(settings.daemon.upload_dir).expanduser(),
         dest_id=generate_id(),
+        max_concurrent=settings.daemon.max_concurrent_ingress,
     )
 
     result = await _finalize_deploy(
@@ -276,8 +279,9 @@ async def _resolve_token_ref(
 
     Raises:
         NerditError: 403 `deploy.git_token_scope` when a service-scoped ref
-            names no scope the caller owns; 422 `deploy.git_token_unresolved`
-            when the ref resolves nowhere.
+            names no scope the caller owns; 409 `secret.in_use_by_app` when a
+            shared ref names a key an app references; 422
+            `deploy.git_token_unresolved` when the ref resolves nowhere.
     """
     if token_ref is None:
         return None
@@ -308,6 +312,9 @@ async def _resolve_token_ref(
                 f"the name for your token — or use `${{secrets.shared.{key}}}`."
             ),
         )
+    if scope == "shared":
+        # F48 mirror, on fresh deploys only: a recorded ref keeps re-cloning.
+        await reject_app_referenced(request, [key])
     token = await resolve_git_token(
         request, mgr, name, token_ref, repo_url=repo_url, include_service=owned, project=project
     )
@@ -486,7 +493,7 @@ async def deploy_git(
     # A name another token reserved by setting its secrets is refused before
     # the clone; the row transaction re-checks it.
     if existing is None:
-        await reject_foreign_claim(request, name)
+        await reject_foreign_claim(request, name, declared=seat is not None)
 
     # Resolve the private-repo token server-side. It exists only as a local from
     # here on — never in the body, audit params, config, argv, logs, or response.
@@ -645,15 +652,21 @@ async def rollback(request: Request, name: str):
     # out an image tag that is already built, which is exactly the collision the
     # redeploy CAS exists to prevent. A rollback never MOVES `max_version`, so
     # the predicate only refuses when a deploy (or a freshly armed cutover)
-    # landed in between, which is the right refusal.
-    committed = await queries.update_service_config_guarded(
-        existing.id,
-        json.dumps(new_cfg),
-        expect_max_version=int(cfg.get("max_version", cfg.get("build_version", 0)) or 0),
-        expect_cutover_pending=cfg.get("cutover_pending") is not None,
-        status=JobStatus.restarting,
-        desired_state="running",
-    )
+    # landed in between, which is the right refusal. It reactivates the row,
+    # so the owner's quota is re-checked like a redeploy's (F5).
+    try:
+        committed = await queries.update_service_config_guarded(
+            existing.id,
+            json.dumps(new_cfg),
+            expect_max_version=int(cfg.get("max_version", cfg.get("build_version", 0)) or 0),
+            expect_cutover_pending=cfg.get("cutover_pending") is not None,
+            status=JobStatus.restarting,
+            desired_state="running",
+            gpu_count=existing.gpu_count,
+            token_id=existing.submitted_by_token,
+        )
+    except QuotaExceeded as exc:
+        raise exc.to_error() from exc
     if not committed:
         raise NerditError(
             409,

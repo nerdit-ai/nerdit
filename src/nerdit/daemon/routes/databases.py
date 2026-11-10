@@ -20,7 +20,6 @@ import fnmatch
 import logging
 import os
 import secrets
-import shutil
 import stat
 import time
 from datetime import datetime, timezone
@@ -82,7 +81,7 @@ from nerdit.db.models import (
     TokenRole,
 )
 from nerdit.db.queries._base import mark_request_side_effect
-from nerdit.utils.disk import du_bytes
+from nerdit.utils.disk import du_bytes, free_bytes_for
 from nerdit.utils.ids import generate_id
 
 logger = logging.getLogger(__name__)
@@ -413,19 +412,6 @@ async def _require_endpoint(request: Request, name: str) -> None:
         )
 
 
-def _free_bytes_for(root: Path) -> int:
-    """Free bytes on the filesystem that will hold *root*, creating nothing: climbs
-    to the nearest existing ancestor (same filesystem in every daemon layout).
-    """
-    probe = root
-    while not probe.exists():
-        parent = probe.parent
-        if parent == probe:  # reached the filesystem root; nothing left to climb
-            break
-        probe = parent
-    return shutil.disk_usage(probe).free
-
-
 async def _disk_preflight(data_dir: Path, service_name: str) -> None:
     """Refuse a dump the daemon probably cannot fit (409 ``dump.insufficient_disk``).
 
@@ -436,7 +422,7 @@ async def _disk_preflight(data_dir: Path, service_name: str) -> None:
 
     def _probe() -> tuple[int, int]:
         volume = service_data_root(data_dir, service_name)
-        return du_bytes(volume) + _DUMP_DISK_MARGIN_BYTES, _free_bytes_for(
+        return du_bytes(volume) + _DUMP_DISK_MARGIN_BYTES, free_bytes_for(
             dump_staging_root(data_dir)
         )
 
@@ -476,7 +462,7 @@ async def _recheck_disk(data_dir: Path, output_path: str) -> None:
             # give it a machine reason; refusing here on a stat error would
             # answer "no disk" for "no file".
             return 0, 0
-        return size + _DUMP_DISK_MARGIN_BYTES, _free_bytes_for(dump_staging_root(data_dir))
+        return size + _DUMP_DISK_MARGIN_BYTES, free_bytes_for(dump_staging_root(data_dir))
 
     required, free = await asyncio.to_thread(_probe)
     if required and free < required:
@@ -845,7 +831,9 @@ async def list_database_dumps(request: Request, name: str) -> DatabaseDumpListRe
     knowing something about the data). Names, sizes, mtimes only — archives are
     never opened. Newest first, capped at :data:`DUMP_LIST_MAX` with ``truncated``
     (bounded by construction, not by retention: ``dump_keep_last = 0`` is
-    supported). No cursor.
+    supported). No cursor. A tar older than this row's ``created_at`` belongs
+    to an earlier database of the same name and is skipped (F60); restore by
+    name still reaches it.
     """
     queries = request.app.state.queries
     job = await _resolve_service(queries, name)
@@ -858,6 +846,8 @@ async def list_database_dumps(request: Request, name: str) -> DatabaseDumpListRe
         raise _dump_not_a_database(name, job.kind)
 
     backups = _dump_data_dir(request) / "backups"
+    # A row inserted through the SQLite column default parses naive; it is UTC.
+    born = job.created_at if job.created_at.tzinfo else job.created_at.replace(tzinfo=timezone.utc)
 
     def _scan() -> list[DatabaseDumpItem]:
         items: list[DatabaseDumpItem] = []
@@ -884,13 +874,10 @@ async def list_database_dumps(request: Request, name: str) -> DatabaseDumpListRe
                 st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue  # deleted between scan and stat — a retention sweep race
-            items.append(
-                DatabaseDumpItem(
-                    dump=entry.name,
-                    size_bytes=st.st_size,
-                    created_at=datetime.fromtimestamp(st.st_mtime, tz=timezone.utc),
-                )
-            )
+            mtime = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+            if mtime < born:
+                continue
+            items.append(DatabaseDumpItem(dump=entry.name, size_bytes=st.st_size, created_at=mtime))
         items.sort(key=lambda item: item.created_at, reverse=True)
         return items
 

@@ -21,6 +21,14 @@
 # (`sudo setcap cap_net_bind_service=+ep ~/.nerdit/current/caddy`) — the latter
 # needs re-running after every `nerdit update`, since D-P30-9 installs each
 # release's Caddy at a new versioned path.
+#
+# No OOMScoreAdjust= either: a user manager cannot lower the score below its
+# own, and systemd ignores the attempt, so the system unit's -500 has no
+# equivalent here.
+#
+# Deliberately NO UMask=0077, as in the system unit: build contexts under
+# upload_dir would be 0600, docker COPY keeps those modes, and a non-root image
+# could not read its own files. The daemon makes data_dir and upload_dir 0700.
 [Unit]
 Description=Nerdit daemon (nerditd)
 After=network-online.target docker.service

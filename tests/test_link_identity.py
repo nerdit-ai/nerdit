@@ -29,6 +29,7 @@ from nerdit.core.link.identity import (
     _generate_key_file,
     credential_fingerprint,
     load_or_create_identity,
+    perms_repaired_marker,
     proof_message,
     public_reference,
     resolve_key_file,
@@ -317,6 +318,62 @@ def test_lax_file_perms_tightened_parent_left_alone(tmp_path, caplog):
     assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
     assert stat.S_IMODE(key_file.parent.stat().st_mode) == 0o755
     assert str(key_file.parent) in caplog.text
+
+
+def test_a_repaired_lax_key_warns_once_and_leaves_the_doctor_marker(tmp_path, caplog):
+    # F18: whoever read the key while it was lax can impersonate the node, so
+    # the repair is loud and the re-link advice outlives the log line.
+    key_file = tmp_path / "link" / "node.key"
+    load_or_create_identity(key_file)
+    key_file.chmod(0o644)
+
+    with caplog.at_level("WARNING", logger="nerdit.link.identity"):
+        load_or_create_identity(key_file)
+        load_or_create_identity(key_file)
+
+    repairs = [r for r in caplog.records if "readable by other local accounts" in r.getMessage()]
+    assert len(repairs) == 1
+    assert str(key_file) in repairs[0].getMessage()
+    assert "nerdit unlink && nerdit link" in repairs[0].getMessage()
+    assert key_file.read_text().strip() not in caplog.text
+    marker = perms_repaired_marker(key_file)
+    assert marker.name == "node.key.perms-repaired"
+    assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+    assert marker.stat().st_size == 0  # doctor reads its mtime
+
+
+def test_a_fifo_at_the_marker_path_cannot_hang_the_identity_load(tmp_path, caplog):
+    # Write access to the key directory is the precondition, so this is
+    # availability only: the load runs under the claim's link mutation lock.
+    key_file = tmp_path / "link" / "node.key"
+    load_or_create_identity(key_file)
+    key_file.chmod(0o644)
+    marker = perms_repaired_marker(key_file)
+    os.mkfifo(marker)
+
+    loader = threading.Thread(target=load_or_create_identity, args=(key_file,), daemon=True)
+    with caplog.at_level("WARNING", logger="nerdit.link.identity"):
+        loader.start()
+        loader.join(timeout=5)
+    try:
+        assert not loader.is_alive(), "the marker open blocked on the FIFO"
+    finally:
+        if loader.is_alive():  # release the writer parked in open()
+            os.close(os.open(marker, os.O_RDONLY | os.O_NONBLOCK))
+    assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    assert "Cannot write the key repair marker" in caplog.text
+
+
+def test_a_fresh_identity_clears_the_repair_marker(tmp_path):
+    key_file = tmp_path / "link" / "node.key"
+    load_or_create_identity(key_file)
+    key_file.chmod(0o644)
+    load_or_create_identity(key_file)
+    assert perms_repaired_marker(key_file).exists()
+
+    key_file.unlink()  # what `nerdit unlink` does
+    load_or_create_identity(key_file)
+    assert sorted(p.name for p in key_file.parent.iterdir()) == ["node.key"]
 
 
 def test_module_created_parent_gets_0700(tmp_path):

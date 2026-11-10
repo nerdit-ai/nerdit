@@ -11,6 +11,7 @@ service still runs the real deploy tail.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import zipfile
@@ -163,7 +164,11 @@ async def env(tmp_path, monkeypatch):
     app.state.hostname = "node-1"
     app.state.settings = SimpleNamespace(
         data_dir=str(tmp_path / "data"),
-        daemon=SimpleNamespace(max_upload_bytes=1 << 20, upload_dir=str(tmp_path / "uploads")),
+        daemon=SimpleNamespace(
+            max_upload_bytes=1 << 20,
+            upload_dir=str(tmp_path / "uploads"),
+            max_concurrent_ingress=4,
+        ),
         git=SimpleNamespace(
             enabled=True,
             allowed_hosts=["github.com"],
@@ -458,6 +463,12 @@ def _with(section: str) -> str:
         (_with("[services.shared]\nport = 1\n"), 422, "service.reserved_name"),
         (_with("[services.bad]\nport = 0\n"), 422, "project.invalid_declaration"),
         (_with('[vars]\nrequired = ["lower"]\n'), 422, "project.invalid_declaration"),
+        # 2 + 31 = 33 > MAX_APPLY_SERVICES: refused before one context is extracted (F31).
+        (
+            _with("".join(f"[services.s{i}]\nport = 1\n" for i in range(31))),
+            422,
+            "project.too_many_services",
+        ),
     ],
 )
 async def test_declaration_refusals_create_no_context_and_no_row(env, toml, status, code):
@@ -494,13 +505,26 @@ async def test_the_63_octet_label_is_refused(env):
 
 
 async def test_a_legacy_row_on_the_composed_label_is_409_name_taken(env):
-    legacy = await env.client.post(
+    from nerdit.db.models import Job, JobKind, JobStatus
+
+    refused = await env.client.post(
         "/deploy",
         files={"archive": ("a.zip", _zip(None), "application/zip")},
         data={"name": "api--asso"},
-        headers=_auth(A_RAW),  # the caller's OWN legacy row is still not this project's
+        headers=_auth(A_RAW),
     )
-    assert legacy.status_code == 201, legacy.text
+    assert refused.status_code == 422 and refused.json()["code"] == "service.name_composed"
+    # A grandfathered row (pre-F75, or an admin's): the caller's OWN legacy row
+    # is still not this project's.
+    legacy = Job(
+        kind=JobKind.service,
+        service_name="api--asso",
+        name="api--asso",
+        status=JobStatus.building,
+        config="{}",
+        submitted_by_token="tok-a",
+    )
+    await env.queries.reserve_service_for_token(legacy, admin=True)
     for dry_run in ("true", "false"):
         resp = await env.apply(params={"dry_run": dry_run})
         assert resp.status_code == 409, resp.text
@@ -515,7 +539,10 @@ async def test_a_foreign_claim_on_a_composed_label_is_refused_before_any_context
     claim = await env.client.post(
         "/secrets/api--asso", json={"values": {"K": "v"}}, headers=_auth(B_RAW)
     )
-    assert claim.status_code == 200, claim.text
+    assert claim.status_code == 422 and claim.json()["code"] == "service.name_composed"
+    assert await env.count("secret_claims") == 0
+    # A grandfathered claim (pre-F75, or an admin's) still blocks the label.
+    assert await env.queries.mint_secret_claim("api--asso", "tok-b", admin=True)
     resp = await env.apply()
     assert resp.status_code == 409 and resp.json()["code"] == "service.name_claimed"
     env.untouched()
@@ -782,6 +809,51 @@ async def test_workspace_source_applies_the_callers_own_workspace(env):
     assert (await env.audit("project.apply"))[-1][1]["source"] == "workspace"
 
 
+@pytest.mark.parametrize("source", ["workspace", "git"])
+async def test_the_tree_declaration_is_read_off_the_event_loop(env, monkeypatch, source):
+    """(F30) The workspace/repo declaration read runs in a worker thread too."""
+    read_regular = pipeline._read_regular
+    on_loop: list[bool] = []
+
+    def recorded(path, *args, **kwargs):
+        if path.name == "nerdit.toml":
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(True)
+            except RuntimeError:
+                on_loop.append(False)
+        return read_regular(path, *args, **kwargs)
+
+    if source == "workspace":
+        assert (await _write_workspace(env)).status_code == 200
+    monkeypatch.setattr(pipeline, "_read_regular", recorded)
+    if source == "workspace":
+        resp = await _apply_workspace(env, params={"dry_run": "true"})
+    else:
+        resp = await env.apply_git(dry_run=True)
+    assert resp.status_code == 200, resp.text
+    assert on_loop and not any(on_loop)
+
+
+async def test_each_service_copy_takes_the_ingress_slot_and_the_disk_floor(env, monkeypatch):
+    """(F31/F91) Copying the tree into a service's context is an ingress write."""
+    from nerdit.daemon import uploads
+
+    assert (await _write_workspace(env)).status_code == 200
+    # This loop's first caller sizes the semaphore: one slot, held here.
+    async with uploads.ingress_slot(1):
+        pending = asyncio.ensure_future(_apply_workspace(env))
+        await asyncio.sleep(0.2)
+        assert not pending.done()
+    assert (await asyncio.wait_for(pending, 5)).status_code == 200
+
+    monkeypatch.setattr(uploads, "free_bytes_for", lambda _root: 0)
+    resp = await _apply_workspace(env)
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["failed"] == {"label": "asso", "service": "web", "code": "deploy.insufficient_disk"}
+
+
 async def test_workspace_source_without_a_workspace_is_404_and_builds_nothing(env):
     resp = await _apply_workspace(env)
     assert resp.status_code == 404, resp.text
@@ -793,7 +865,9 @@ async def test_workspace_source_refuses_an_admin_on_somebody_elses_workspace(env
     assert (await _write_workspace(env)).status_code == 200
     resp = await _apply_workspace(env, LEGACY)
     assert resp.status_code == 403, resp.text
-    assert await env.count("jobs") == 0 and await env.count("projects") == 0
+    # Only the first write's own project (F80), still the writer's.
+    assert await env.count("jobs") == 0 and await env.count("projects") == 1
+    assert (await env.queries.get_project_by_name("asso")).submitted_by_token == "tok-a"
     env.untouched()
 
 

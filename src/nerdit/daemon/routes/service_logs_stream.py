@@ -5,7 +5,7 @@ per client. Continue through degraded and restarting states. Finish only after
 a terminal status and an exhausted cursor, draining pages and taking one settle
 re-poll so trailing crash/system lines precede logs.end.
 
-Use a separate daemon-wide semaphore and bounded row pages. Import shared views,
+Use a separate stream budget and bounded row pages. Import shared views,
 never the services router that includes this module.
 """
 
@@ -20,12 +20,22 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 from sse_starlette.sse import EventSourceResponse
 
-from nerdit.daemon.limits import LOGS_STREAM_CONCURRENCY_MAX, valid_ts_filter
+from nerdit.daemon.limits import (
+    LOGS_STREAM_CONCURRENCY_MAX,
+    STREAM_PER_PRINCIPAL_MAX,
+    valid_ts_filter,
+)
 from nerdit.daemon.sse import (
     HEARTBEAT_SECONDS,
+    SEND_TIMEOUT_SECONDS,
+    StreamGuard,
+    StreamSlots,
+    StreamsSaturated,
+    closed_frame,
     parse_resume_cursor,
     ping_frame,
     saturated_frame,
+    stream_key,
 )
 from nerdit.daemon.views.service import _not_found, _resolve_service
 from nerdit.db.enums import TERMINAL_STATUSES
@@ -34,9 +44,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# Bounded concurrency, mirroring `EVENTS_STREAM_CONCURRENCY_MAX`: a single
-# module-level object (never duplicated — two would double the cap).
-_STREAM_SEMAPHORE = asyncio.Semaphore(LOGS_STREAM_CONCURRENCY_MAX)
+#: The logs budget. One module-level object: two would double the cap.
+_log_slots = StreamSlots(LOGS_STREAM_CONCURRENCY_MAX, STREAM_PER_PRINCIPAL_MAX)
 
 #: Seconds between polls when the cursor is caught up. Fast enough that a tail
 #: feels live, slow enough that 32 idle streams are ~32 keyset reads/s — each
@@ -115,11 +124,11 @@ async def _log_frames(
     grep: str | None,
     since_ts: str | None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Poll-and-yield frames for one log-stream connection."""
-    if _STREAM_SEMAPHORE.locked():
-        yield saturated_frame("logs.saturated", LOGS_STREAM_CONCURRENCY_MAX)
-        return
+    """Poll-and-yield frames for one log-stream connection.
 
+    The re-auth and lifetime check runs at the top of the follow loop only; the
+    terminal drain is bounded and always ends with `logs.end`.
+    """
     filtered = bool(grep) or bool(since_ts)
 
     async def poll(cursor: int) -> tuple[list[Any], int]:
@@ -144,16 +153,29 @@ async def _log_frames(
             cursor = max(cursor, pre_max)
         return entries, cursor
 
-    async with _STREAM_SEMAPHORE:
+    try:
+        slot = _log_slots.acquire(stream_key(request))
+    except StreamsSaturated as exc:
+        yield saturated_frame("logs.saturated", exc.limit, exc.reason)
+        return
+
+    with slot:
         cursor = since_id
         idle_s = 0.0
+        guard = StreamGuard(request)
         while True:
             if await request.is_disconnected():
+                return
+            if reason := await guard.closed_reason():
+                yield closed_frame("logs.closed", reason)
                 return
 
             entries, cursor = await poll(cursor)
             for entry in entries:
                 yield _log_frame(entry)
+                if reason := await guard.closed_reason():
+                    yield closed_frame("logs.closed", reason)
+                    return
             if entries:
                 idle_s = 0.0
                 continue  # more may be buffered — drain before sleeping
@@ -209,7 +231,8 @@ async def stream_service_logs(
     Resume through Last-Event-ID or since_id; grep/since filter in the bounded SQL
     query. Continue during degraded/restarting states, ending with logs.end only
     after terminal status and complete drain. At capacity emit logs.saturated and
-    close.
+    close; a revoked or expired token, or a stream past its maximum lifetime,
+    ends with logs.closed.
     """
     queries = request.app.state.queries
     job = await _resolve_service(queries, ident)
@@ -229,5 +252,6 @@ async def stream_service_logs(
             since_id=since_id if resume is None else resume,
             grep=grep,
             since_ts=since_ts,
-        )
+        ),
+        send_timeout=SEND_TIMEOUT_SECONDS,
     )

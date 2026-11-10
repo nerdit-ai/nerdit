@@ -4,16 +4,22 @@ A name with no `jobs` row is authorized through its `secret_claims` row: the
 first write mints a claim for the caller, and every later access is judged
 against it exactly as `require_owner_or_admin` judges a row. The claim is
 consumed by the row insert (`reserve_service_for_token`) and dropped by a
-delete-all. Every message here is value-free by construction.
+delete-all. The daemon-reserved shared keys (F48) are judged here too. Every
+message here is value-free by construction.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import tomllib
 from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, Request
 
+from nerdit.config.project import SECRET_REF_RE, rewrite_vars_ref, shared_secret_keys_for
+from nerdit.core.jobconfig import parse_job_config
 from nerdit.core.project_identity import DEFAULT_SERVICE, PRODUCTION, service_label
 from nerdit.core.secrets import (
     SHARED_SCOPE,
@@ -32,6 +38,7 @@ from nerdit.daemon.auth import (
     _owns,
     _scope_denial,
     current_principal,
+    may_manage_job,
     owner_denial,
     require_owner_or_admin,
     require_project_owner_or_admin,
@@ -40,9 +47,19 @@ from nerdit.daemon.auth import (
 )
 from nerdit.daemon.errors import NerditError
 from nerdit.daemon.project_delegation import delegation_denial, require_project_selector
-from nerdit.db.models import Project, TokenRole
-from nerdit.db.queries import ProjectExists, ServiceNameClaimed, ServiceNameTaken
+from nerdit.db.models import JobKind, Project, TokenRole
+from nerdit.db.queries import (
+    ProjectExists,
+    Queries,
+    ServiceNameClaimed,
+    ServiceNameComposed,
+    ServiceNameTaken,
+)
+from nerdit.db.rows import Job
 from nerdit.utils.names import DNS_LABEL_RE
+
+if TYPE_CHECKING:
+    from nerdit.config.store import ConfigStore
 
 # User-facing name of the shared (global) secrets scope. Translated to the
 # internal storage name (`SHARED_SCOPE`); a service can never take this name
@@ -132,14 +149,33 @@ def guard_name(service: str) -> None:
 
 
 def name_claimed_error(name: str) -> NerditError:
-    """The 409 a fresh row meets when another token set the name's secrets first."""
+    """The 409 a fresh row meets when another token's secrets or data reserve the name."""
     return NerditError(
         409,
         "service.name_claimed",
-        f"Secrets for '{name}' were set by another token.",
+        f"Service name '{name}' is reserved by another token whose secrets or data survive.",
         hint=(
             "Ask that token's owner to deploy, or an admin to remove the claim with "
-            f"`nerdit secrets rm {name}`."
+            f"`nerdit secrets rm {name}` (and `nerdit gc --include-orphan-data` "
+            "when its data directory survives)."
+        ),
+    )
+
+
+def composed_name_error(name: str) -> NerditError:
+    """The 422 a non-admin NEW legacy name holding `--` meets (F75).
+
+    `--` separates a declared service's label (`<service>--<project>`), so the
+    name would squat a label of another token's project.
+    """
+    return NerditError(
+        422,
+        "service.name_composed",
+        f"Service name '{name}' contains '--', which is reserved for project service "
+        "labels (<service>--<project>).",
+        hint=(
+            "Pick a name without '--', or declare the service inside its project "
+            "(nerdit.toml [project]/[services])."
         ),
     )
 
@@ -185,18 +221,23 @@ def project_owned_by_caller(request: Request, project: Project | None) -> bool:
     )
 
 
-async def reject_foreign_claim(request: Request, name: str) -> None:
-    """Pre-ingress fast path: 409 before an upload or clone is spent on a reserved name.
+async def reject_foreign_claim(request: Request, name: str, *, declared: bool = False) -> None:
+    """Pre-ingress fast path: refuse a reserved name before an upload or clone is spent.
 
-    Judges the secrets claim, then the project NAMED after the label (for a
-    composed label that is a foreign implicit project literally so named,
-    never the project it joins -- `apply_project` judges that one itself), in
-    the order `reserve_service_for_token` judges them. An optimization only —
-    the reserve transaction re-checks both and is the security boundary.
+    A legacy name holding `--` is the 422 `service.name_composed` (F75);
+    `declared` marks a label composed inside a project the caller already
+    judged (apply, a join). Then the secrets claim, then the project NAMED
+    after the label (for a composed label that is a foreign implicit project
+    literally so named, never the project it joins -- `apply_project` judges
+    that one itself), in the order `reserve_service_for_token` judges them.
+    An optimization only — the reserve transaction re-checks all three and is
+    the security boundary.
     """
     principal = current_principal(request)
     if principal.is_admin:
         return
+    if not declared and "--" in name:
+        raise composed_name_error(name)
     queries = request.app.state.queries
     claim = await queries.get_secret_claim(name)
     if claim is not None and not _owns(principal, claim.token_id):
@@ -206,19 +247,22 @@ async def reject_foreign_claim(request: Request, name: str) -> None:
         raise project_owned_error(name)
 
 
-def _require_shared_writer(request: Request, *, mint: bool) -> None:
-    """Gate a `shared` write: a set (`mint`) takes an unscoped submitter or admin, a delete admin.
+def require_machine_writer(
+    request: Request, *, mint: bool, target: str = _SHARED_PUBLIC
+) -> Principal:
+    """Gate a write that reaches every workload: `mint` admits an unscoped submitter, else admin.
 
-    A shared value reaches every workload, so only a principal whose authority
-    spans the machine may set it: admin, or an UNSCOPED submitter (the
-    node-link tunnel). A service- or project-scoped token stays inside its
-    scope and gets the scope envelope (Codex, 0.8.4 follow-up).
+    A shared value or an AI gateway alias reaches every workload, so only a
+    principal whose authority spans the machine may write it: admin, or an
+    UNSCOPED submitter (the node-link tunnel). A service- or project-scoped
+    token stays inside its scope and gets the scope envelope naming `target`.
     """
     principal = require_role(request, *((TokenRole.submitter,) if mint else ()), TokenRole.admin)
     if principal.role != TokenRole.admin and (
         principal.scope_services is not None or principal.project_id is not None
     ):
-        raise _scope_denial(principal, _SHARED_PUBLIC)
+        raise _scope_denial(principal, target)
+    return principal
 
 
 async def authorize_secret_scope(
@@ -243,6 +287,10 @@ async def authorize_secret_scope(
     tunnel), a delete removes what other apps use and stays admin, any
     authenticated caller reads names; refuse all shared operations if a legacy
     service owns that name.
+
+    Raises:
+        ServiceNameComposed: A label-only (`project=None`) non-admin mint of a
+            NEW `--` name (F75); `set_secret_values` maps it to the 422.
     """
     guard_name(service)
     if service == _SHARED_PUBLIC:
@@ -255,7 +303,7 @@ async def authorize_secret_scope(
                 hint="Rename or delete that service, then restart the daemon.",
             )
         if write:
-            _require_shared_writer(request, mint=mint)
+            require_machine_writer(request, mint=mint)
         return
     # `/secrets/{service}` passes no `project` (label-only); the variables
     # routes pass the project they already judged (D-P40-7).
@@ -299,7 +347,11 @@ async def authorize_secret_scope(
         )
     # The mint refuses a claim OR a row that landed after the reads above, in
     # one statement under the write lock (an admin bypasses the claim anyway).
-    won = await queries.mint_secret_claim(service, principal.token_id, admin=principal.is_admin)
+    # A `project` means the label is composed inside it (D-P40-7), so its
+    # `--` is no F75 squat; label-only, the mint raises `ServiceNameComposed`.
+    won = await queries.mint_secret_claim(
+        service, principal.token_id, admin=principal.is_admin, declared=project is not None
+    )
     if won:
         request.state.audit_params = audit_params(
             {**getattr(request.state, "audit_params", {}), "claimed": True}
@@ -350,7 +402,10 @@ async def set_secret_values(
     # it for minutes) could outlive the claim it judged — the owner deletes the
     # scope, a stranger claims the name, and the stale write lands in their file.
     async with variable_write_lock(request.app):
-        await authorize_secret_scope(request, service, write=True, mint=True, project=project)
+        try:
+            await authorize_secret_scope(request, service, write=True, mint=True, project=project)
+        except ServiceNameComposed as exc:  # a NEW label-only `--` name (F75)
+            raise composed_name_error(service) from exc
         await demote_flags(request, service, values)
         return await secret_io(secret_manager(request).set, storage_name(service), values)
 
@@ -406,19 +461,23 @@ def seat_taken_error(name: str) -> NerditError:
 async def create_project_for_caller(request: Request, name: str) -> Project:
     """Create project `name` for the caller, mapping the D-P40-5 rule-3 refusals.
 
-    Shared by `POST /projects` and a variable set on an absent project, so both
-    refuse a foreign claim or row with one envelope. The owner is the caller's
-    token and `admin` comes from the real principal.
+    Shared by `POST /projects`, a variable set on an absent project and a
+    workspace's first write, so all refuse a foreign claim or row with one
+    envelope. The owner is the caller's token and `admin` comes from the real
+    principal.
 
     Raises:
         ProjectExists: Left to the caller; a create 409s, a variable set re-judges the row.
-        NerditError: 409 `service.name_claimed` / `service.name_taken`.
+        NerditError: 409 `service.name_claimed` / `service.name_taken`, 422
+            `service.name_composed`.
     """
     principal = current_principal(request)
     try:
         return await request.app.state.queries.create_project(
             name, principal.token_id, admin=principal.is_admin
         )
+    except ServiceNameComposed as exc:
+        raise composed_name_error(name) from exc
     except ServiceNameClaimed as exc:
         raise name_claimed_error(name) from exc
     except ServiceNameTaken as exc:
@@ -456,7 +515,7 @@ async def lookup_project(request: Request, ident: str) -> Project | None:
     return await queries.get_project_by_name(ident)
 
 
-async def _project_for_write(request: Request, name: str, project: Project | None) -> Project:
+async def project_for_write(request: Request, name: str, project: Project | None) -> Project:
     """The judged project, created for the caller when absent (D-P40-5 rule 3)."""
     if project is not None:
         return project
@@ -559,7 +618,7 @@ async def set_project_values(
         row = await judge_project(request, project)
         if row is None:
             check_new_name(project)  # grammar + reserved names bind only where a NEW name enters
-        row = await _project_for_write(request, project, row)
+        row = await project_for_write(request, project, row)
         keys = await _write_variables(
             request, row.id, None, project_storage_name(row.id), values, plain
         )
@@ -603,7 +662,7 @@ async def set_service_values(
             check_new_name(project)  # before the mint: a refused name must not leave a claim
         await require_service_in_project(request, row, project, service, label)
         await authorize_secret_scope(request, label, write=True, mint=True, project=project)
-        row = await _project_for_write(request, project, row)
+        row = await project_for_write(request, project, row)
         keys = await _write_variables(request, row.id, service, label, values, plain)
         return row.name, keys
 
@@ -624,3 +683,149 @@ async def service_scope_readable(
             return False
         raise
     return True
+
+
+# --- Daemon-reserved shared keys (F48) ----------------------------------------
+#
+# A shared key the daemon consumes itself is reserved: no app-side surface may
+# reference it (422 `secret.reserved_for_daemon`) and no daemon-side surface may
+# take a key an app already references (409 `secret.in_use_by_app`). Models'
+# HF_TOKEN goes to a model container, not the daemon, and `[hooks.*]` secrets
+# never reach a container: both stay outside the two sets.
+
+_RESERVED_BY = "an AI gateway alias, a notification target or a git token_ref"
+
+
+def shared_ref_key(value: object) -> str | None:
+    """The KEY of a `${secrets.shared.KEY}` (or `${vars.shared.KEY}`) reference, else None."""
+    match = SECRET_REF_RE.fullmatch(rewrite_vars_ref(str(value or "")) or "")
+    return match[2] if match and match[1] else None
+
+
+def notification_shared_keys(section: object) -> set[str]:
+    """Shared keys a `[notifications]` table names in its targets' refs."""
+    targets = section.get("targets") if isinstance(section, dict) else None
+    return {
+        key
+        for target in (targets if isinstance(targets, list) else ())
+        if isinstance(target, dict)
+        for field in ("secret_ref", "auth_header_ref")
+        if (key := shared_ref_key(target.get(field)))
+    }
+
+
+def app_shared_keys(cfg: dict) -> set[str]:
+    """Shared keys a stored app config hands its container or its edge.
+
+    Env values, `[ai.*].api_key`, `[db.*].password` and `edge_auth.password`. A
+    ref a scoped variable shadows still counts: the shadow can be deleted.
+    """
+    env = cfg.get("env")
+    keys = {k for v in (env.values() if isinstance(env, dict) else ()) if (k := shared_ref_key(v))}
+    keys.update(shared_secret_keys_for(cfg.get("ai"), ("api_key",)))
+    keys.update(shared_secret_keys_for(cfg.get("db"), ("password",)))
+    keys.update(shared_secret_keys_for({"edge": cfg.get("edge_auth")}, ("password",)))
+    return keys
+
+
+async def daemon_reserved_shared_keys(
+    queries: Queries,
+    settings: Any,
+    store: ConfigStore | None = None,
+    *,
+    skip_owner: str | None = None,
+) -> frozenset[str]:
+    """Shared keys the daemon consumes: alias `api_key_ref`s, notification refs, git `token_ref`s.
+
+    Notification refs come from the running `settings` and, given `store`, from
+    the file a restart will load (every `[notifications]` change needs one); a
+    file that no longer parses leaves the running ones, which the 409 mirror
+    judged at their write. Every service row counts, stopped ones included.
+    Aliases `skip_owner` owns do not count: that owner may delete them anyway.
+    """
+    # ponytail: two full scans per call (aliases, service rows); cache with
+    # write-time invalidation if row counts ever make launches feel it.
+    keys = {
+        k
+        for r in await queries.list_ai_routes()
+        if skip_owner is None or r.owner_token_id != skip_owner
+        if (k := shared_ref_key(r.api_key_ref))
+    }
+    keys |= notification_shared_keys(settings.notifications.model_dump())
+    if store is not None:
+        with contextlib.suppress(tomllib.TOMLDecodeError, OSError):
+            keys |= notification_shared_keys(store.load_raw().get("notifications"))
+    for job in await queries.list_jobs(kind=JobKind.service):
+        source = parse_job_config(job).get("source")
+        if isinstance(source, dict) and (k := shared_ref_key(source.get("token_ref"))):
+            keys.add(k)
+    return frozenset(keys)
+
+
+async def app_referenced_shared_keys(queries: Queries) -> dict[str, list[Job]]:
+    """Map each shared key some service row's config references to those rows (stopped included)."""
+    users: dict[str, list[Job]] = {}
+    for job in await queries.list_jobs(kind=JobKind.service):
+        for key in app_shared_keys(parse_job_config(job)):
+            users.setdefault(key, []).append(job)
+    return users
+
+
+async def reject_reserved_shared_refs(
+    request: Request, keys: Iterable[str | None], *, skip_owner: str | None = None
+) -> None:
+    """Refuse an app-side reference (or a local server's) to a daemon-reserved shared key.
+
+    Admin is not exempt here: the value would still enter a container.
+    `skip_owner` as in `daemon_reserved_shared_keys`.
+
+    Raises:
+        NerditError: 422 `secret.reserved_for_daemon`, naming keys only.
+    """
+    wanted = {key for key in keys if key}
+    if not wanted:
+        return
+    state = request.app.state
+    reserved = await daemon_reserved_shared_keys(
+        state.queries, state.settings, getattr(state, "config_store", None), skip_owner=skip_owner
+    )
+    if blocked := sorted(wanted & reserved):
+        raise NerditError(
+            422,
+            "secret.reserved_for_daemon",
+            f"${{secrets.shared.{blocked[0]}}} is used by the daemon ({_RESERVED_BY}); "
+            "an app (or a non-admin's local server) may not receive it.",
+            hint="Store a separate key for the app (`nerdit secrets set <app> KEY=...` or "
+            "`nerdit secrets set --shared OTHER_KEY=...`) and reference that one.",
+            keys=blocked,
+        )
+
+
+async def reject_app_referenced(request: Request, keys: Iterable[str | None]) -> None:
+    """Refuse a daemon-side reference to a shared key an app already references.
+
+    Names only the apps the caller may manage; the others are only counted.
+
+    Raises:
+        NerditError: 409 `secret.in_use_by_app`.
+    """
+    wanted = {key for key in keys if key}
+    if not wanted:
+        return
+    users = await app_referenced_shared_keys(request.app.state.queries)
+    hits = sorted(wanted & users.keys())
+    if not hits:
+        return
+    jobs = users[hits[0]]
+    apps = sorted(j.service_name for j in jobs if j.service_name and may_manage_job(request, j))
+    raise NerditError(
+        409,
+        "secret.in_use_by_app",
+        f"${{secrets.shared.{hits[0]}}} is referenced by {len(jobs)} app(s)"
+        + (f" ({', '.join(apps)})" if apps else "")
+        + ", so the daemon may not use it.",
+        hint="Store a separate shared key for the daemon, or point the app(s) at their own "
+        "key and redeploy them first.",
+        apps=apps,
+        app_count=len(jobs),
+    )

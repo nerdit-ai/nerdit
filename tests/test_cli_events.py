@@ -62,13 +62,20 @@ def _client(**methods) -> AsyncMock:
     return fake
 
 
-def _streaming_client(frames: list[dict]) -> AsyncMock:
-    """A client whose ``stream_events`` yields ``frames`` then completes."""
+def _streaming_client(frames: list[dict], *more: list[dict]) -> AsyncMock:
+    """A client whose ``stream_events`` yields ``frames`` then completes.
+
+    Each later connection yields the next of ``more``; ``resumed_from`` keeps
+    every ``last_event_id`` sent.
+    """
     fake = AsyncMock()
+    batches = iter((frames, *more))
+    fake.resumed_from = []
 
     async def _stream(*, last_event_id=None):
         fake.last_event_id = last_event_id
-        for frame in frames:
+        fake.resumed_from.append(last_event_id)
+        for frame in next(batches):
             yield frame
 
     fake.stream_events = _stream
@@ -244,6 +251,57 @@ def test_follow_reports_a_saturated_daemon_and_stops():
     assert "32" in result.output
     # The stream ended at the saturation frame — nothing after it is rendered.
     assert "service.healthy" not in result.output
+
+
+def test_follow_names_the_token_share_on_a_principal_limit():
+    fake = _streaming_client([{"type": "feed.saturated", "reason": "principal_limit", "limit": 8}])
+    with patch("nerdit.cli.client.get_configured_client", return_value=fake):
+        result = runner.invoke(app, ["events", "--follow"])
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert "this token already holds its maximum of 8 streams" in output
+    assert "daemon is already serving" not in output
+
+
+def test_follow_resumes_from_the_last_id_when_the_stream_reaches_its_lifetime():
+    fake = _streaming_client(
+        [
+            {"id": 7, "type": "service.healthy", "service_name": "my-app"},
+            {"type": "job.status_changed", "job_id": "abc"},  # bus-only: no id
+            {"type": "feed.closed", "reason": "max_lifetime"},
+        ],
+        [{"id": 8, "type": "service.failed", "service_name": "my-app"}],
+    )
+    with patch("nerdit.cli.client.get_configured_client", return_value=fake):
+        result = runner.invoke(app, ["events", "--follow", "--since", "3", "--type", "x"])
+    assert result.exit_code == 0, result.output
+    # The --type filter hid the rows, never the close: one reconnect, from id 7.
+    assert fake.resumed_from == [3, 7]
+
+
+def test_follow_reconnects_from_since_when_no_id_was_seen():
+    fake = _streaming_client([{"type": "feed.closed", "reason": "max_lifetime"}], [])
+    with patch("nerdit.cli.client.get_configured_client", return_value=fake):
+        result = runner.invoke(app, ["events", "--follow", "--since", "5"])
+    assert result.exit_code == 0, result.output
+    assert fake.resumed_from == [5, 5]
+
+
+@pytest.mark.parametrize("reason", ["unauthorized", MARKUP_BOMB])
+def test_follow_exits_non_zero_when_the_daemon_ends_the_stream(reason):
+    fake = _streaming_client(
+        [
+            {"type": "feed.closed", "reason": reason},
+            {"id": 9, "type": "service.healthy", "service_name": "my-app"},
+        ]
+    )
+    with patch("nerdit.cli.client.get_configured_client", return_value=fake):
+        result = runner.invoke(app, ["events", "--follow"])
+    assert result.exit_code == 1, result.output
+    assert "feed.closed" in result.output
+    assert reason in result.output
+    assert "service.healthy" not in result.output
+    assert fake.resumed_from == [None]  # no reconnect
 
 
 def test_follow_filters_client_side_but_never_hides_a_gap():

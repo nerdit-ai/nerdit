@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -536,3 +537,49 @@ async def test_restarting_blue_remains_available_during_cutover(queries):
     await queries.update_job_status(job.id, JobStatus.restarting)
     target = await _resolver(queries).resolve("demo", "demo--gpu-box.nodes.test", job.id, "public")
     assert target is not None and target.port == 14999
+
+
+_LAUNCHED = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+_CRASHED = datetime(2026, 1, 1, 12, 0, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("active_port", [None, 14999])
+async def test_crash_backoff_is_not_routed_to_the_freed_port(queries, active_port):
+    """F11/F81: during backoff no container holds the port a local process could bind."""
+    job = await _seed_service(queries, "demo")
+    await _seed_endpoint(queries, job, active_port=active_port)
+    await queries.set_service_share("demo", "public", job_id=job.id)
+    resolver = _resolver(queries)
+    authority = "demo--gpu-box.nodes.test"
+    await queries.update_job_status(job.id, JobStatus.running, started_at=_LAUNCHED)
+    # A redeploy or restart keeps the launched container serving under `restarting`.
+    await queries.update_job_status(job.id, JobStatus.restarting)
+    assert await resolver.resolve("demo", authority, job.id, "public") is not None
+    # The crash path stamps the exit after the launch, then backs off.
+    await queries.record_service_exit(job.id, _CRASHED)
+    assert await resolver.resolve("demo", authority, job.id, "public") is None
+    await queries.update_job_status(job.id, JobStatus.failed)
+    assert await resolver.resolve("demo", authority, job.id, "public") is None
+
+
+@pytest.mark.parametrize("crashed", [False, True])
+async def test_redeploy_routes_only_a_serving_old_container(queries, crashed):
+    """F11/F81: a redeploy keeps `last_exit_at`, so one issued in crash backoff stays unrouted."""
+    job = await _seed_service(queries, "demo")
+    await _seed_endpoint(queries, job)
+    await queries.set_service_share("demo", "public", job_id=job.id)
+    await queries.update_job_status(job.id, JobStatus.running, started_at=_LAUNCHED)
+    if crashed:
+        await queries.record_service_exit(job.id, _CRASHED)
+        await queries.update_job_status(job.id, JobStatus.restarting)
+    assert await queries.update_service_config_guarded(
+        job.id,
+        job.config,
+        expect_max_version=0,
+        status=JobStatus.restarting,
+        desired_state="running",
+    )
+    target = await _resolver(queries).resolve("demo", "demo--gpu-box.nodes.test", job.id, "public")
+    routes = {r.service_name for r in await queries.list_active_service_routes()}
+    assert (target is None) is crashed
+    assert ("demo" in routes) is not crashed

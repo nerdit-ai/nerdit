@@ -1667,6 +1667,28 @@ async def test_a_named_volume_colliding_with_a_mount_settles_before_the_launch(q
     assert items and items[0].params_redacted["stage"] == "probe"
 
 
+async def test_a_foreign_image_on_a_non_admin_row_settles_before_the_green(queries, tmp_path):
+    """F34: a rollback onto a foreign `previous_image` must not reach the green."""
+    from nerdit.daemon.auth import generate_token, hash_token
+    from nerdit.db.models import ApiToken, TokenRole
+
+    token = await queries.create_api_token(
+        ApiToken(name="bot", role=TokenRole.submitter, token_hash=hash_token(generate_token()))
+    )
+    job = _cutover_svc(image="nerdit-app/victim:1")
+    job.submitted_by_token = token.id
+    controller, runtime, proxy, fake, job, _ep = await _full_setup(queries, tmp_path, job=job)
+    _healthy(controller)
+
+    await controller.reconcile()
+    await _drain_cutovers(controller)
+
+    assert runtime.run_configs == [], "the green is never launched"
+    row = await queries.get_job(job.id)
+    assert row.container_id == BLUE and BLUE in runtime.live
+    assert json.loads(row.config)["last_deploy"]["reason"] == "cutover_failed"
+
+
 async def test_stamp_launching_with_phase_none_leaves_the_deploy_blob_untouched(queries, tmp_path):
     """(U14) ``phase=None`` skips ONLY the phase stamp, provenance still lands.
 

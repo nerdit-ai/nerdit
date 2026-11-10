@@ -7,6 +7,7 @@ in views and diffs, the ETag, and the ``auth_token`` write block.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -45,6 +46,52 @@ def test_redact_section_strips_embedded_url_credentials():
     }
 
 
+def test_redact_section_recurses_into_nested_dicts_and_lists():
+    values = {
+        "targets": [{"url": "https://u:pw@hooks.example/p", "password": "pw"}],
+        "acme": {"api_key": "k", "auth_token": None},
+    }
+    assert redact_section(values) == {
+        "targets": [{"url": "https://hooks.example/p", "password": REDACTED}],
+        "acme": {"api_key": REDACTED, "auth_token": None},
+    }
+    assert values["targets"][0]["password"] == "pw"  # copied, never mutated
+
+
+def test_redact_section_non_admin_omits_admin_only_keys_and_url_paths():
+    values = {
+        "admin_addr": "127.0.0.1:2019",
+        "customer_id": "cus_1",
+        "key_file": "/k",
+        # /capabilities shows `relay_host` to admins only.
+        "relay_url": "wss://relay.example:8443/v1",
+        "base_url": "https://u:p@api.example:8443/v1?t=1",
+        "port": 1,
+    }
+    assert redact_section(values, admin=False) == {
+        "base_url": "https://api.example:8443",
+        "port": 1,
+    }
+    assert redact_section(values)["customer_id"] == "cus_1"
+    assert redact_section(values)["relay_url"] == "wss://relay.example:8443/v1"
+    # Leading whitespace parses as the validator reads it, path still dropped.
+    assert redact_section({"url": " https://h.example/p"}, admin=False) == {
+        "url": "https://h.example"
+    }
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://hooks.example\\services\\path-sentinel",  # `\` is no separator to urlsplit
+        "https://hooks.example:99999/path-sentinel",
+        "hooks.example/path-sentinel",
+    ],
+)
+def test_non_admin_url_that_does_not_reduce_cleanly_is_masked(url):
+    assert redact_section({"url": url}, admin=False) == {"url": REDACTED}
+
+
 # --- known sections / unknown section ----------------------------------------
 
 
@@ -76,6 +123,54 @@ def test_effective_section_fills_defaults(tmp_path):
 def test_view_section_redacts_secrets(tmp_path):
     store = _store(tmp_path, '[daemon]\nauth_token = "topsecret"\n')
     assert store.view_section("daemon")["auth_token"] == REDACTED
+
+
+_HOOK_PATH = "/services/T000/B000/hook-path-sentinel"
+_VIEW_BODY = f"""
+[notifications]
+targets = [{{url = "https://hooks.example.com:8443{_HOOK_PATH}?x=1"}}]
+
+[proxy]
+admin_addr = "127.0.0.1:2019"
+
+[proxy.acme]
+ca_root_file = "/etc/nerdit/ca.pem"
+
+[license]
+file = "/opt/nerdit/license.jws"
+"""
+
+
+def test_non_admin_view_reduces_nested_webhook_url_to_its_origin(tmp_path):
+    store = _store(tmp_path, _VIEW_BODY)
+    viewer = store.view_section("notifications", admin=False)
+    assert viewer["targets"][0]["url"] == "https://hooks.example.com:8443"
+    full = store.view_section("notifications")
+    assert full["targets"][0]["url"] == f"https://hooks.example.com:8443{_HOOK_PATH}?x=1"
+
+
+def test_non_admin_view_omits_paths_and_admin_addresses(tmp_path):
+    store = _store(tmp_path, _VIEW_BODY)
+    proxy = store.view_section("proxy", admin=False)
+    assert "admin_addr" not in proxy and "ca_root_file" not in proxy["acme"]
+    assert "caddy_binary" not in proxy and "caddy_binary" in store.view_section("proxy")
+    assert "file" not in store.view_section("license", admin=False)
+    assert "data_dir" not in store.view_section("nerdit", admin=False)
+    assert "pid_file" not in store.view_section("daemon", admin=False)
+    # A count that merely ends in `_file` is not a path.
+    assert store.view_section("retention", admin=False)["container_log_max_file"] == 3
+    full = store.view_section("proxy")
+    assert full["admin_addr"] == "127.0.0.1:2019"
+    assert full["acme"]["ca_root_file"] == "/etc/nerdit/ca.pem"
+    assert store.view_section("license")["file"] == "/opt/nerdit/license.jws"
+
+
+def test_etag_is_keyed_per_store_not_a_bare_hash(tmp_path):
+    store = _store(tmp_path, '[daemon]\nauth_token = "weak-token"\n')
+    raw = store._serialize(store.load_raw())
+    assert store.current_etag() != hashlib.sha256(raw).hexdigest()
+    assert len(store.current_etag()) == 64
+    assert ConfigStore(store._path).current_etag() != store.current_etag()
 
 
 # --- validation / diagnostics ------------------------------------------------
@@ -160,6 +255,15 @@ def test_requires_restart_for_host_port(tmp_path):
             {"drop_all_caps": False, "default_memory_limit": "256m"},
             ["containers.default_memory_limit", "containers.drop_all_caps"],
         ),
+        (
+            "containers",
+            {"max_memory_limit": "16g", "max_cpu_limit": 4.0, "rocm_seccomp_profile": "unconfined"},
+            [
+                "containers.max_cpu_limit",
+                "containers.max_memory_limit",
+                "containers.rocm_seccomp_profile",
+            ],
+        ),
         ("nerdit", {"log_level": "debug"}, ["nerdit.log_level"]),
         ("nerdit", {"data_dir": "~/elsewhere"}, ["nerdit.data_dir"]),
         ("monitor", {"interval_seconds": 3}, ["monitor.interval_seconds"]),
@@ -175,6 +279,26 @@ def test_boot_frozen_sections_report_requires_restart(tmp_path, section, body, k
     assert staged.requires_restart is True
     assert sorted(staged.restart_keys) == keys
     assert all(entry.requires_restart is True for entry in staged.diff)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"max_memory_limit": "lots"},
+        {"default_memory_limit": "2 gigs"},
+        {"max_cpu_limit": 0},
+        # Docker reads 0 bytes and 0 NanoCpus as unlimited: a ceiling must never
+        # collapse to either.
+        {"max_memory_limit": "0"},
+        {"max_memory_limit": "0.1b"},
+        {"max_cpu_limit": 1e-10},
+    ],
+)
+def test_container_limits_are_validated_before_launch(tmp_path, body):
+    """F39: every launch parses these, so a bad value is refused at write time."""
+    with pytest.raises(ConfigError) as exc:
+        _store(tmp_path).stage("containers", body)
+    assert exc.value.code == "config.invalid"
 
 
 def test_dead_container_knobs_are_gone(tmp_path):
@@ -359,6 +483,31 @@ def test_services_p20_run_keys_reject_zero(tmp_path, key):
 def test_services_reject_zero_concurrent_builds(tmp_path):
     with pytest.raises(ConfigError) as exc:
         _store(tmp_path).stage("services", {"max_concurrent_builds": 0})
+    assert exc.value.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "default", "value", "below_floor"),
+    [
+        ("services", "build_timeout_s", 1800, 600, 59),
+        ("daemon", "max_concurrent_ingress", 4, 2, 0),
+        # (lot 13, F12) The tunnel principal's quotas: unlimited by default.
+        ("link", "max_gpus", None, 1, -1),
+        ("link", "max_concurrent_jobs", None, 2, -1),
+    ],
+)
+def test_lot12a_bounds_are_restart_required_and_floored(
+    tmp_path, section, key, default, value, below_floor
+):
+    """(F29/F31/F12) Each is boot-snapshotted: a PUT lands only after a restart."""
+    store = _store(tmp_path)
+    assert store.effective_section(section)[key] == default
+    staged = store.stage(section, {key: value})
+    assert staged.requires_restart is True
+    store.commit(staged)
+    assert store.effective_section(section)[key] == value
+    with pytest.raises(ConfigError) as exc:
+        store.stage(section, {key: below_floor})
     assert exc.value.status_code == 422
 
 
@@ -1152,6 +1301,31 @@ def test_workspace_orphan_days_rejects_negative(tmp_path):
         store.stage("retention", {"workspace_orphan_days": -1})
 
 
+def test_job_log_max_lines_default_and_restart(tmp_path):
+    """(security lot 8) The log collector reads the cap once, at construction."""
+    store = _store(tmp_path)
+    assert store.effective_section("retention")["job_log_max_lines"] == 10_000
+    assert store.stage("retention", {"job_log_max_lines": 0}).requires_restart is True
+    with pytest.raises(ConfigError):
+        store.stage("retention", {"job_log_max_lines": -1})
+
+
+def test_proxy_submitter_domain_suffixes_restart_and_normalised(tmp_path):
+    """(F108) The domains route reads the startup settings; entries are lowercased."""
+    store = _store(tmp_path)
+    assert store.effective_section("proxy")["submitter_domain_suffixes"] is None
+    staged = store.stage("proxy", {"submitter_domain_suffixes": [" Apps.Test ", "apps.test"]})
+    assert staged.requires_restart is True
+    store.commit(staged)
+    assert store.effective_section("proxy")["submitter_domain_suffixes"] == ["apps.test"]
+    store.commit(store.stage("proxy", {"submitter_domain_suffixes": []}))
+    assert store.effective_section("proxy")["submitter_domain_suffixes"] == []
+    for bad in (["*.apps.test"], ["10.0.0.1"], ["apps.test:443"], ["https://apps.test"], [""]):
+        with pytest.raises(ConfigError) as exc:
+            store.stage("proxy", {"submitter_domain_suffixes": bad})
+        assert exc.value.code == "config.invalid", bad
+
+
 # --- [proxy.acme] — the nested block (P26 WP2 / S-W2-1) -----------------------
 
 
@@ -1316,3 +1490,65 @@ def test_proxy_acme_unknown_subkey_is_422(tmp_path):
         store.stage("proxy", {"acme": {"enabled": True, "email": "a@b.co", "mail": "a@b.co"}})
 
     assert exc.value.code == "config.invalid"
+
+
+# --- token-less exposure: refuse what the next boot would refuse --------------
+
+
+@pytest.mark.parametrize(
+    "stored, section, body",
+    [
+        ("", "daemon", {"host": "0.0.0.0"}),
+        ("[proxy]\nenabled = true\n", "proxy", {"dashboard_apex": True}),
+        # Turning the hatch off under an exposed bind is the same outcome.
+        (
+            '[daemon]\nhost = "0.0.0.0"\nallow_unauthenticated_exposure = true\n',
+            "daemon",
+            {"allow_unauthenticated_exposure": False},
+        ),
+    ],
+    ids=["bind-wildcard", "apex-on", "hatch-off"],
+)
+def test_stage_refuses_a_tokenless_exposure(tmp_path, stored, section, body):
+    with pytest.raises(ConfigError) as exc:
+        _store(tmp_path, stored).stage(section, body)
+    assert (exc.value.status_code, exc.value.code) == (409, "config.unauthenticated_exposure")
+    assert "allow_unauthenticated_exposure" in (exc.value.hint or "")
+
+
+@pytest.mark.parametrize(
+    "stored, body",
+    [
+        ('[daemon]\nauth_token = "secret"\n', {"host": "0.0.0.0"}),
+        ("", {"host": "0.0.0.0", "allow_unauthenticated_exposure": True}),
+        ("", {"host": "127.0.0.2"}),
+    ],
+    ids=["token-set", "hatch-in-same-write", "loopback-alias"],
+)
+def test_stage_allows_a_bind_the_next_boot_accepts(tmp_path, stored, body):
+    assert _store(tmp_path, stored).stage("daemon", body).requires_restart
+
+
+def test_exposure_guard_validates_with_the_configured_data_dir(tmp_path, monkeypatch):
+    """A long HOME makes the default ~/.nerdit admin socket too long; the guard must
+    use [nerdit].data_dir, as the boot does, instead of skipping on that error."""
+    monkeypatch.setenv("HOME", "/" + "h" * 100)
+    store = _store(tmp_path, '[nerdit]\ndata_dir = "/srv/nerdit"\n[proxy]\nenabled = true\n')
+    with pytest.raises(ConfigError) as exc:
+        store.stage("daemon", {"host": "0.0.0.0"})
+    assert exc.value.code == "config.unauthenticated_exposure"
+
+
+def test_apply_checks_exposure_on_the_final_document(tmp_path):
+    store = _store(
+        tmp_path,
+        "[daemon]\nallow_unauthenticated_exposure = true\n"
+        "[proxy]\nenabled = true\ndashboard_apex = true\n",
+    )
+    # [daemon] stages first, so the hatch is off while the apex is still on;
+    # only the whole document counts.
+    hatch_off = {"allow_unauthenticated_exposure": False}
+    store.stage_many({"daemon": hatch_off, "proxy": {"dashboard_apex": False}})
+    with pytest.raises(ConfigError) as exc:
+        store.stage_many({"daemon": hatch_off})
+    assert exc.value.code == "config.unauthenticated_exposure"

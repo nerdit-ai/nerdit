@@ -17,6 +17,8 @@ import asyncio
 import os
 import re
 import shutil
+import signal
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -33,6 +35,11 @@ _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _URL_CRED_RE = re.compile(r"(https?://)[^/@\s]+@")
 # Keep bubbled stderr short; it is defense-in-depth, not the primary barrier.
 _STDERR_TAIL = 500
+# File-count cap on a clone (a "git bomb" exhausts inodes, not bytes).
+MAX_CLONE_ENTRIES = 200_000
+# ponytail: a 2 s poll lets a clone overshoot its caps by 2 s of growth; a
+# filesystem quota on upload_dir is the tight bound if that ever matters.
+_WATCH_INTERVAL_S = 2.0
 
 # Static GIT_ASKPASS helper: git invokes it with the prompt as $1. The token is
 # read from the child environment (NERDIT_GIT_TOKEN) — never written to disk, so
@@ -232,7 +239,7 @@ def git_source_meta(
 
 
 def validate_repo_url(repo_url: str, allowed_hosts: list[str]) -> None:
-    """Enforce the URL guards (https-only, no userinfo, host allowlist).
+    """Enforce the URL guards (https-only, no userinfo, host[:port] allowlist).
 
     Raises `GitSourceError` with the matching code; a caller can invoke
     this before writing any audit/provenance so a rejected URL leaves no trace.
@@ -268,13 +275,29 @@ def validate_repo_url(repo_url: str, allowed_hosts: list[str]) -> None:
             "repo_url must not embed credentials.",
             hint="Pass a private-repo token via token_ref (a secret reference), not in the URL.",
         )
+    try:
+        port = parts.port
+    except ValueError:  # non-numeric or out of range
+        raise GitSourceError(
+            422,
+            "deploy.git_url_invalid",
+            "repo_url has an invalid port.",
+            hint="Use an https://<host>/<owner>/<repo>.git URL.",
+        ) from None
     host = parts.hostname.lower()
+    # (F92) A bare entry allows the default port only; any other port needs its
+    # exact `host:port` entry (IPv6 as `[addr]:port`). `0` is a port, not None.
+    if port is not None and port != 443:
+        host = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     if host not in {h.lower() for h in allowed_hosts}:
         raise GitSourceError(
             422,
             "deploy.git_host_forbidden",
             f"Host '{host}' is not in the allowed clone hosts.",
-            hint="Add it to [git].allowed_hosts to permit clones from this forge.",
+            hint=(
+                "Add it to [git].allowed_hosts to permit clones from this forge; "
+                "use host:port to allow a non-default port."
+            ),
         )
 
 
@@ -368,31 +391,100 @@ def _write_askpass_helper(parent: Path, env: dict[str, str], token: str) -> Path
     return Path(path)
 
 
+def _kill_session(proc: asyncio.subprocess.Process) -> None:
+    """SIGKILL git's whole session: its fetch/index-pack helpers write the pack.
+
+    The `returncode` check keeps a reaped (possibly recycled) pid unsignalled.
+    """
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        proc.kill()  # The group is unreachable: at least the head dies.
+
+
+def _check_tree(root: Path, max_bytes: int) -> None:
+    """Raise 413 `deploy.git_too_large` once the tree under *root* outgrows a cap.
+
+    Bytes exclude symlinks. Entries that vanish mid-walk (git's temp files) and
+    a root that does not exist yet are skipped, not errors.
+    """
+    size = entries = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        entries += len(dirnames) + len(filenames)
+        for name in filenames:
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            if not stat.S_ISLNK(st.st_mode):
+                size += st.st_size
+    if size > max_bytes:
+        raise GitSourceError(
+            413,
+            "deploy.git_too_large",
+            f"Cloned tree is {size} bytes; limit is {max_bytes} bytes.",
+            hint="Deploy a smaller repository or raise [git].max_clone_bytes.",
+        )
+    if entries > MAX_CLONE_ENTRIES:
+        raise GitSourceError(
+            413,
+            "deploy.git_too_large",
+            f"Cloned tree has {entries} entries; limit is {MAX_CLONE_ENTRIES}.",
+            hint="Deploy a repository with fewer files.",
+        )
+
+
+async def _communicate(
+    proc: asyncio.subprocess.Process, watch: tuple[Path, int] | None
+) -> tuple[bytes, bytes]:
+    """`proc.communicate()`, checking a watched `(root, max_bytes)` tree every poll."""
+    if watch is None:
+        return await proc.communicate()
+    comm = asyncio.ensure_future(proc.communicate())
+    try:
+        while not (await asyncio.wait({comm}, timeout=_WATCH_INTERVAL_S))[0]:
+            await asyncio.to_thread(_check_tree, *watch)
+        return comm.result()
+    finally:
+        comm.cancel()
+
+
 async def _run_git(
-    args: list[str], *, env: dict[str, str], timeout_s: float
+    args: list[str],
+    *,
+    env: dict[str, str],
+    timeout_s: float,
+    watch: tuple[Path, int] | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run a git subprocess with a hard timeout; kill + raise on expiry.
 
     Never a shell (argv list only) and never `os.environ` wholesale (an
-    allowlisted `env`). Returns `(returncode, stdout, stderr)`.
+    allowlisted `env`). Returns `(returncode, stdout, stderr)`. With `watch`,
+    the clone is held to its size and entry caps while it runs (F91). Any early
+    exit (timeout, cap, cancellation) kills git's whole session.
     """
     proc = await asyncio.create_subprocess_exec(
         *args,
         env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        # Its own session, so `_kill_session` reaches git's helpers too.
+        start_new_session=True,
     )
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+        stdout, stderr = await asyncio.wait_for(_communicate(proc, watch), timeout=timeout_s)
     except (asyncio.TimeoutError, TimeoutError) as exc:
-        proc.kill()
-        await proc.wait()
         raise GitSourceError(
             504,
             "deploy.git_timeout",
             f"git operation timed out after {timeout_s:g}s.",
             hint="Increase [git].clone_timeout_s or check the repository size/connectivity.",
         ) from exc
+    finally:
+        _kill_session(proc)
+        await proc.wait()
     assert proc.returncode is not None  # communicate() has completed
     return proc.returncode, stdout, stderr
 
@@ -405,12 +497,13 @@ async def _git_or_raise(
     token: str | None,
     what: str,
     hint: str | None = None,
+    watch: tuple[Path, int] | None = None,
 ) -> bytes:
     """Run git; on a non-zero exit raise 400 `deploy.git_clone_failed` with a scrubbed tail.
 
     `hint` defaults to the clone-failure hint derived from the stderr tail.
     """
-    rc, out, err = await _run_git(args, env=env, timeout_s=timeout_s)
+    rc, out, err = await _run_git(args, env=env, timeout_s=timeout_s, watch=watch)
     if rc != 0:
         tail = _scrub(err.decode("utf-8", "replace"), token)[-_STDERR_TAIL:]
         if hint is None:
@@ -419,20 +512,6 @@ async def _git_or_raise(
             400, "deploy.git_clone_failed", f"git {what} failed: {tail}".rstrip(), hint=hint
         )
     return out
-
-
-def _tree_size(root: Path) -> int:
-    """Sum the byte size of the checkout (no symlink following)."""
-    total = 0
-    with os.scandir(root) as entries:
-        for entry in entries:
-            if entry.is_symlink():
-                continue
-            if entry.is_dir(follow_symlinks=False):
-                total += _tree_size(Path(entry.path))
-            else:
-                total += entry.stat(follow_symlinks=False).st_size
-    return total
 
 
 async def clone_source(
@@ -449,7 +528,8 @@ async def clone_source(
     """Shallow-clone `repo_url` into `dest_dir` and return a pinned source.
 
     Order: git-available → URL/ref/subdir guards (no subprocess yet) →
-    `git clone --depth 1` → `rev-parse` pin → strip `.git` → size cap →
+    `git clone --depth 1` (size/entry caps polled while it runs, `.git`
+    included) → `rev-parse` pin → strip `.git` → exact size/entry caps →
     subdir containment. Any failure after `dest_dir` may exist `rmtree`s it
     (never leak a tree). The token, when present, reaches the child only via
     `GIT_ASKPASS` + `NERDIT_GIT_TOKEN` — never argv, never disk, never logs.
@@ -486,7 +566,15 @@ async def clone_source(
             )
 
         try:
-            await git(clone_cmd, "clone")
+            # Only the clone writes the tree, so only it is watched.
+            await _git_or_raise(
+                clone_cmd,
+                env=child_env,
+                timeout_s=timeout_s,
+                token=token,
+                what="clone",
+                watch=(dest_dir, max_bytes),
+            )
             out = await git(
                 ["git", "-C", str(dest_dir), "rev-parse", "HEAD"], "rev-parse", rev_parse_hint
             )
@@ -506,14 +594,7 @@ async def clone_source(
             # committed secrets) must not be baked into the image.
             await asyncio.to_thread(shutil.rmtree, dest_dir / ".git", ignore_errors=True)
 
-            size = await asyncio.to_thread(_tree_size, dest_dir)
-            if size > max_bytes:
-                raise GitSourceError(
-                    413,
-                    "deploy.git_too_large",
-                    f"Cloned tree is {size} bytes; limit is {max_bytes} bytes.",
-                    hint="Deploy a smaller repository or raise [git].max_clone_bytes.",
-                )
+            await asyncio.to_thread(_check_tree, dest_dir, max_bytes)
 
             if subdir:
                 resolved = (dest_dir / subdir).resolve()

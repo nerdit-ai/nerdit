@@ -16,9 +16,10 @@ import pytest
 from fastapi import Response
 from sse_starlette.sse import EventSourceResponse
 
+from nerdit.daemon import sse
 from nerdit.daemon.routes import service_logs_stream as stream_mod
 from nerdit.daemon.routes.service_logs_stream import _log_frames, stream_service_logs
-from nerdit.daemon.sse import parse_resume_cursor
+from nerdit.daemon.sse import StreamSlots, parse_resume_cursor
 from nerdit.db.models import Job, JobKind, JobStatus, LogStream
 from nerdit.db.queries.logs import _escape_like
 
@@ -510,24 +511,136 @@ async def test_an_unfiltered_stream_never_reads_the_watermark(queries):
 
 
 async def test_stream_refuses_once_saturated(queries, monkeypatch):
-    """A saturated daemon answers one branchable frame and closes.
+    """A spent budget answers one branchable frame naming the cap, then closes.
 
-    An SSE connection is held open indefinitely, so an uncapped stream route is
-    a cheap connection-exhaustion vector on a LAN daemon.
+    An SSE connection is held open for up to an hour, so an uncapped stream
+    route is a cheap connection-exhaustion vector on a LAN daemon, and one
+    token must not spend the whole budget (F71/F117).
     """
-    import asyncio
-
-    monkeypatch.setattr(stream_mod, "_STREAM_SEMAPHORE", asyncio.Semaphore(1))
+    slots = StreamSlots(2, 1)
+    monkeypatch.setattr(stream_mod, "_log_slots", slots)
     job = await _service(queries, status=JobStatus.stopped)
 
-    held = _log_frames(_StubRequest(), queries, job.id, since_id=0, grep=None, since_ts=None)
-    async with stream_mod._STREAM_SEMAPHORE:
-        frames = await _drain(held)
+    async def frames():
+        return await _drain(
+            _log_frames(_StubRequest(), queries, job.id, since_id=0, grep=None, since_ts=None)
+        )
 
-    assert len(frames) == 1
-    body = json.loads(frames[0]["data"])
-    assert frames[0]["event"] == "logs.saturated"
-    assert body["reason"] == "concurrency_limit"
+    # The stub carries no principal, so it keys as ANONYMOUS: `readonly`.
+    with slots.acquire("readonly"):
+        refused = await frames()
+        with slots.acquire("tok-other"):
+            full = await frames()
+    assert [f["event"] for f in refused + full] == ["logs.saturated"] * 2
+    assert json.loads(refused[0]["data"]) == {
+        "type": "logs.saturated",
+        "reason": "principal_limit",
+        "limit": 1,
+    }
+    assert json.loads(full[0]["data"]) == {
+        "type": "logs.saturated",
+        "reason": "concurrency_limit",
+        "limit": 2,
+    }
+    # Freed slots are reusable, and the stream's own slot is released at logs.end.
+    assert [f["event"] for f in await frames()] == ["logs.end"]
+    assert slots.total == 0
+
+
+def _closing_request(authorized: dict) -> _StubRequest:
+    async def reauth() -> bool:
+        return authorized["ok"]
+
+    request = _StubRequest(disconnect_after=50)
+    request.state.reauth = reauth
+    return request
+
+
+async def test_a_revoked_token_ends_the_stream_with_logs_closed(queries, monkeypatch):
+    monkeypatch.setattr(sse, "HEARTBEAT_SECONDS", 0)
+    job = await _service(queries, status=JobStatus.running)
+    frames = await _drain(
+        _log_frames(
+            _closing_request({"ok": False}),
+            queries,
+            job.id,
+            since_id=0,
+            grep=None,
+            since_ts=None,
+        )
+    )
+    assert frames == [
+        {
+            "event": "logs.closed",
+            "data": json.dumps({"type": "logs.closed", "reason": "unauthorized"}),
+        }
+    ]
+    assert stream_mod._log_slots.total == 0
+
+
+async def test_a_busy_stream_is_rechecked_on_wall_clock_time(queries, monkeypatch):
+    """A talking service skips the idle heartbeat, never the re-check."""
+    clock = [1000.0]
+    monkeypatch.setattr(sse, "monotonic", lambda: clock[0])
+    job = await _service(queries, status=JobStatus.running)
+    await queries.append_log(job.id, "first")
+    authorized = {"ok": True}
+    gen = _log_frames(
+        _closing_request(authorized), queries, job.id, since_id=0, grep=None, since_ts=None
+    )
+    try:
+        assert (await gen.__anext__())["event"] == "log"
+        await queries.append_log(job.id, "second")
+        authorized["ok"] = False
+        clock[0] += sse.HEARTBEAT_SECONDS
+        assert json.loads((await gen.__anext__())["data"]) == {
+            "type": "logs.closed",
+            "reason": "unauthorized",
+        }
+    finally:
+        await gen.aclose()
+
+
+async def test_a_slow_reader_is_rechecked_inside_a_page_of_lines(queries, monkeypatch):
+    """A page of buffered lines is cut at the first due check, not drained whole."""
+    clock = [1000.0]
+    monkeypatch.setattr(sse, "monotonic", lambda: clock[0])
+    job = await _service(queries, status=JobStatus.running)
+    for line in ("first", "second", "third"):
+        await queries.append_log(job.id, line)
+    authorized = {"ok": True}
+    gen = _log_frames(
+        _closing_request(authorized), queries, job.id, since_id=0, grep=None, since_ts=None
+    )
+    try:
+        assert json.loads((await gen.__anext__())["data"])["message"] == "first"
+        authorized["ok"] = False
+        clock[0] += sse.HEARTBEAT_SECONDS
+        assert json.loads((await gen.__anext__())["data"]) == {
+            "type": "logs.closed",
+            "reason": "unauthorized",
+        }
+    finally:
+        await gen.aclose()
+
+
+async def test_a_stream_past_its_lifetime_ends_with_logs_closed(queries, monkeypatch):
+    monkeypatch.setattr(sse, "HEARTBEAT_SECONDS", 0)
+    monkeypatch.setattr(sse, "STREAM_MAX_LIFETIME_S", 0)
+    job = await _service(queries, status=JobStatus.running)
+    frames = await _drain(
+        _log_frames(
+            _closing_request({"ok": True}),
+            queries,
+            job.id,
+            since_id=0,
+            grep=None,
+            since_ts=None,
+        )
+    )
+    assert [json.loads(f["data"]) for f in frames] == [
+        {"type": "logs.closed", "reason": "max_lifetime"}
+    ]
 
 
 def test_last_event_id_header_parses_through_the_one_shared_parser():
@@ -593,6 +706,7 @@ async def test_stream_route_returns_an_event_source_response(queries):
 
     resp = await stream_service_logs(request, "wired", since_id=0, grep=None, since=None)
     assert isinstance(resp, EventSourceResponse)
+    assert resp.send_timeout == sse.SEND_TIMEOUT_SECONDS  # a stalled reader frees its slot
     assert job.service_name == "wired"
 
 

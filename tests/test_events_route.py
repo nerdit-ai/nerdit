@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Any
 
@@ -29,18 +30,23 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sse_starlette.sse import EventSourceResponse
+from sse_starlette.sse import EventSourceResponse, SendTimeoutError
 from starlette.requests import Request
 
 from nerdit.core.events import EventBus
-from nerdit.daemon.auth import hash_token
+from nerdit.daemon import sse
+from nerdit.daemon.auth import Principal, hash_token
 from nerdit.daemon.errors import RequestIdMiddleware, register_error_handlers
-from nerdit.daemon.limits import EVENTS_STREAM_CONCURRENCY_MAX, MAX_SSE_REPLAY
+from nerdit.daemon.limits import (
+    EVENTS_STREAM_CONCURRENCY_MAX,
+    MAX_SSE_REPLAY,
+    STREAM_PER_PRINCIPAL_MAX,
+)
 from nerdit.daemon.middleware import ScopedTokenAuthMiddleware
 from nerdit.daemon.routes.events import (
     _MAX_CATCHUP,
-    _STREAM_SEMAPHORE,
     _event_frames,
+    _event_slots,
     _not_audit,
     _split_types,
     stream_cluster_events,
@@ -414,10 +420,11 @@ async def test_the_feed_needs_a_token(harness):
 
 
 class _StubRequest:
-    """The two things the frame generator asks of a request."""
+    """The things the frame generator asks of a request: disconnects and state."""
 
     def __init__(self) -> None:
         self.disconnected = False
+        self.state = SimpleNamespace()
 
     async def is_disconnected(self) -> bool:
         return self.disconnected
@@ -927,22 +934,226 @@ async def test_an_empty_table_still_clamps_so_the_first_row_is_not_muted(feed):
 @pytest.mark.asyncio
 async def test_a_saturated_daemon_answers_one_frame_and_closes(feed):
     queries, bus, request = feed
-    held = [
-        asyncio.ensure_future(_STREAM_SEMAPHORE.acquire())
-        for _ in range(EVENTS_STREAM_CONCURRENCY_MAX)
-    ]
-    await asyncio.gather(*held)
+    with ExitStack() as held:
+        for i in range(EVENTS_STREAM_CONCURRENCY_MAX):
+            held.enter_context(_event_slots.acquire(f"tok-{i}"))
+        frames = [frame async for frame in _event_frames(request, bus, queries, None)]
+    assert len(frames) == 1
+    body = _payload(frames[0])
+    assert body["type"] == "feed.saturated"
+    assert body["reason"] == "concurrency_limit"
+    assert body["limit"] == EVENTS_STREAM_CONCURRENCY_MAX
+    assert _event_slots.total == 0
+
+
+async def _until_closed(agen) -> list[dict[str, Any]]:
+    """Every non-ping frame until the stream ends; fails instead of hanging."""
+
+    async def collect() -> list[dict[str, Any]]:
+        return [frame async for frame in agen if frame.get("event") != "ping"]
+
+    return await asyncio.wait_for(collect(), timeout=5)
+
+
+def _opened(bus, queries, token_id: str) -> tuple[_StubRequest, Any]:
+    request = _StubRequest()
+    request.state.principal = Principal(token_id=token_id, name=token_id, role=TokenRole.readonly)
+    return request, _event_frames(request, bus, queries, None)
+
+
+@pytest.mark.asyncio
+async def test_one_token_holds_at_most_its_share_and_others_still_connect(feed, monkeypatch):
+    """F71/F117: one token's streams cannot starve another principal."""
+    queries, bus, _ = feed
+    monkeypatch.setattr(sse, "HEARTBEAT_SECONDS", 0.01)
+    held = [_opened(bus, queries, "tok-a") for _ in range(STREAM_PER_PRINCIPAL_MAX)]
     try:
-        agen = _event_frames(request, bus, queries, None)
-        frames = [frame async for frame in agen]
-        assert len(frames) == 1
-        body = _payload(frames[0])
-        assert body["type"] == "feed.saturated"
-        assert body["reason"] == "concurrency_limit"
-        assert body["limit"] == EVENTS_STREAM_CONCURRENCY_MAX
+        for _, agen in held:
+            assert (await asyncio.wait_for(agen.__anext__(), 2))["event"] == "ping"
+
+        _, refused = _opened(bus, queries, "tok-a")
+        assert [_payload(f) for f in await _until_closed(refused)] == [
+            {
+                "type": "feed.saturated",
+                "reason": "principal_limit",
+                "limit": STREAM_PER_PRINCIPAL_MAX,
+            }
+        ]
+        _, other = _opened(bus, queries, "tok-b")
+        assert (await asyncio.wait_for(other.__anext__(), 2))["event"] == "ping"
+        await other.aclose()
+
+        # A disconnect hands the slot back: the same token connects again.
+        held[0][0].disconnected = True
+        with pytest.raises(StopAsyncIteration):
+            await held[0][1].__anext__()
+        _, again = _opened(bus, queries, "tok-a")
+        assert (await asyncio.wait_for(again.__anext__(), 2))["event"] == "ping"
+        await again.aclose()
     finally:
-        for _ in range(EVENTS_STREAM_CONCURRENCY_MAX):
-            _STREAM_SEMAPHORE.release()
+        for _, agen in held:
+            await agen.aclose()
+    assert _event_slots.total == 0
+
+
+# --- the stream: re-authorization and lifetime (F3) --------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_revoked_token_ends_an_idle_stream_with_feed_closed(feed, monkeypatch):
+    queries, bus, request = feed
+    monkeypatch.setattr(sse, "HEARTBEAT_SECONDS", 0.01)
+    authorized = True
+
+    async def reauth() -> bool:
+        return authorized
+
+    request.state.reauth = reauth
+    agen = _event_frames(request, bus, queries, None)
+    try:
+        assert (await asyncio.wait_for(agen.__anext__(), 2))["event"] == "ping"
+        authorized = False
+        frames = await _until_closed(agen)
+        assert [f["event"] for f in frames] == ["feed.closed"]
+        assert _payload(frames[0]) == {"type": "feed.closed", "reason": "unauthorized"}
+        assert _event_slots.total == 0
+    finally:
+        await agen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_busy_stream_is_rechecked_without_waiting_for_a_heartbeat(feed, monkeypatch):
+    """The check runs on wall-clock time, not only when the bus goes quiet."""
+    queries, bus, request = feed
+    clock = [1000.0]
+    monkeypatch.setattr(sse, "monotonic", lambda: clock[0])
+    await _seed_n(queries, 1)
+    authorized = True
+
+    async def reauth() -> bool:
+        return authorized
+
+    request.state.reauth = reauth
+    agen = _event_frames(request, bus, queries, 0)
+    try:
+        assert (await _drain(agen, 1))[0]["id"] == "1"
+        bus.publish({"type": "service.failed", "id": 2, "service_name": "app"})
+        assert (await _drain(agen, 1))[0]["id"] == "2"
+
+        authorized = False
+        clock[0] += sse.HEARTBEAT_SECONDS
+        bus.publish({"type": "service.healthy", "id": 3, "service_name": "app"})
+        frames = await _until_closed(agen)
+        assert [_payload(f) for f in frames] == [{"type": "feed.closed", "reason": "unauthorized"}]
+    finally:
+        await agen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_reader_is_rechecked_between_replay_frames(feed, monkeypatch):
+    """A long replay is cut at the first due check, not drained to its end."""
+    queries, bus, request = feed
+    clock = [1000.0]
+    monkeypatch.setattr(sse, "monotonic", lambda: clock[0])
+    await _seed_n(queries, 3)
+    authorized = True
+
+    async def reauth() -> bool:
+        return authorized
+
+    request.state.reauth = reauth
+    agen = _event_frames(request, bus, queries, 0)
+    try:
+        assert (await _drain(agen, 1))[0]["id"] == "1"
+        authorized = False
+        clock[0] += sse.HEARTBEAT_SECONDS
+        frames = await _until_closed(agen)
+        assert [_payload(f) for f in frames] == [{"type": "feed.closed", "reason": "unauthorized"}]
+    finally:
+        await agen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_stream_past_its_lifetime_closes_for_a_resume(feed, monkeypatch):
+    queries, bus, request = feed
+    monkeypatch.setattr(sse, "HEARTBEAT_SECONDS", 0.01)
+    monkeypatch.setattr(sse, "STREAM_MAX_LIFETIME_S", 0.05)
+    agen = _event_frames(request, bus, queries, None)
+    try:
+        frames = await _until_closed(agen)
+        assert [_payload(f) for f in frames] == [{"type": "feed.closed", "reason": "max_lifetime"}]
+        assert _event_slots.total == 0
+    finally:
+        await agen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_an_event_late_in_a_tick_does_not_push_back_the_recheck(feed, monkeypatch):
+    """The 15 s window: the wait after an event ends when the check is due.
+
+    It also never pings right before the closed frame.
+    """
+    _, bus, request = feed
+    clock = [1000.0]
+    monkeypatch.setattr(sse, "monotonic", lambda: clock[0])
+    timeouts: list[float] = []
+
+    async def wait_for(awaitable, timeout):
+        timeouts.append(timeout)
+        if len(timeouts) == 2:
+            clock[0] = 1000.0 + sse.HEARTBEAT_SECONDS  # this wait ends on the check
+        return await asyncio.wait_for(awaitable, 0.05)
+
+    monkeypatch.setattr(
+        sse, "asyncio", SimpleNamespace(wait_for=wait_for, TimeoutError=asyncio.TimeoutError)
+    )
+
+    async def revoked() -> bool:
+        return False
+
+    async def subscribed():
+        yield {"event": "ready", "data": "{}"}
+
+    request.state.reauth = revoked
+    agen = sse.sse_from_bus(request, bus, preamble=subscribed, closed_event="feed.closed")
+    try:
+        assert (await agen.__anext__())["event"] == "ready"  # guard checked at 1000
+        clock[0] = 1000.0 + sse.HEARTBEAT_SECONDS - 1
+        bus.publish({"type": "service.failed", "id": 1, "service_name": "app"})
+        assert (await agen.__anext__())["event"] == "service.failed"
+        assert _payload(await agen.__anext__()) == {"type": "feed.closed", "reason": "unauthorized"}
+        assert timeouts[1] == pytest.approx(1.0)
+    finally:
+        await agen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_stops_reading_releases_its_slot(feed, monkeypatch):
+    """A blocked send times out, so the parked generator unwinds and frees its slot."""
+    queries, bus, _ = feed
+    monkeypatch.setattr(sse, "HEARTBEAT_SECONDS", 0.01)
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/events/stream",
+        "headers": [],
+        "query_string": b"",
+        "app": SimpleNamespace(state=SimpleNamespace(event_bus=bus, queries=queries)),
+    }
+
+    async def receive():  # the connection stays up: no http.disconnect ever
+        await asyncio.Event().wait()
+
+    async def send(message):  # the client stopped reading: every body send blocks
+        if message["type"] == "http.response.body":
+            await asyncio.Event().wait()
+
+    response = await stream_cluster_events(Request(scope, receive))
+    assert response.send_timeout == sse.SEND_TIMEOUT_SECONDS
+    response.send_timeout = 0.05
+    with pytest.raises(SendTimeoutError):
+        await asyncio.wait_for(response(scope, receive, send), 5)
+    assert _event_slots.total == 0
 
 
 # --- the stream: route wiring ------------------------------------------------

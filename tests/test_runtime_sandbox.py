@@ -337,16 +337,21 @@ async def test_amd_security_opt_merges_seccomp_and_no_new_privileges(mock_docker
     )
     await runtime.run(config)
     kwargs = mock_docker.containers.run.call_args.kwargs
-    sec_opt = kwargs["security_opt"]
+    no_new_privileges, seccomp = kwargs["security_opt"]
     # BOTH must be present — the AMD branch must append, not replace.
-    assert "seccomp=unconfined" in sec_opt
-    assert "no-new-privileges:true" in sec_opt
+    assert no_new_privileges == "no-new-privileges:true"
+    assert seccomp.startswith('seccomp={"defaultAction":"SCMP_ACT_ERRNO"')
     assert kwargs["cap_drop"] == ["ALL"]
 
 
+@pytest.mark.parametrize(
+    ("profile", "prefix"), [("default", "seccomp={"), ("unconfined", "seccomp=unconfined")]
+)
 @pytest.mark.asyncio
-async def test_amd_security_opt_without_no_new_privileges(mock_docker, monkeypatch):
-    """Backward compat: AMD with no_new_privileges=False keeps just seccomp."""
+async def test_amd_security_opt_without_no_new_privileges(
+    mock_docker, monkeypatch, profile, prefix
+):
+    """AMD with no_new_privileges=False keeps just the seccomp option."""
     import grp
 
     from nerdit.core.runtime.docker import DockerRuntime
@@ -354,7 +359,7 @@ async def test_amd_security_opt_without_no_new_privileges(mock_docker, monkeypat
     monkeypatch.setattr(
         grp, "getgrnam", lambda name: type("G", (), {"gr_gid": {"video": 44, "render": 110}[name]})
     )
-    runtime = DockerRuntime(client=mock_docker)
+    runtime = DockerRuntime(client=mock_docker, rocm_seccomp_profile=profile)
     await runtime.run(_config(vendor=GpuVendor.amd, gpu_ids=["0"]))
-    kwargs = mock_docker.containers.run.call_args.kwargs
-    assert kwargs["security_opt"] == ["seccomp=unconfined"]
+    [seccomp] = mock_docker.containers.run.call_args.kwargs["security_opt"]
+    assert seccomp.startswith(prefix)

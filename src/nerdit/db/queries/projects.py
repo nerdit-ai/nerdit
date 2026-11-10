@@ -22,6 +22,7 @@ from ._base import (
     ServiceNameTaken,
     _decode_name_cursor,
     _encode_name_cursor,
+    _refuse_composed_legacy_name,
     _serialized,
 )
 
@@ -151,7 +152,9 @@ class ProjectQueries(QueriesBase):
             ProjectExists: A `projects` row already carries the name.
             ServiceNameClaimed: Another token set the label's secrets first.
             ServiceNameTaken: Another token's live row already carries the label.
+            ServiceNameComposed: A non-admin name contains `--` (F75).
         """
+        _refuse_composed_legacy_name(name, admin=admin)
         label = service_label(name, PRODUCTION, DEFAULT_SERVICE)
         project_id = mint_project_id()
         sql = "INSERT INTO projects (id, name, submitted_by_token) SELECT ?, ?, ?"

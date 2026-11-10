@@ -15,6 +15,7 @@ from starlette.routing import Mount
 
 import nerdit.daemon.server as server_module
 from nerdit.config.settings import NerditSettings
+from nerdit.daemon.appfactory import SecurityHeadersMiddleware
 from nerdit.daemon.audit import AuditMiddleware
 from nerdit.daemon.bodylimit import BodyLimitMiddleware
 from nerdit.daemon.errors import RequestIdMiddleware
@@ -153,6 +154,13 @@ _EXPECTED_OPERATIONS: dict[str, tuple[str, tuple[str, ...]]] = {
     "list_hooks": ("/api/services/{name}/hooks", ("GET",)),
     "add_hook": ("/api/services/{name}/hooks", ("POST",)),
     "remove_hook": ("/api/services/{name}/hooks/{hook}", ("DELETE",)),
+    # App schedules, same Exposure tag, plus the machine-wide next run.
+    "list_schedules": ("/api/services/{name}/schedules", ("GET",)),
+    "add_schedule": ("/api/services/{name}/schedules", ("POST",)),
+    "remove_schedule": ("/api/services/{name}/schedules/{schedule}", ("DELETE",)),
+    "run_schedule": ("/api/services/{name}/schedules/{schedule}/run", ("POST",)),
+    "list_schedule_runs": ("/api/services/{name}/schedules/{schedule}/runs", ("GET",)),
+    "get_next_schedule": ("/api/schedules/next", ("GET",)),
     # (P40b) The project quartet, tag Projects, `/api` only.
     "list_projects": ("/api/projects", ("GET",)),
     "rename_project": ("/api/projects/{project}", ("PATCH",)),
@@ -177,6 +185,12 @@ _EXPECTED_OPERATIONS: dict[str, tuple[str, tuple[str, ...]]] = {
     "list_ai_gateway_keys": ("/api/ai-gateway/keys", ("GET",)),
     "revoke_ai_gateway_keys": ("/api/ai-gateway/keys/{service}", ("DELETE",)),
     "get_ai_usage": ("/api/ai-gateway/usage", ("GET",)),
+    "list_ai_budgets": ("/api/ai-gateway/budgets", ("GET",)),
+    "set_ai_budget": ("/api/ai-gateway/budgets/{service}", ("PUT",)),
+    "remove_ai_budget": ("/api/ai-gateway/budgets/{service}", ("DELETE",)),
+    # The static agent guides, tag System, `/api` only.
+    "list_guides": ("/api/guides", ("GET",)),
+    "get_guide": ("/api/guides/{topic}", ("GET",)),
 }
 
 
@@ -245,8 +259,10 @@ def test_api_router_and_tag_table(app):
     # P41d's project logs and diagnosis to 95; P41e's rename to 96; the AI
     # gateway's seven (tag AI Gateway) to 103; list_ai_provider_models (0.8.5) to 104;
     # the webhook trio (list_hooks, add_hook, remove_hook, tag Exposure) to 107;
-    # the secret rides the existing set_service_secrets.
-    assert len(ids) == len(set(ids)) == 107, "operation_id set drifted from 107"
+    # the secret rides the existing set_service_secrets; the schedule six to 113;
+    # the monthly AI token limit trio (tag AI Gateway) to 116; the agent guide
+    # pair (list_guides, get_guide, tag System) to 118.
+    assert len(ids) == len(set(ids)) == 118, "operation_id set drifted from 118"
 
     found = {r.operation_id: (path, tuple(sorted(r.methods))) for path, r in routes}
     assert found == _EXPECTED_OPERATIONS
@@ -280,6 +296,7 @@ def test_middleware_order(app):
     """
     assert [m.cls for m in app.user_middleware] == [
         RequestIdMiddleware,
+        SecurityHeadersMiddleware,
         server_module.DashboardHtmlMiddleware,
         ScopedTokenAuthMiddleware,
         AuditMiddleware,

@@ -88,9 +88,49 @@ class TestStatic:
         assert text.startswith("#!/bin/sh\n")
         assert "\nset -eu\n" in text
 
-    def test_posix_sh_syntax(self):
-        proc = subprocess.run(["sh", "-n", str(SCRIPT)], capture_output=True, text=True)
+    @pytest.mark.parametrize("shell", ["sh", "bash"])
+    def test_posix_sh_syntax(self, shell):
+        proc = subprocess.run([shell, "-n", str(SCRIPT)], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
+
+    def test_a_truncated_download_runs_nothing(self):
+        """C5: `curl | sh` cut after a complete top-level command must not run
+        that prefix (it would exit 0 and skip the rollback): the body is one
+        function, called on the last line."""
+        text = _script_text()
+        cut = text.index("\ndone\n", text.index("while [ $# -gt 0 ]")) + len("\ndone\n")
+        proc = subprocess.run(
+            ["sh", "-s", "--", "--bogus"], input=text[:cut], capture_output=True, text=True
+        )
+        assert proc.returncode != 0
+        assert "unknown option" not in proc.stdout + proc.stderr
+
+    @pytest.mark.skipif(os.geteuid() != 0, reason="only root restores archived owners")
+    def test_extraction_drops_the_build_runners_owner(self, tmp_path):
+        """C1: the CI runner's uid (1001, often a real local account) must not
+        own the tree that moves from the 0700 $TMP into /opt."""
+
+        def _runner(info: tarfile.TarInfo) -> tarfile.TarInfo:
+            info.uid = info.gid = 1001
+            info.uname = info.gname = "runner"
+            return info
+
+        payload = tmp_path / "src" / "nerdit-1.0"
+        payload.mkdir(parents=True)
+        (payload / "nerditd").write_text("#!/bin/sh\n")
+        with tarfile.open(tmp_path / "rel.tar.gz", "w:gz") as tf:
+            tf.add(payload, arcname="nerdit-1.0", filter=_runner)
+        out = tmp_path / "out"
+        out.mkdir()
+        shutil.copy(tmp_path / "rel.tar.gz", out / "rel.tar.gz")
+        line = next(ln for ln in _script_text().splitlines() if ln.startswith("tar -x"))
+        subprocess.run(
+            ["sh", "-c", line],
+            env={**os.environ, "TMP": str(out), "ASSET": "rel.tar.gz"},
+            check=True,
+        )
+        for path in (out / "nerdit-1.0", out / "nerdit-1.0" / "nerditd"):
+            assert path.stat().st_uid == 0, path
 
     def test_no_bashisms(self):
         text = _script_text()
@@ -120,6 +160,7 @@ class TestStatic:
         assert 'REPO="${NERDIT_RELEASES_REPO:-nerdit-ai/nerdit}"' in text
         assert 'REQ_VERSION="${NERDIT_VERSION:-}"' in text
         assert "${NERDIT_INSTALL_MODE:-}" in text
+        assert 'EGRESS="${NERDIT_EGRESS:-}"' in text
 
     def test_artifact_and_url_grammar(self):
         text = _script_text()
@@ -132,7 +173,7 @@ class TestStatic:
         text = _script_text()
         verify = text.index("dgst -sha256 -verify")
         checksum = text.index('EXPECTED="$(awk')
-        extract = text.index('tar -xzf "$TMP/$ASSET"')
+        extract = text.index('tar -xzof "$TMP/$ASSET"')
         assert verify < checksum < extract
 
     def test_every_refusal_precedes_the_first_mutation(self):
@@ -453,11 +494,13 @@ class TestStatic:
         The only step between "stop" and "flip" is a same-filesystem rename.
         """
         text = _script_text()
-        extract = text.index('tar -xzf "$TMP/$ASSET"')
+        extract = text.index('tar -xzof "$TMP/$ASSET"')
         stage = text.index('mv "$SRC_DIR" "$STAGING"')
+        # C1 second safeguard: a system tree is root-owned before it goes live.
+        chown = text.index('chown -R 0:0 "$STAGING"')
         stop = text.index('say "stopping the running nerdit service"')
         swap = text.index('mv "$STAGING" "$VDIR"')
-        assert extract < stage < stop < swap
+        assert extract < stage < chown < stop < swap
 
     def test_both_filesystems_are_size_checked(self):
         """$ROOT and the mktemp staging dir are frequently different mounts."""
@@ -496,6 +539,28 @@ class TestStatic:
         # A narrowed bounding set would strip CAP_FOWNER/CAP_DAC_OVERRIDE/
         # CAP_CHOWN from the User=root rendering, which the daemon does use.
         assert not any(ln.startswith("CapabilityBoundingSet=") for ln in directives)
+        # C6: safe beside an AMBIENT capability (no file caps, no sudo in the
+        # daemon); stops a compromised daemon from using the user's sudo.
+        assert "NoNewPrivileges=yes" in directives
+
+    def test_system_unit_lets_the_oom_killer_pick_a_workload_first(self):
+        """F39: under memory pressure a container dies before nerditd. The user
+        unit cannot lower its score (systemd ignores the EPERM), so it does not try."""
+        units = REPO_ROOT / "packaging" / "units"
+        for name, expected in (("nerdit.service", True), ("nerdit-user.service", False)):
+            unit = (units / name).read_text()
+            directives = [ln for ln in unit.splitlines() if not ln.lstrip().startswith("#")]
+            assert ("OOMScoreAdjust=-500" in directives) is expected, name
+
+    def test_units_must_not_set_a_umask(self):
+        """Security lot 17: docker COPY keeps the build context's modes, so a
+        ``UMask=0077`` makes 0600 files a non-root image cannot read (measured:
+        403 from the Static Site template's unprivileged nginx). The 0700
+        ``data_dir``/``upload_dir`` roots protect the contexts instead."""
+        for name in ("nerdit.service", "nerdit-user.service"):
+            unit = (REPO_ROOT / "packaging" / "units" / name).read_text()
+            directives = [ln for ln in unit.splitlines() if not ln.lstrip().startswith("#")]
+            assert not any(ln.startswith("UMask=") for ln in directives), name
 
     def test_user_unit_must_not_ask_for_ambient_capabilities(self):
         """An unprivileged user manager cannot raise one: the directive does not
@@ -1448,6 +1513,68 @@ class TestTemplate:
             assert conf.read_text() == body
             assert stat.S_IMODE(conf.stat().st_mode) == 0o644
 
+    @pytest.mark.parametrize(
+        ("mode", "egress", "written"),
+        [("system", "", True), ("system", "open", False), ("user", "", False)],
+    )
+    def test_metadata_egress_drop_in_is_written_for_system_installs(
+        self, tmp_path, mode, egress, written
+    ):
+        """F43: every system install (not only templates) drops container traffic
+        to the cloud metadata address; NERDIT_EGRESS=open removes an earlier copy."""
+        text = _script_text()
+        start = text.index('if [ "$MODE" = system ]; then\n\tif [ "$EGRESS" = open ]')
+        block = text[start : text.index("\nfi\n", start) + 4]
+        unit = tmp_path / "nerdit.service"
+        conf = tmp_path / "nerdit.service.d" / "40-metadata-egress.conf"
+        conf.parent.mkdir()
+        conf.write_text("an earlier install's copy\n")
+        script = tmp_path / "egress.sh"
+        script.write_text(f"set -eu\nMODE={mode}\nEGRESS='{egress}'\nUNIT_DST='{unit}'\n" + block)
+        proc = subprocess.run(["sh", str(script)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+        if mode == "user":
+            assert conf.read_text() == "an earlier install's copy\n"
+            return
+        if not written:
+            assert not conf.exists()
+            return
+        pre = "ExecStartPre=+-/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c"
+        v4 = "DOCKER-USER -d 169.254.169.254/32 -j DROP"
+        v6 = "DOCKER-USER -d fd00:ec2::254/128 -j DROP"
+        assert conf.read_text() == (
+            f'[Service]\n{pre} "iptables -C {v4} || iptables -I {v4}"\n'
+            f'{pre} "ip6tables -C {v6} || ip6tables -I {v6}"\n'
+        )
+        assert stat.S_IMODE(conf.stat().st_mode) == 0o644
+
+    def test_metadata_egress_drop_in_is_named_only_in_the_system_block(self):
+        """F43: outside it, only the template seal's allowlist may name the file,
+        so a write moved elsewhere (a user install included) fails here."""
+        text = _script_text()
+        block = _between('if [ "$MODE" = system ]; then\n\tif [ "$EGRESS" = open ]', "\nfi\n")
+        outside = [
+            ln.strip() for ln in text.replace(block, "").splitlines() if "40-metadata-egress" in ln
+        ]
+        assert outside == [
+            "10-fork-safe.conf | 20-docker0.conf | 30-deny-inbound.conf | "
+            "40-metadata-egress.conf) ;;"
+        ]
+
+    @pytest.mark.parametrize(("value", "ok"), [("", True), ("open", True), ("closed", False)])
+    def test_egress_env_takes_open_or_nothing(self, value, ok):
+        """A typo must stop the install, not silently keep or drop the block."""
+        parse = _between("die() {", "\n}\n") + "\n}\n"
+        parse += _between('EGRESS="${NERDIT_EGRESS:-}"', "# Is anything watching?")
+        proc = subprocess.run(
+            ["sh", "-c", parse],
+            env={**os.environ, "NERDIT_EGRESS": value},
+            capture_output=True,
+            text=True,
+        )
+        assert (proc.returncode == 0) is ok, proc.stderr
+        assert ("error: NERDIT_EGRESS takes 'open' or nothing." in proc.stderr) is not ok
+
     def test_scrub_prints_a_sudo_free_link_line_when_root_builds_for_root(self, tmp_path):
         proc, home, _ = _run_scrub(tmp_path, unit_user=pwd.getpwuid(os.getuid()).pw_name)
         assert proc.returncode == 0, proc.stderr
@@ -1530,7 +1657,12 @@ class TestTemplate:
 
 # The sealed-template exception to e2 and the cleanup trap, driven on their own
 # like the scrub: a full template run writes /opt and /etc.
-_DROP_INS = ("10-fork-safe.conf", "20-docker0.conf", "30-deny-inbound.conf")
+_DROP_INS = (
+    "10-fork-safe.conf",
+    "20-docker0.conf",
+    "30-deny-inbound.conf",
+    "40-metadata-egress.conf",
+)
 
 
 def _between(start: str, end: str) -> str:

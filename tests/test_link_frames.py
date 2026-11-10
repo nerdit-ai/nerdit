@@ -479,6 +479,23 @@ def test_an_absurd_advertised_limit_is_clamped_to_the_local_ceiling(
     assert getattr(limits, field) == ceiling
 
 
+def test_the_old_wide_ceilings_now_bound_to_16_streams_of_16_mib() -> None:
+    """F13: 64 streams x 64 MiB was 4-8 GiB of request bodies; 16 x 16 MiB is 512 MiB."""
+    limits = runtime.StreamLimits.from_payload(
+        _limits(max_concurrent_streams_per_node=64, max_body_bytes=64 * 1024 * 1024)
+    )
+    assert limits.max_concurrent_streams_per_node == 16
+    assert limits.max_body_bytes == 16 * 1024 * 1024
+
+
+def test_the_relay_defaults_fit_under_every_ceiling() -> None:
+    """The live relay table (8 streams, 10 MiB in, 50 MiB out) is never clamped."""
+    limits = runtime.StreamLimits.from_payload(_limits())
+    assert limits.max_concurrent_streams_per_node == 8
+    assert limits.max_body_bytes == 10 * 1024 * 1024
+    assert limits.max_response_body_bytes == 50 * 1024 * 1024
+
+
 @pytest.mark.parametrize(
     "field",
     [

@@ -350,7 +350,11 @@ def test_the_wheel_metadata_is_checked_for_the_private_repo_name() -> None:
 
 
 def test_pinned_action_versions() -> None:
-    """Same pinning convention as release.yml: major tags, no floating refs."""
+    """publish.yml keeps major tags; release.yml, which holds the release signing key, pins SHAs.
+
+    The OIDC ``publish`` job still runs ``download-artifact@v4`` by tag (a
+    recorded D-C2 residual).
+    """
     uses = [str(s["uses"]) for job in _jobs().values() for s in job["steps"] if "uses" in s]
     assert "actions/checkout@v4" in uses
     assert "actions/setup-python@v5" in uses

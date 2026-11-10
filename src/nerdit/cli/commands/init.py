@@ -13,9 +13,10 @@ import typer
 
 from nerdit.cli import checks
 from nerdit.cli.display import _plain, console
-from nerdit.config.defaults import NVIDIA_LIB_DIRS
+from nerdit.config.defaults import DEFAULT_HOST, NVIDIA_LIB_DIRS
 from nerdit.config.settings import generate_auth_token, load_settings
 from nerdit.utils.fs import atomic_write
+from nerdit.utils.net import dial_host, loopback_no_proxy
 
 if TYPE_CHECKING:
     from nerdit.daemon.lifecycle import DaemonLifecycle
@@ -42,7 +43,7 @@ data_dir = "~/.nerdit"
 log_level = "info"
 
 [daemon]
-host = "0.0.0.0"
+host = "{DEFAULT_HOST}"
 port = 9321
 pid_file = "~/.nerdit/nerditd.pid"
 auth_token = "{token}"
@@ -345,7 +346,7 @@ async def _init_async() -> None:
         pass
 
     # Preserve installer defaults: source-checkout config would replace the
-    # loopback binding and auth token, both of which require a restart.
+    # auth token, which requires a restart.
     from nerdit.utils.install_layout import detect_install_layout
 
     installed = detect_install_layout() is not None
@@ -403,13 +404,10 @@ async def _init_async() -> None:
 
     # Start daemon
     daemon = load_settings().daemon
-    # Every wildcard spelling covers loopback, so dial (and advertise) 127.0.0.1
-    # there — the IPv6 ones included, matching `_loopback_base_url`
-    # (`daemon/bootstrap.py`) and `_inner_hop_host` (`mcp/transport.py`).
-    # Brackets are stripped first, so `::` and `[::]` are one value.
-    host = daemon.host.strip().strip("[]")
-    if host in ("0.0.0.0", "::", "::0", ""):
-        host = "127.0.0.1"
+    # Dial (and advertise) the daemon's own listener: loopback for a wildcard bind.
+    host = dial_host(daemon.host)
+    # `wait_for_ready` trusts the environment; a LAN-IP bind is not loopback.
+    loopback_no_proxy(host)
     lifecycle = DaemonLifecycle(host=host, port=daemon.port, pid_file=daemon.pid_file)
     if not lifecycle.is_running():
         console.print("Starting daemon...")
@@ -425,17 +423,23 @@ async def _init_async() -> None:
     else:
         console.print("[dim]Daemon already running[/dim]")
 
-    # Display auth token if newly generated
+    # Never echo a new token (C4): it stays in the owner-only config file.
     if token:
         console.print()
-        console.print("[bold yellow]Authentication token:[/bold yellow]")
-        console.print(f"  {token}")
-        console.print()
-        console.print("[dim]Use this token to connect a remote client:[/dim]")
-        console.print("  [cyan]nerdit connect <ip>[/cyan] (it prompts for the token)")
+        console.print(f"[dim]Auth token stored in {_plain(config_path)} (owner-only).[/dim]")
+        console.print("[dim]Show it on this machine with 'nerdit token'. Remote CLIs use[/dim]")
+        console.print(
+            "  [cyan]nerdit connect https://<host>:<https_port> --ca-file <ca.crt>[/cyan]"
+        )
+        console.print(
+            "[dim]once \\[proxy].dashboard_apex = true (path mode; docs/guide/proxy.md).[/dim]"
+        )
 
-    # Display GPU info
-    client = NerditClient(host=host, port=daemon.port, token=daemon.auth_token)
+    # Display GPU info. The daemon's own bind address: a same-host hop, so a
+    # LAN-IP bind is not refused as clear text off loopback (F95).
+    client = NerditClient(
+        host=host, port=daemon.port, token=daemon.auth_token, trust_env=False, insecure_http=True
+    )
     gpu_count = 0
     try:
         gpus = await client.list_gpus()

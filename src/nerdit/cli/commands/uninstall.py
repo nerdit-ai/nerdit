@@ -7,11 +7,16 @@ Record stop failures; never orphan a supervised daemon by deleting its unit.
 Capture Caddy's PID and print certificate-derived trust-removal commands before
 deleting their files. Reaping is PID-file-only: an adopted Caddy with no PID
 file may survive until reboot. Escape dynamic Rich text.
+
+Signals and file deletion act as the owner of the state (the adopted home's
+owner on a system install), so a path or pid the unit user swaps in after
+validation cannot steer root.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import shutil
 import signal
@@ -316,11 +321,16 @@ def build_manifest(
     upload_dir = Path(settings.daemon.upload_dir).expanduser()
     if upload_dir.is_dir() and not _is_under(upload_dir, data_dir):
         extra_paths.append(_ExtraPath(upload_dir, "upload dir", "upload_dir"))
-    key_override = settings.security.secrets_key_file
-    if key_override:
-        key_path = Path(key_override).expanduser()
-        if not _is_under(key_path, data_dir):
-            _add_file(key_path, "secrets key (override)", "key_file")
+    # Both resolve like their readers (`Path(value).expanduser()`, else a path
+    # under data_dir that dies with the rmtree).
+    for key_override, key_label in (
+        (settings.security.secrets_key_file, "secrets key (override)"),
+        (settings.link.key_file, "node key (override)"),
+    ):
+        if key_override:
+            key_path = Path(key_override).expanduser()
+            if not _is_under(key_path, data_dir):
+                _add_file(key_path, key_label, "key_file")
 
     # The daemon config lives at a FIXED ~/.nerdit/config.toml, independent of
     # data_dir (settings.py). In the default install it sits inside data_dir and
@@ -405,21 +415,42 @@ def _process_command(pid: int) -> str | None:
 
 
 def _terminate(
-    pid: int, label: str, *, grace_s: float = 5.0, expect_cmd: str | None = None
+    pid: int,
+    label: str,
+    *,
+    grace_s: float = 5.0,
+    expect_cmd: str | None = None,
+    expect_uid: int | None = None,
 ) -> bool:
     """SIGTERM → poll → SIGKILL a process, tolerantly.
 
-    `True` when the process is gone (already dead, or reaped here); `False`
-    only for a `PermissionError` — the pid belongs to another user, so
-    the caller must NOT touch its pid file. `ProcessLookupError` anywhere
-    means the process is already gone (`True`).
+    `True` when the process is gone (already dead, or reaped here) or fails
+    the identity/owner check below; `False` only for a `PermissionError` — the
+    pid belongs to another user, so the caller must NOT touch its pid file.
+    `ProcessLookupError` anywhere means the process is already gone (`True`).
 
     `expect_cmd` guards against pid reuse: a hard-crashed daemon leaves its
     pid file behind and the OS may hand that pid to an unrelated process — an
     identity mismatch skips the kill entirely (stale file, gone-equivalent).
     Unverifiable identity (no `ps`) falls through to signalling, preserving
     the reap on minimal systems.
+
+    `expect_uid` requires `/proc/<pid>` to be owned by that uid, so a pid file
+    another user writes cannot aim a root signal at someone else's process. A
+    missing entry means the process is gone; without `/proc` (macOS) the check
+    is skipped.
     """
+    if expect_uid is not None and os.path.isdir("/proc/self"):
+        try:
+            owner = os.stat(f"/proc/{pid}").st_uid
+        except OSError:
+            return True  # gone (or unattributable): never signal it blindly
+        if owner != expect_uid:
+            console.print(
+                f"[yellow]pid {pid} ({escape(label)}) belongs to another user, "
+                "not signalled.[/yellow]"
+            )
+            return True
     if expect_cmd is not None:
         cmd = _process_command(pid)
         if cmd:  # a live process that is NOT ours — never signal it
@@ -507,16 +538,25 @@ def _pid_alive(pid: int) -> bool:
 def _acquire_data_dir_lock(data_dir: Path, *, attempts: int = 10) -> tuple[bool, int | None]:
     """Take the exclusive data-dir flock. Returns `(free, fd)`.
 
-    `free` is False **only** when something still holds it — i.e. a daemon is
-    alive on this data dir. `fd` is `None` when there is nothing to lock
-    (non-POSIX, or no data dir yet), which counts as free; the caller must close
-    a non-`None` fd when the deletion phase is over.
+    `free` is False when something still holds it — i.e. a daemon is alive on
+    this data dir — or when the lock cannot be opened without following a
+    link. `fd` is `None` when there is nothing to lock (non-POSIX, or no data
+    dir yet), which counts as free; the caller must close a non-`None` fd when
+    the deletion phase is over.
     """
     if os.name != "posix" or not data_dir.exists():
         return True, None
     import fcntl
 
-    fd = os.open(str(data_dir / _DATA_DIR_LOCK), os.O_CREAT | os.O_RDWR, 0o600)
+    lock_path = data_dir / _DATA_DIR_LOCK
+    try:
+        # O_NOFOLLOW: a planted symlink would make root create its target
+        # (e.g. /etc/nologin). Only the last component is protected.
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        why = "is a symlink" if exc.errno == errno.ELOOP else f"cannot be opened ({exc.strerror})"
+        console.print(f"[red]The data-dir lock {_plain(lock_path)} {why}, refusing.[/red]")
+        return False, None
     for _ in range(attempts):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -541,7 +581,9 @@ def _data_dir_is_free(data_dir: Path) -> bool:
     import fcntl
 
     try:
-        fd = os.open(str(lock_path), os.O_RDWR)
+        # `exists()` above follows links; O_NOFOLLOW does not. A symlinked lock
+        # (ELOOP) is never taken here, so it is no evidence of a daemon.
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_NOFOLLOW)
     except OSError:
         return True  # unreadable: no evidence of a daemon, and none to gain
     try:
@@ -693,11 +735,16 @@ def _remove_unit(unit: ServiceUnit) -> None:
     if unit.disable_argv != unit.stop_argv:  # launchd's bootout is both
         _run_unit_command(unit.disable_argv, note=" — continuing")
     if unit.kind == "systemd-system":
-        # install.sh --template's drop-ins; an operator's own overrides stay.
+        # install.sh's drop-ins; an operator's own overrides stay.
         # Before the base unit: unit discovery needs the base unit file, so a
         # drop-in that outlived it would be invisible to a retried uninstall.
         drop_in_dir = unit.unit_path.with_name(unit.unit_path.name + ".d")
-        names = ("10-fork-safe.conf", "20-docker0.conf", "30-deny-inbound.conf")
+        names = (
+            "10-fork-safe.conf",
+            "20-docker0.conf",
+            "30-deny-inbound.conf",
+            "40-metadata-egress.conf",
+        )
         ours = [drop_in_dir / n for n in names]
         if any(path_present(p) for p in ours):
             for path in ours:
@@ -779,12 +826,18 @@ def _render_manifest(manifest: UninstallManifest, *, keep_data: bool) -> None:
         console.print(
             "[bold yellow]This removes Nerdit's containers, images, the daemon "
             "pid/boot logs and any trust artifacts. --keep-data preserves the "
-            "data dir and the secrets master key.[/bold yellow]"
+            "data dir, the secrets master key and a relocated node key.[/bold yellow]"
         )
     else:
+        # The data phase runs as the service user there (C9), not as root.
+        left = (
+            " (entries the service user cannot delete are then removed as root)"
+            if manifest.layout is not None and manifest.layout.mode == "system"
+            else ""
+        )
         console.print(
             "[bold red]This permanently deletes the Nerdit database, all service "
-            "data, all secrets AND the secrets master key. Backups under "
+            f"data{left}, all secrets AND the secrets master key. Backups under "
             f"{escape(str(manifest.data_dir / 'backups'))} (which contain the "
             "master key) are deleted too. This cannot be undone.[/bold red]"
         )
@@ -903,22 +956,62 @@ def _delete_path(path: Path) -> None:
         console.print(f"[yellow]Could not remove {_plain(path)}: {_plain(exc)}[/yellow]")
 
 
+def _run_as(uid: int, gid: int, fn: Callable[[], object]) -> bool:
+    """Run *fn* as *uid*/*gid*, so the kernel refuses what that user could not do.
+
+    Inline when already *uid*; otherwise in a forked child that drops its
+    groups, gid then uid first and always ends in `os._exit`, never returning
+    into the caller. POSIX only.
+
+    Returns:
+        Whether *fn* completed (the child exited 0).
+    """
+    if uid == os.getuid():
+        fn()
+        return True
+    sys.stdout.flush()  # or the child replays buffered output
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.setgroups([])
+            os.setgid(gid)
+            os.setuid(uid)
+            fn()
+            code = 0
+        except BaseException as exc:  # noqa: BLE001 — any exit maps to status 1
+            console.print(f"[red]Deletion as uid {uid} failed: {_plain(exc)}[/red]")
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    return status == 0
+
+
 def _delete_everything(
-    manifest: UninstallManifest, *, keep_data: bool, daemon_stopped: bool
-) -> int:
-    """The ordered deletion phase. Returns the number of top-level items removed.
+    manifest: UninstallManifest, *, keep_data: bool, daemon_stopped: bool, layout: bool = True
+) -> None:
+    """The ordered deletion phase; *layout* False leaves the code to `_delete_layout`.
 
     Every item is best-effort: a failure is reported and the rest continue.
     """
     data_dir = manifest.data_dir
-    deleted = 0
+
+    # Caddy was reaped before this phase; its pid file goes even under --keep-data.
+    with contextlib.suppress(OSError):
+        (data_dir / "caddy.pid").unlink(missing_ok=True)
 
     if not keep_data and data_dir.exists():
-        try:
-            shutil.rmtree(data_dir)
-            deleted += 1
-        except OSError as exc:
-            console.print(f"[yellow]Could not remove {_plain(data_dir)}: {_plain(exc)}[/yellow]")
+        # Remove all this user can rather than stop at the first error: entries a
+        # container wrote as root survive an owner-run delete, the key must not.
+        shutil.rmtree(data_dir, ignore_errors=True)
+        if data_dir.exists():
+            console.print(
+                f"[yellow]Could not fully remove {_plain(data_dir)}: some entries are "
+                "not deletable by this user (e.g. files a container wrote as root).[/yellow]"
+            )
 
     for ep in manifest.extra_paths:
         if keep_data:
@@ -931,34 +1024,14 @@ def _delete_everything(
             continue
         if ep.path.exists():
             _delete_path(ep.path)
-            deleted += 1
 
     if not keep_data:
         for cert in manifest.ca_certs:
             if cert.exists():
                 _delete_path(cert)
-                deleted += 1
 
-    # (P30 D-P30-8) The installed CODE, last: an installer-made layout is never
-    # "data", so it goes even under --keep-data — otherwise a `nerdit` stays on
-    # PATH pointing at a half-removed install. Deleting the files of the running
-    # frozen binary is safe on POSIX (the image is already mapped), but code
-    # still goes after the data teardown so nothing above needs it.
-    if manifest.layout is not None:
-        for path in (manifest.layout.shim, manifest.layout.current, manifest.layout.versions_dir):
-            if path_present(path):
-                _delete_path(path)
-                deleted += 1
-        # A now-empty ~/.nerdit/bin would keep ~/.nerdit non-empty and block the
-        # rmdir below; never recursive (an operator may keep their own scripts
-        # there) and USER MODE ONLY — a system install's shim dir is
-        # /usr/local/bin, which is not ours to remove under any circumstance.
-        bin_dir = manifest.layout.shim.parent
-        if manifest.layout.mode == "user" and bin_dir != manifest.layout.root and bin_dir.is_dir():
-            try:
-                bin_dir.rmdir()
-            except OSError:
-                pass
+    if layout:
+        _delete_layout(manifest)
 
     # The literal ~/.nerdit may survive a custom-data_dir uninstall once its CA
     # copies and config.toml are gone. rmdir ONLY when empty — never rmtree it
@@ -973,7 +1046,30 @@ def _delete_everything(
     if manifest.archive_dir is not None:
         console.print(f"[dim]Left in place (audit archive): {_plain(manifest.archive_dir)}[/dim]")
 
-    return deleted
+
+def _delete_layout(manifest: UninstallManifest) -> None:
+    """Delete the installer-made code (P30 D-P30-8), after the data teardown.
+
+    An installer-made layout is never "data", so it goes even under
+    --keep-data — otherwise a `nerdit` stays on PATH pointing at a
+    half-removed install. Deleting the files of the running frozen binary is
+    safe on POSIX (the image is already mapped).
+    """
+    if manifest.layout is None:
+        return
+    for path in (manifest.layout.shim, manifest.layout.current, manifest.layout.versions_dir):
+        if path_present(path):
+            _delete_path(path)
+    # A now-empty ~/.nerdit/bin would keep ~/.nerdit non-empty and block its
+    # rmdir; never recursive (an operator may keep their own scripts there)
+    # and USER MODE ONLY — a system install's shim dir is /usr/local/bin,
+    # which is not ours to remove under any circumstance.
+    bin_dir = manifest.layout.shim.parent
+    if manifest.layout.mode == "user" and bin_dir != manifest.layout.root and bin_dir.is_dir():
+        try:
+            bin_dir.rmdir()
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------- #
@@ -1092,6 +1188,20 @@ def uninstall(
             )
             raise typer.Exit(1)
 
+    # Signals and the data phase act as the state's owner: the adopted home's
+    # owner on a system install (never root), else the invoking user.
+    owner_uid, owner_gid = os.getuid(), os.getgid()
+    if adopted_home is not None:
+        try:
+            home_stat = Path(adopted_home).stat()
+        except OSError as exc:
+            console.print(
+                f"[red]Refusing to uninstall — cannot read the owner of "
+                f"{_plain(adopted_home)} ({_plain(exc.strerror)}).[/red]"
+            )
+            raise typer.Exit(1) from None
+        owner_uid, owner_gid = home_stat.st_uid, home_stat.st_gid
+
     # Tolerant settings load — a mangled config.toml is exactly a state this
     # command must survive (mirrors cli/checks.py).
     try:
@@ -1169,30 +1279,38 @@ def uninstall(
     #    line first and treats ProcessLookupError as "already gone".
     daemon_stopped = True
     if manifest.daemon_pid is not None:
-        console.print(f"[dim]Signalling the daemon (pid {manifest.daemon_pid})…[/dim]")
+        console.print(f"[dim]Stopping the daemon (pid {manifest.daemon_pid}, if ours)…[/dim]")
         daemon_stopped = _terminate(
-            manifest.daemon_pid, "nerditd", grace_s=_DAEMON_DRAIN_S, expect_cmd="nerdit"
+            manifest.daemon_pid,
+            "nerditd",
+            grace_s=_DAEMON_DRAIN_S,
+            expect_cmd="nerdit",
+            expect_uid=owner_uid,
         )
-        signal_result = f"pid {manifest.daemon_pid} signalled (SIGTERM, then SIGKILL); " + (
-            "it is gone" if daemon_stopped else "it did NOT exit"
+        # True also covers a pid `_terminate` skipped (stale, or another user's).
+        signal_result = (
+            f"pid {manifest.daemon_pid} is gone or was not ours to signal"
+            if daemon_stopped
+            else f"pid {manifest.daemon_pid} signalled (SIGTERM, then SIGKILL); it did NOT exit"
         )
     else:
         signal_result = "no daemon pid file to signal"
-    if daemon_stopped:
-        Path(settings.daemon.pid_file).expanduser().unlink(missing_ok=True)
+    # No pid-file unlink here: one that existed at manifest time is a validated
+    # extra path removed in the owner phase; one that appeared since was never
+    # validated, so it is left alone.
 
     # Hold the exclusive data-dir lock before removing any file or resource.
     # On failure, abort with the install, unit, Caddy, containers and data intact.
     free, lock_fd = _acquire_data_dir_lock(manifest.data_dir)
     if not free:
         console.print(
-            "[red]Refusing to uninstall — a daemon is still running on this data "
-            "dir, so nothing was removed.[/red]"
+            "[red]Refusing to uninstall — a daemon still holds this data dir or its "
+            "lock is unsafe, so nothing was removed.[/red]"
         )
         console.print(f"[yellow]  service manager: {_plain(service_result)}[/yellow]")
         console.print(f"[yellow]  daemon process:  {_plain(signal_result)}[/yellow]")
         console.print(
-            f"[yellow]  the data dir ({_plain(manifest.data_dir)}) is still held.[/yellow]"
+            f"[yellow]  the data dir ({_plain(manifest.data_dir)}) lock was not acquired.[/yellow]"
         )
         console.print(
             "[dim]The service unit, the install tree, the containers and the data "
@@ -1206,13 +1324,11 @@ def uninstall(
     if manifest.service_unit is not None:
         _remove_unit(manifest.service_unit)
 
-    # 4. Reap Caddy (survives a killed daemon; pid read pre-deletion).
+    # 4. Reap Caddy (survives a killed daemon; pid read pre-deletion). The
+    #    needle is fixed: `[proxy].caddy_binary` is the unit user's to write, so
+    #    a custom binary name is not pid-reaped (the unit stop covers it).
     if manifest.caddy_pid is not None:
-        # Identity needle follows [proxy].caddy_binary so a custom binary name
-        # still verifies; falls back to "caddy".
-        caddy_needle = Path(settings.proxy.caddy_binary).name or "caddy"
-        _terminate(manifest.caddy_pid, "caddy", expect_cmd=caddy_needle)
-    (manifest.data_dir / "caddy.pid").unlink(missing_ok=True)
+        _terminate(manifest.caddy_pid, "caddy", expect_cmd="caddy", expect_uid=owner_uid)
 
     # 5. Docker teardown, or degrade to printed manual commands. Sweeps exactly
     #    this instance's ``managed-by=nerdit`` containers (``_container_filters``
@@ -1255,16 +1371,57 @@ def uninstall(
     if not keep_data:
         _print_untrust_hint(manifest)
 
-    # 7. The ordered deletion, under the flock taken in step 2.
+    # 7. The ordered deletion, under the flock taken in step 2 (a forked child
+    #    shares it; closed here after). The data phase runs as the owner, so the
+    #    kernel refuses a symlink swapped in after validation; a system layout
+    #    (/opt, /usr/local/bin) is root's and goes afterwards.
+    system_layout = manifest.layout is not None and manifest.layout.mode == "system"
     try:
-        deleted = _delete_everything(manifest, keep_data=keep_data, daemon_stopped=daemon_stopped)
+        finished = _run_as(
+            owner_uid,
+            owner_gid,
+            lambda: _delete_everything(
+                manifest,
+                keep_data=keep_data,
+                daemon_stopped=daemon_stopped,
+                layout=not system_layout,
+            ),
+        )
+        # Entries the owner could not delete (a container wrote them as another
+        # uid, e.g. Postgres data) go to root's fd-based rmtree: it re-checks
+        # every component after opening it and unlinks a symlink instead of
+        # following it, so a swapped-in link redirects nothing.
+        if (
+            finished
+            and not keep_data
+            and owner_uid != os.geteuid()
+            and shutil.rmtree.avoids_symlink_attacks
+            and manifest.data_dir.exists()
+        ):
+            shutil.rmtree(manifest.data_dir, ignore_errors=True)
+        # A failed owner phase keeps root's layout: its `nerdit` can finish the job.
+        if finished and system_layout:
+            _delete_layout(manifest)
     finally:
         if lock_fd is not None:
             os.close(lock_fd)
 
-    # 8. Closing.
+    # 8. Closing. The exit code carries the outcome (Invariant #4): a dead owner
+    #    phase, or the data dir or a key still on disk, is a failure.
+    key_files = [ep.path for ep in manifest.extra_paths if ep.kind == "key_file"]
+    left = [] if keep_data else [p for p in (manifest.data_dir, *key_files) if path_present(p)]
+    if not finished or left:
+        if not finished:
+            console.print(
+                f"\n[red]The deletion phase (as uid {owner_uid}) did not finish; see above.[/red]"
+            )
+            if system_layout and manifest.layout is not None:
+                console.print(f"[red]Kept the install tree: {_plain(manifest.layout.root)}[/red]")
+        for path in left:
+            console.print(f"[red]Still on disk: {_plain(path)}[/red]")
+        console.print("[red]Nerdit was NOT fully uninstalled.[/red]")
+        raise typer.Exit(1)
     console.print("\n[green]Nerdit uninstalled.[/green]")
-    console.print(f"[dim]Removed {deleted} filesystem item(s).[/dim]")
     if manifest.layout is None:
         # Only a pip/uv install still has a package left to remove; an
         # installer-made layout WAS the binaries, and they are gone.

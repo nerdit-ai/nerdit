@@ -36,12 +36,16 @@ _RESERVED_ENV_PREFIXES = ("BUILDKIT_", "COREPACK_", "DOCKER_", "NPM_CONFIG_", "P
 
 # These persisted commands are not a secret channel. Catch recognizable credential
 # syntax; opaque literals and shell obfuscation cannot be identified reliably.
+# Shared with `[deploy].start`/`release` (config/project.py). Any scheme's
+# userinfo counts: `postgresql://u:p@db` is as much a credential as https. The
+# scheme is bounded: an unbounded `[a-z0-9+.-]*` before `://` made search()
+# quadratic on a long letter run, and `start` has no length cap.
 _CREDENTIAL = re.compile(
     r"(?:\b(?:proxy-)?authorization\s*[:=]|\bbearer\s+\S+)"
     r"|(?:\b(?:[a-z_][a-z0-9_]*_)?(?:token|password|passwd|secret|api_key|access_key(?:_id)?|secret_key)\s*=)"
     r"|(?:--(?:token|password|passwd|secret|api[-_]key|access[-_]token|auth[-_]token)(?:=|\s+))"
     r"|(?:\b_authToken\s*(?:=|\s))"
-    r"|(?:(?:https?|git\+https?|ftp)://[^/\s\"']+@)"
+    r"|(?:[a-z][a-z0-9+.-]{0,31}://[^/\s\"']+@)"
     r"|(?:[?&](?:token|access_token|api_key|password|secret)=)",
     re.IGNORECASE,
 )

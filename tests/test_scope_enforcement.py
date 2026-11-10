@@ -193,7 +193,7 @@ def _queries(existing: Job | None = None) -> AsyncMock:
     q.update_service_config = AsyncMock()
     q.update_app_config = AsyncMock()
     q.set_desired_state = AsyncMock()
-    q.bump_restart_count = AsyncMock()
+    q.reactivate_service_guarded = AsyncMock()
     q.list_services = AsyncMock(return_value=([], None))
     return q
 
@@ -222,6 +222,7 @@ def _make_app(queries: AsyncMock, tmp_path: Path) -> FastAPI:
     settings = MagicMock()
     settings.daemon.max_upload_bytes = 10 * 1024 * 1024
     settings.daemon.upload_dir = str(tmp_path / "uploads")
+    settings.daemon.max_concurrent_ingress = 4
     settings.services = ServicesSettings()
     settings.models = ModelsSettings()
     settings.databases = DatabasesSettings()

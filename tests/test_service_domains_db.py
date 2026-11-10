@@ -471,3 +471,20 @@ async def test_the_two_cascade_callbacks_are_independent(queries):
 
     assert shares == [False]
     assert domains == [["app.example.com"]]
+
+
+async def test_the_seventeenth_domain_is_refused_and_a_re_put_still_answers(queries):
+    """F118: every proxy tick walks every row, so a service holds at most 16;
+    the idempotent re-PUT (and its acme flip) still answers at the cap."""
+    from nerdit.db.queries.domains import MAX_DOMAINS_PER_SERVICE
+
+    await queries.create_job(_job("shop"))
+    await queries.create_job(_job("other"))
+    for i in range(MAX_DOMAINS_PER_SERVICE):
+        assert (await _bind(queries, "shop", f"d{i}.example.test"))[0] == "inserted"
+
+    assert await _bind(queries, "shop", "d16.example.test") == ("limit_reached", None)
+    assert await _domain(queries, "d16.example.test") is None
+    assert (await _bind(queries, "shop", "d0.example.test", acme=True))[0] == "exists"
+    assert (await _domain(queries, "d0.example.test")).acme is True
+    assert (await _bind(queries, "other", "o.example.test"))[0] == "inserted"  # per service

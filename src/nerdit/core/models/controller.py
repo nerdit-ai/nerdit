@@ -47,6 +47,7 @@ class ModelController(ResourceController[ModelBackend]):
         data_dir: str = "~/.nerdit",
         event_bus: EventBus | None = None,
         events: EventRecorder | None = None,
+        publish_on_bridge: bool = False,
     ) -> None:
         super().__init__(
             backend,
@@ -59,12 +60,16 @@ class ModelController(ResourceController[ModelBackend]):
         )
         self._settings = models_settings or ModelsSettings()
         self._events = events
+        # The direct posture (`[models].direct_bridge_access`, or the AI gateway
+        # off): model ports are also bound on the bridge and `[ai.*]` ollama
+        # bindings call them there; otherwise apps reach models via the gateway.
+        self.publish_on_bridge = publish_on_bridge
 
     # --- Launch-shape helpers (used by ServiceController._launch) ------------
 
     @property
     def bridge_host(self) -> str:
-        """Host [ai.*] ollama bindings advertise to app containers.
+        """Host app containers reach models (or the AI gateway) on.
 
         Platform-resolved when `[models].bridge_host = "auto"` (Linux:
         docker0 gateway; macOS: `host.docker.internal`).
@@ -83,7 +88,7 @@ class ModelController(ResourceController[ModelBackend]):
         max_model_len: int | None = None,
         gpu_memory_utilization: float | None = None,
     ) -> ContainerConfig:
-        """Build the backend launch config with loopback and optional bridge binds.
+        """Build the backend launch config: a loopback bind, plus the bridge if published.
 
         `None` selects the default backend. Pass the smallest GPU's total VRAM
         (or `None` if unknown) and per-serve overrides to the backend.
@@ -101,14 +106,26 @@ class ModelController(ResourceController[ModelBackend]):
             max_model_len=max_model_len,
             gpu_memory_utilization=gpu_memory_utilization,
         )
-        # Loopback stays the primary bind; the bridge gateway makes the endpoint
-        # reachable from app containers without any LAN exposure.
-        # No extra bind on platforms where none is needed (macOS: the VM proxy
-        # already exposes loopback-published ports as host.docker.internal).
+        # Loopback stays the primary bind: the AI gateway reaches models there.
+        # The bridge bind exposes Ollama's whole unauthenticated API to every
+        # container, so it exists only in the direct posture. No extra bind on
+        # platforms where none is needed (macOS: the VM proxy already exposes
+        # loopback-published ports as host.docker.internal).
         bind_ip = self._settings.bridge_bind_ip
-        if bind_ip is not None:
+        if bind_ip is not None and self.publish_on_bridge:
             config.extra_port_bind_ips = [bind_ip]
         return config
+
+    def bind_drifted(self, bind_ips: set[str]) -> bool:
+        """Whether a container published on *bind_ips* disagrees with `publish_on_bridge`.
+
+        Off the direct posture any bind beyond loopback is drift, so a bridge
+        IP changed since the launch is caught too.
+        """
+        if self.publish_on_bridge:
+            bind_ip = self._settings.bridge_bind_ip
+            return bind_ip is not None and bind_ip not in bind_ips
+        return bool(bind_ips - {"127.0.0.1"})
 
     # --- ensure_model (weights) -----------------------------------------------
 
@@ -117,7 +134,8 @@ class ModelController(ResourceController[ModelBackend]):
 
         An unreachable server releases the attempt guard for a later reconcile
         tick. A permanent pull failure is logged and audited with the attempt
-        spent. App containers use the separate bridge-host URL.
+        spent. App containers reach the model through the AI gateway (or the
+        bridge in the direct posture), never this loopback URL.
         """
         model = str(cfg.get("model") or "")
         backend = self.backend_for(cfg)

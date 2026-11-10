@@ -23,31 +23,43 @@ from nerdit.utils.names import DNS_LABEL_RE, VOLUME_NAME_RE
 #: leading dot) so a tombstone can never collide with or be resolved as a real
 #: `service_data_root`; the nonce keeps repeated deletes of one name distinct.
 _TOMBSTONE_PREFIX = ".trash-"
+#: A partial purge's remainder (`_purge_data`): same shape, distinct provenance,
+#: so the startup sweep never restores an app's leftovers onto a database row.
+_PURGE_REMAINDER_PREFIX = ".purged-"
 _TOMBSTONE_NONCE_RE = re.compile(r"^[0-9a-f]{8}$")
 
 
-def make_tombstone_name(service_name: str) -> str:
-    """Mint a fresh `.trash-<service_name>-<nonce>` tombstone dir name.
+def make_tombstone_name(service_name: str, *, purge_remainder: bool = False) -> str:
+    """Mint a fresh `.trash-<service_name>-<nonce>` (or `.purged-…`) tombstone dir name.
 
     Re-validates `service_name` against the DNS-label grammar (defense in
     depth — a forged name must never reach the filesystem here).
     """
     if not DNS_LABEL_RE.fullmatch(service_name):
         raise VolumeSpecError(f"invalid service name: {service_name!r}")
-    return f"{_TOMBSTONE_PREFIX}{service_name}-{secrets.token_hex(4)}"
+    prefix = _PURGE_REMAINDER_PREFIX if purge_remainder else _TOMBSTONE_PREFIX
+    return f"{prefix}{service_name}-{secrets.token_hex(4)}"
+
+
+def is_recovery_tombstone(name: str) -> bool:
+    """Whether `name` is a `.trash-` tombstone (restorable), not a purge remainder."""
+    return name.startswith(_TOMBSTONE_PREFIX) and tombstone_service_name(name) is not None
 
 
 def tombstone_service_name(name: str) -> str | None:
-    """Return the service a `.trash-<name>-<nonce>` dir belongs to, else `None`.
+    """Return the service a `.trash-`/`.purged-<name>-<nonce>` dir belongs to, else `None`.
 
     `None` for any name that is not a well-formed tombstone (a plain service
     dir, or an unparseable/foreign dotdir): the nonce must be 8 lowercase hex
     chars and the base must be a valid DNS label. The nonce carries no dashes,
     so a right-partition on `-` cleanly separates a dashed service name from it.
     """
-    if not name.startswith(_TOMBSTONE_PREFIX):
+    for prefix in (_TOMBSTONE_PREFIX, _PURGE_REMAINDER_PREFIX):
+        if name.startswith(prefix):
+            rest = name[len(prefix) :]
+            break
+    else:
         return None
-    rest = name[len(_TOMBSTONE_PREFIX) :]
     base, sep, nonce = rest.rpartition("-")
     if not sep or not _TOMBSTONE_NONCE_RE.fullmatch(nonce):
         return None

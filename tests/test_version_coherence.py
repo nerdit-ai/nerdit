@@ -44,11 +44,10 @@ def test_version_is_a_plain_release_string() -> None:
 def test_openapi_document_reports_the_package_version() -> None:
     """The FastAPI document must not carry a frozen literal.
 
-    ``GET /api/openapi.json`` and ``/api/docs`` are what an agent (and the
-    cloud console) read to learn which daemon they are talking to; a hardcoded
-    string there made a 0.5.0 daemon advertise 0.4.0. Read the source rather
-    than building an app: importing ``appfactory`` is cheap, constructing the
-    application is not.
+    ``GET /api/openapi.json`` is what an agent (and the cloud console) reads
+    to learn which daemon it is talking to; a hardcoded string there made a
+    0.5.0 daemon advertise 0.4.0. Read the source rather than building an app:
+    importing ``appfactory`` is cheap, constructing the application is not.
     """
     source = (
         Path(__file__).resolve().parent.parent / "src" / "nerdit" / "daemon" / "appfactory.py"

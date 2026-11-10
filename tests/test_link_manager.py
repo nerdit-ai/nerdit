@@ -763,6 +763,29 @@ async def test_terminal_closes_stop_the_loop_and_name_their_reason(
         await harness.manager.stop()
 
 
+async def test_a_malformed_relay_error_code_never_reaches_status_or_the_feed(
+    identity: NodeIdentity,
+) -> None:
+    """F15: ``/events`` is readable by every principal, so the code is clamped."""
+    async with link_harness(
+        identity,
+        scenarios=[
+            Scenario(
+                inject=[{"type": "error", "code": "X" * 200, "message": "refused"}],
+                close_with=(CLOSE_REVOKED, "refused"),
+            )
+        ],
+    ) as harness:
+        await harness.manager.start()
+        await harness.wait_state("terminal")
+        assert harness.status().last_error_code == "unrecognized"
+        assert harness.events.events[-1].data == {
+            "close_code": CLOSE_REVOKED,
+            "error_code": "unrecognized",
+        }
+        await harness.manager.stop()
+
+
 async def test_a_plain_4401_without_an_error_frame_still_retries_bounded(
     identity: NodeIdentity,
 ) -> None:

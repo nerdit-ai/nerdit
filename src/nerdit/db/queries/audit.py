@@ -27,13 +27,16 @@ class AuditQueries(QueriesBase):
         status_code: int | None = None,
         request_id: str | None = None,
         idempotency_key: str | None = None,
+        actor_id: str | None = None,
+        actor_role: str | None = None,
     ) -> None:
         """Append an immutable audit row. Secret values must already be redacted."""
         await self._db.conn.execute(
             """INSERT INTO audit_log
                (principal_id, principal_role, action, target_type, target_id,
-                params_redacted, result, status_code, request_id, idempotency_key)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                params_redacted, result, status_code, request_id, idempotency_key,
+                actor_id, actor_role)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 principal_id,
                 principal_role,
@@ -45,6 +48,8 @@ class AuditQueries(QueriesBase):
                 status_code,
                 request_id,
                 idempotency_key,
+                actor_id,
+                actor_role,
             ),
         )
         await self._db.conn.commit()
@@ -192,6 +197,8 @@ class AuditQueries(QueriesBase):
             ts=r["ts"],
             principal_id=r["principal_id"],
             principal_role=r["principal_role"],
+            actor_id=r["actor_id"],
+            actor_role=r["actor_role"],
             action=r["action"],
             target_type=r["target_type"],
             target_id=r["target_id"],

@@ -14,10 +14,14 @@ from nerdit.config.project import (
     DbBindingConfig,
     DeployConfig,
     HookConfig,
+    LimitsConfig,
     ProjectConfig,
+    ScheduleConfig,
     parse_ai_bindings,
     parse_db_bindings,
     parse_hooks,
+    parse_memory_bytes,
+    parse_schedules,
 )
 from nerdit.daemon.auth import current_principal, require_service_scope
 from nerdit.daemon.errors import NerditError
@@ -25,6 +29,8 @@ from nerdit.db.enums import TERMINAL_STATUSES
 from nerdit.db.models import Job, JobKind, TokenRole
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from starlette.requests import Request
 
 # The [ai.*] shape hint returned with every ``deploy.invalid_ai`` envelope.
@@ -104,6 +110,33 @@ def validate_deploy_fields(
         ) from exc
 
 
+def check_limit_ceilings(
+    request: Request, deploy_cfg: DeployConfig, stored: Mapping[str, Any]
+) -> None:
+    """Refuse a memory or CPU limit this write changes to above the node ceiling.
+
+    A value equal to the ``stored`` row's passes: carried forward above a
+    lowered ceiling, it is clamped at launch rather than failing every redeploy
+    and config write. The boot settings are read only for a changed value.
+
+    Raises:
+        NerditError: 422 ``deploy.limit_too_large``.
+    """
+    for key, size in (("memory_limit", parse_memory_bytes), ("cpu_limit", float)):
+        value = getattr(deploy_cfg, key)
+        if value is None or value == stored.get(key):
+            continue
+        ceiling = getattr(request.app.state.settings.containers, f"max_{key}")
+        if ceiling is not None and size(value) > size(ceiling):
+            raise NerditError(
+                422,
+                "deploy.limit_too_large",
+                f"{key} {value} is above the node ceiling {ceiling}.",
+                hint=f"Set {key} to at most {ceiling}, or ask the operator "
+                f"to raise [containers].max_{key}.",
+            )
+
+
 def validate_ai_section(
     ai_section: dict, *, source: str | None = None
 ) -> dict[str, AiBindingConfig]:
@@ -181,6 +214,30 @@ def validate_db_section(
     return bindings
 
 
+def refuse_caller_database_id(db_section: object, stored: object = None) -> None:
+    """Refuse a caller-written `database_id`: only the authorization gate pins a row.
+
+    A table may echo its *stored* binding's pin unchanged (a read-modify-write
+    of `GET /config/apps/{app}`); the caller strips it, so the gate decides.
+
+    Raises:
+        NerditError: 422 `deploy.invalid_db` naming the binding.
+    """
+    if not isinstance(db_section, dict):
+        return
+    pins = stored if isinstance(stored, dict) else {}
+    for name, table in db_section.items():
+        prior = pins.get(name)
+        pin = prior.get("database_id") if isinstance(prior, dict) else None
+        if isinstance(table, dict) and table.get("database_id", pin) != pin:
+            raise NerditError(
+                422,
+                "deploy.invalid_db",
+                f"[db.{name}] sets 'database_id', which the daemon writes itself.",
+                hint="Remove 'database_id'; name the database with 'database' only.",
+            )
+
+
 # The [hooks.*] shape hint returned with every ``deploy.invalid_hooks`` envelope.
 HOOKS_SHAPE_HINT = (
     "Each [hooks.<name>] table needs sender = 'stripe' | 'github' | 'slack' | 'hmac' | 'none' "
@@ -197,6 +254,46 @@ def validate_hooks_section(section: object, *, source: str | None = None) -> dic
         where = f" in {source}" if source else ""
         raise NerditError(
             422, "deploy.invalid_hooks", f"Invalid [hooks.*]{where}: {exc}", hint=HOOKS_SHAPE_HINT
+        ) from exc
+
+
+# The [schedules.*] shape hint returned with every ``deploy.invalid_schedules`` envelope.
+SCHEDULES_SHAPE_HINT = (
+    "Each [schedules.<name>] table needs cron = '<5 fields>' (digits, '*', ',', '-', '/'; "
+    "at most every 5 minutes) and path = '/<app path>'; timezone = '<IANA name>' "
+    "(default 'UTC') and timeout_s = 5..900 (default 300) are optional."
+)
+
+
+def validate_schedules_section(
+    section: object, *, source: str | None = None
+) -> dict[str, ScheduleConfig]:
+    """Validate `[schedules.*]` tables; the message never carries a value (inputs are hidden)."""
+    try:
+        return parse_schedules(section)
+    except (ValueError, ValidationError) as exc:
+        where = f" in {source}" if source else ""
+        raise NerditError(
+            422,
+            "deploy.invalid_schedules",
+            f"Invalid [schedules.*]{where}: {exc}",
+            hint=SCHEDULES_SHAPE_HINT,
+        ) from exc
+
+
+def validate_limits_section(section: object, *, source: str | None = None) -> LimitsConfig:
+    """Validate the `[limits]` table into a `LimitsConfig` (422 `deploy.invalid_limits`)."""
+    where = f" in {source}" if source else ""
+    try:
+        if not isinstance(section, dict):
+            raise ValueError("[limits] must be a table.")
+        return LimitsConfig(**section)
+    except (ValueError, ValidationError) as exc:
+        raise NerditError(
+            422,
+            "deploy.invalid_limits",
+            f"Invalid [limits]{where}: {exc}",
+            hint="[limits] takes ai_tokens_month = <integer > 0> (tokens per UTC month).",
         ) from exc
 
 
@@ -264,6 +361,14 @@ async def require_provisioned_databases(  # noqa: ANN001
     every redeploy whose `nerdit.toml` still names it — while a toml-silent
     redeploy carried the same binding forward untouched, which made the refusal
     inconsistent as well as wrong.
+
+    Each binding leaves pinned (`database_id`) to the row it was authorized
+    against, so launch refuses a database recreated under the same name (F58).
+    The comparison ignores the pin, and a carried-forward binding keeps its
+    prior pin even when stale, or none for a pre-pin binding: re-pinning it to
+    whatever row holds the name now would launder a recreate through any
+    incidental write (an admin's `deploy` PUT, a GitWatch redeploy). Only
+    removing the binding and adding it again pins the new row.
     """
     prior = previous or {}
     for binding_name, binding in db_bindings.items():
@@ -282,12 +387,17 @@ async def require_provisioned_databases(  # noqa: ANN001
                 f"database workload is serving it.",
                 hint="run 'nerdit db create <backend>' first",
             )
-        if binding.model_dump(exclude_none=True) == prior.get(binding_name):
+        stored = prior.get(binding_name)
+        prior_spec = dict(stored) if isinstance(stored, dict) else {}
+        prior_id = prior_spec.pop("database_id", None)
+        if binding.model_dump(exclude_none=True, exclude={"database_id"}) == prior_spec:
+            binding.database_id = prior_id
             continue  # carried forward unchanged — not an authoring act
         # (D-P40-7) A database row carries no project, so this stays label-only in
         # effect; passing the row's own field keeps every row-in-hand site uniform.
         require_service_scope(request, database, project=row.project)
         _require_bindable_database(request, binding_name, database, row)
+        binding.database_id = row.id
 
 
 async def validate_app_config(
@@ -296,7 +406,7 @@ async def validate_app_config(
     request: Request,
     *,
     previous_db: dict | None = None,
-) -> tuple[DeployConfig, dict[str, AiBindingConfig] | None]:
+) -> tuple[DeployConfig, dict[str, AiBindingConfig] | None, dict[str, DbBindingConfig] | None]:
     """Validate an app's effective config document end to end.
 
     `effective_doc` is `{"deploy": {...}, "ai": {...}?}` with the deploy
@@ -306,8 +416,9 @@ async def validate_app_config(
     `request` carries the principal the `[db.*]` gate authorizes against, and
     `previous_db` the app's persisted `config['db']` so a carried-forward
     binding is not re-authorized as though the caller had just written it.
-    Returns the validated deploy config and bindings (`None` when no `ai`
-    section is present).
+    Returns the validated deploy config, `[ai.*]` bindings and `[db.*]`
+    bindings (`None` when the section is absent); the `[db.*]` models carry
+    their `database_id` pin, so the caller persists their dumps.
     """
     deploy = effective_doc.get("deploy") or {}
     deploy_cfg = validate_deploy_fields(
@@ -335,8 +446,9 @@ async def validate_app_config(
     # path. The deploy path calls require_provisioned_databases directly in
     # _finalize_deploy (validate_app_config is not on the deploy route).
     db_section = effective_doc.get("db")
+    db_bindings: dict[str, DbBindingConfig] | None = None
     if db_section is not None:
         db_bindings = validate_db_section(db_section)
         if db_bindings:
             await require_provisioned_databases(queries, db_bindings, request, previous=previous_db)
-    return deploy_cfg, bindings
+    return deploy_cfg, bindings, db_bindings

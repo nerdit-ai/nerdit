@@ -524,7 +524,7 @@ def test_only_services_can_be_shared(kind: JobKind) -> None:
 @pytest.mark.parametrize(
     ("link", "manager", "expected_hint"),
     [
-        (_link(node_id=None, slug=None, domain=None), "default", "nerdit link <code>"),
+        (_link(node_id=None, slug=None, domain=None), "default", "nerdit link --code"),
         (_link(domain=None), "default", "nerdit link refresh"),
         (_link(enabled=False), None, "config set link enabled=true"),
         (_link(), None, "restart the daemon"),

@@ -26,6 +26,7 @@ from nerdit.core.remediation_settle import (
     settle_remediation_code,
 )
 from nerdit.core.remediation_settle import forensics_fresh as _forensics_fresh
+from nerdit.core.runtime.protocol import CLEAN_BUILD_CONFIG
 from nerdit.db.models import ErrorClass, Job, JobKind, JobStatus
 
 # The settle-time subset lives in `core` (`deploy_state` is
@@ -402,6 +403,47 @@ def _crash_loop_rules(
     )
 
 
+def _platform_build_detail(job: Job, last_deploy: dict | None) -> str:
+    """Detail for a build refused on a HOST fault (Rule 3e), by setter.
+
+    Extracted only for the complexity gate.
+    """
+    # The non-toolchain setter (F40): a non-admin build refused because its
+    # credential-free docker config could not be prepared.
+    ld_msg = last_deploy.get("error_message") if last_deploy else None
+    if any(isinstance(m, str) and CLEAN_BUILD_CONFIG in m for m in (job.error_message, ld_msg)):
+        return (
+            "The image build was refused on a HOST fault, not in your source: "
+            "the daemon could not prepare <data_dir>/build-docker-config, the "
+            "credential-free docker config a non-admin build runs with. Make "
+            "sure it is a directory, not a symlink, that the daemon account can "
+            "write; the daemon log names the error. The failed build cannot "
+            "resume — submit the deploy again once that is fixed."
+        )
+    # COUPLING: `ErrorClass.platform_error` is generic ("a HOST fault"), and
+    # this detail covers its two toolchain setters — the `runtime/docker.py`
+    # `build_image` early guard (no docker CLI on the daemon's PATH) and its
+    # buildx branch (no BuildKit builder). A further, non-toolchain platform
+    # fault must BRANCH above rather than widen this string again.
+    #
+    # (Codex 3804646875) The resubmit sentence is load-bearing, not polish:
+    # `core/app_build.py`'s `BuildPlatformError` branch settles the generation
+    # terminally and its enclosing `finally` drops the build context on either
+    # outcome, so nothing re-enters the builder once the host is repaired.
+    # Without it, an operator who follows these steps to the letter leaves the
+    # service failed forever while this very detail keeps describing the fault
+    # in the present tense.
+    return (
+        "The image build failed on a HOST fault, not in your source: this "
+        "daemon's build toolchain is unavailable — no BuildKit builder "
+        "(docker buildx), or no docker CLI on the daemon's PATH. Install "
+        "the buildx CLI plugin system-wide, or set DOCKER_CONFIG / PATH in "
+        "the daemon's service unit, then confirm with `nerdit doctor` "
+        "(docker row). The failed build cannot resume — submit the deploy "
+        "again once that row is clean."
+    )
+
+
 def derive_remediation(  # noqa: PLR0913 - one parameter per LOCKED input class
     job: Job,
     cfg: dict,
@@ -494,30 +536,9 @@ def derive_remediation(  # noqa: PLR0913 - one parameter per LOCKED input class
             if previous_serving
             else ""
         )
-        # COUPLING: `ErrorClass.platform_error` is generic ("a HOST fault"),
-        # and this detail now covers BOTH of its setters — the
-        # `runtime/docker.py` `build_image` early guard (no docker CLI on
-        # the daemon's PATH) and its buildx branch (no BuildKit builder). Both
-        # are build-TOOLCHAIN faults, which is why one message can serve them.
-        # A third, non-toolchain platform fault must BRANCH here rather than
-        # widen this string again.
-        #
-        # (Codex 3804646875) The resubmit sentence is load-bearing, not polish:
-        # `core/app_build.py`'s `BuildPlatformError` branch settles the
-        # generation terminally and its enclosing `finally` drops the build
-        # context on either outcome, so nothing re-enters the builder once the
-        # host is repaired. Without it, an operator who follows these steps to
-        # the letter leaves the service failed forever while this very detail
-        # keeps describing the fault in the present tense.
         return (
             RemediationCode.platform_build_unavailable,
-            "The image build failed on a HOST fault, not in your source: this "
-            "daemon's build toolchain is unavailable — no BuildKit builder "
-            "(docker buildx), or no docker CLI on the daemon's PATH. Install "
-            "the buildx CLI plugin system-wide, or set DOCKER_CONFIG / PATH in "
-            "the daemon's service unit, then confirm with `nerdit doctor` "
-            "(docker row). The failed build cannot resume — submit the deploy "
-            f"again once that row is clean.{roll}",
+            _platform_build_detail(job, last_deploy) + roll,
         )
 
     # Rule 4 — a redeploy build failure with a rollback target still serving.

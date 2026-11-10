@@ -2,12 +2,15 @@
 
 Keep the raw TOML dict: settings models are lossy. Validate touched sections,
 write and fsync a sibling temporary file, then replace the target. Redact views
-and diffs; reject auth_token writes in favor of the token API.
+and diffs; reject auth_token writes in favor of the token API, and documents the
+next boot would refuse as exposed without a token.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
+import secrets
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,12 +33,14 @@ from nerdit.config.settings import (
     McpSettings,
     ModelsSettings,
     MonitorSettings,
+    NerditSettings,
     NotificationsSettings,
     PostHogSettings,
     ProxySettings,
     RetentionSettings,
     SecuritySettings,
     ServicesSettings,
+    exposed_without_token,
 )
 from nerdit.db.models import ConfigDiagnostic, ConfigDiffEntry
 from nerdit.utils.fs import atomic_write
@@ -113,7 +118,8 @@ _RESTART_KEYS: dict[str, frozenset[str]] = {
     # ``/capabilities``), and ``upload_dir`` is additionally folded into
     # ``containers.allowed_mount_roots`` once in the lifespan; ``pid_file`` is
     # where the running daemon's pid was written, so moving it only takes
-    # effect for the next start. All boot-frozen, like the four above.
+    # effect for the next start. ``max_concurrent_ingress`` sizes the ingress
+    # semaphore once, on first use. All boot-frozen, like the four above.
     "daemon": frozenset(
         {
             "host",
@@ -122,7 +128,9 @@ _RESTART_KEYS: dict[str, frozenset[str]] = {
             "instance_id",
             "upload_dir",
             "max_upload_bytes",
+            "max_concurrent_ingress",
             "pid_file",
+            "allow_unauthenticated_exposure",
         }
     ),
     # ``[containers]`` is captured once at boot in two places — ``DockerRuntime``
@@ -136,6 +144,9 @@ _RESTART_KEYS: dict[str, frozenset[str]] = {
             "default_image",
             "default_memory_limit",
             "default_cpu_limit",
+            "max_memory_limit",
+            "max_cpu_limit",
+            "rocm_seccomp_profile",
             "allowed_mount_roots",
             "denied_mount_paths",
             "drop_all_caps",
@@ -153,6 +164,7 @@ _RESTART_KEYS: dict[str, frozenset[str]] = {
         {
             "service_port_range",
             "max_concurrent_builds",
+            "build_timeout_s",
             "loop_interval",
             "run_timeout_max_s",
             "release_timeout_s",
@@ -214,6 +226,8 @@ _RESTART_KEYS: dict[str, frozenset[str]] = {
             # self-spawned Caddy only picks the subjects up at launch — live,
             # no-restart TLS sync is deliberately deferred.
             "extra_hostnames",
+            # Read off the startup settings by the domains route.
+            "submitter_domain_suffixes",
             # The whole ``[proxy.acme]`` block is one key here. The
             # diff engine compares the nested dict as a unit, so a change to any
             # sub-key reads ``requires_restart=True`` — which is the truth:
@@ -238,6 +252,7 @@ _RESTART_KEYS: dict[str, frozenset[str]] = {
             "vllm_image",
             "vllm_shm_size",
             "vllm_extra_args",
+            "direct_bridge_access",
         }
     ),
     # Every ``[git]`` field follows the ``[proxy]``/``[models]`` classification:
@@ -308,6 +323,9 @@ _RESTART_KEYS: dict[str, frozenset[str]] = {
             # app-stream resolver captures it when the tunnel manager is built —
             # so writing it is honestly restart-required (S2).
             "nodes_base_domain",
+            # (F12) Copied onto `Queries.link_caps` once at boot.
+            "max_gpus",
+            "max_concurrent_jobs",
         }
     ),
     # The license path is restart-keyed; API installs refresh its contents.
@@ -320,6 +338,7 @@ _RESTART_KEYS: dict[str, frozenset[str]] = {
     "retention": frozenset(
         {
             "job_log_days",
+            "job_log_max_lines",
             "audit_days",
             "audit_archive_dir",
             "sweep_interval_seconds",
@@ -344,10 +363,20 @@ _RESTART_KEYS: dict[str, frozenset[str]] = {
     # and the ServiceController captures the section at construction, so every
     # key is restart-required. Whole-section frozenset, the ``[git]`` precedent.
     "ai_gateway": frozenset(
-        {"enabled", "port", "upstream_timeout_s", "stream_timeout_s", "max_body_bytes"}
+        {
+            "enabled",
+            "port",
+            "upstream_timeout_s",
+            "stream_timeout_s",
+            "max_body_bytes",
+            "max_in_flight",
+            "max_in_flight_per_service",
+            "default_tokens_month",
+            "allowed_provider_hosts",
+        }
     ),
     # ``[client]`` is deliberately absent and must stay absent: its only
-    # consumer is ``get_client_config()``, re-read on every CLI invocation, so
+    # consumer is ``get_client_settings()``, re-read on every CLI invocation, so
     # ``requires_restart: false`` is already the truthful answer.
 }
 
@@ -432,6 +461,36 @@ def _both_tables(stored: dict[str, Any], key: str, value: Any) -> bool:
     return isinstance(value, dict) and isinstance(stored.get(key), dict)
 
 
+def _refuse_unauthenticated_exposure(raw: dict[str, Any]) -> None:
+    """Refuse a document whose next boot would refuse to start (no token, exposed).
+
+    Without this an admin call could stage `host = "0.0.0.0"` or the apex on a
+    token-less node and take it, and the API that could undo it, offline at the
+    next restart.
+    """
+    doc: dict[str, Any] = {k: raw[k] for k in ("daemon", "proxy") if k in raw}
+    # data_dir places the default admin socket, whose length the model checks;
+    # without it a long HOME would fail validation here and skip the guard.
+    if "data_dir" in raw.get("nerdit", {}):
+        doc["data_dir"] = raw["nerdit"]["data_dir"]
+    try:
+        settings = NerditSettings(**doc)
+    except ValidationError:
+        return  # a section broken on disk is the boot's to report
+    if exposed_without_token(settings) and not settings.daemon.allow_unauthenticated_exposure:
+        raise ConfigError(
+            409,
+            "config.unauthenticated_exposure",
+            "This change leaves a daemon without [daemon].auth_token reachable from "
+            "the network, so it would refuse to start at its next restart.",
+            hint=(
+                "Mint a token first (nerdit init --auth-token-only, then restart), keep "
+                "[daemon].host on loopback and [proxy].dashboard_apex off, or first set "
+                "[daemon].allow_unauthenticated_exposure = true to accept the risk."
+            ),
+        )
+
+
 def _diagnostics(exc: ValidationError) -> list[ConfigDiagnostic]:
     """Project a Pydantic `ValidationError` onto the structured diagnostics list."""
     return [
@@ -449,6 +508,9 @@ class ConfigStore:
 
     def __init__(self, config_path: Path) -> None:
         self._path = Path(config_path)
+        # Per-process (= per-boot) ETag key: a bare hash of the raw TOML let any
+        # reader test candidate `auth_token` values offline (D-F51).
+        self._etag_key = secrets.token_bytes(32)
 
     # -- introspection ---------------------------------------------------------
 
@@ -482,9 +544,13 @@ class ConfigStore:
         """Deterministically serialize a config dict to TOML bytes."""
         return tomli_w.dumps(raw).encode("utf-8")
 
+    def _etag(self, payload: bytes) -> str:
+        """Keyed SHA-256 of serialized TOML; every ETag this store returns comes from here."""
+        return hmac.new(self._etag_key, payload, hashlib.sha256).hexdigest()
+
     def current_etag(self) -> str:
         """Hash canonical parsed TOML so formatting changes do not affect concurrency checks."""
-        return hashlib.sha256(self._serialize(self.load_raw())).hexdigest()
+        return self._etag(self._serialize(self.load_raw()))
 
     # -- effective values ------------------------------------------------------
 
@@ -500,9 +566,14 @@ class ConfigStore:
             stored = {}
         return model(**stored).model_dump()
 
-    def view_section(self, section: str) -> dict[str, Any]:
-        """Return a section's effective values with secrets redacted."""
-        return redact_section(self.effective_section(section))
+    def view_section(self, section: str, *, admin: bool = True) -> dict[str, Any]:
+        """Return a section's effective values with secrets redacted.
+
+        Args:
+            admin: False omits paths and admin addresses and reduces URLs to
+                their origin, matching what /capabilities shows non-admins.
+        """
+        return redact_section(self.effective_section(section), admin=admin)
 
     # -- staging / writing -----------------------------------------------------
 
@@ -513,11 +584,12 @@ class ConfigStore:
 
         Args:
             base_raw: Snapshot to stage against; defaults to the current file.
-                Multi-section apply passes its accumulated snapshot here.
+                Multi-section apply passes its accumulated snapshot here and
+                checks the exposure guard on its final document instead.
 
         Raises:
-            ConfigError: Unknown section, forbidden auth_token write or invalid fields
-                with structured diagnostics.
+            ConfigError: Unknown section, forbidden auth_token write, invalid fields
+                with structured diagnostics, or a token-less exposure (409).
         """
         model = self._require_section(section)
 
@@ -642,6 +714,8 @@ class ConfigStore:
         new_raw[section] = merged
 
         restart_keys = sorted(entry.key for entry in diff if entry.requires_restart)
+        if base_raw is None and section in ("daemon", "proxy"):
+            _refuse_unauthenticated_exposure(new_raw)
 
         return StagedConfig(
             section=section,
@@ -656,7 +730,8 @@ class ConfigStore:
 
         Aggregate all invalid-section diagnostics under section-qualified locations
         into one 422; use unknown_section when only unknown sections fail. Forbidden
-        auth_token writes fail immediately with 403. Validation is all-or-nothing.
+        auth_token writes fail immediately with 403, and a final document that
+        leaves a token-less daemon exposed with 409. Validation is all-or-nothing.
         """
         base_raw = self.load_raw()
         current = dict(base_raw)
@@ -694,6 +769,8 @@ class ConfigStore:
                 hint="Diagnostics cover every invalid section; nothing was applied.",
                 diagnostics=diagnostics,
             )
+        if {"daemon", "proxy"} & set(sections):
+            _refuse_unauthenticated_exposure(current)
         changed = self._serialize(current) != self._serialize(base_raw)
         restart_keys = sorted(set(restart_keys))
         return StagedApply(
@@ -758,7 +835,7 @@ class ConfigStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         payload = self._serialize(staged.new_raw)
         if payload == self._serialize(self.load_raw()):
-            return hashlib.sha256(payload).hexdigest()
+            return self._etag(payload)
         # 0600: the config file holds ``auth_token`` in plain text.
         atomic_write(self._path, payload)
-        return hashlib.sha256(payload).hexdigest()
+        return self._etag(payload)

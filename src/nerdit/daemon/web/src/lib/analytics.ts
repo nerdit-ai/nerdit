@@ -40,6 +40,11 @@ export function initAnalytics(
     capture_pageview: false, // manual $pageview on router navigation (see below)
     capture_pageleave: true,
     disable_session_recording: true,
+    // Load no remote config, flags or extension scripts: third-party code would
+    // run beside the stored bearer, and the daemon CSP only allows `connect-src`
+    // to this host (`script-src 'self'`).
+    advanced_disable_flags: true,
+    disable_external_dependency_loading: true,
     // Plain-HTTP dashboards (http://<host>:9321) are not secure contexts; keep
     // persistence working there too.
     persistence: "localStorage+cookie"

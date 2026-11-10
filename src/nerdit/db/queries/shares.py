@@ -13,7 +13,7 @@ import sqlite3
 from nerdit.core.link.hosted import PUBLIC_ADDRESS_DOMAIN, hosted_host, hosted_label_fits
 from nerdit.db.rows import ActiveServicePublicAddress, ServicePublicAddress, ServiceShare
 
-from ._base import QueriesBase, _serialized
+from ._base import ROUTABLE_JOB_SQL, QueriesBase, _serialized
 
 
 class HostedOnlyConflictError(Exception):
@@ -168,7 +168,10 @@ class ShareQueries(QueriesBase):
         legacy_host: str | None,
         nodes_domain: str | None,
     ) -> tuple[str, int, str, bool] | None:
-        """Validate a single committed incarnation, audience, endpoint and authority.
+        """Validate a single committed, serving incarnation, audience, endpoint and authority.
+
+        A job in crash backoff is refused (`ROUTABLE_JOB_SQL`): its loopback port
+        is free for any local process to bind.
 
         Returns:
             The job id, live port, admitted audience and the job's persisted
@@ -184,7 +187,7 @@ class ShareQueries(QueriesBase):
             "LEFT JOIN service_public_addresses a ON a.job_id = j.id "
             "AND a.project_id = j.project_id AND a.service_name = j.service_name AND a.node_id = ? "
             "WHERE j.service_name = ? AND j.kind = 'service' "
-            "AND COALESCE(j.desired_state, 'running') = 'running'",
+            f"AND COALESCE(j.desired_state, 'running') = 'running' AND {ROUTABLE_JOB_SQL}",
             (node_id, service_name),
         )
         row = await cursor.fetchone()

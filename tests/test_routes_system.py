@@ -243,6 +243,12 @@ def test_capabilities_admin_has_paths_and_admin_addr():
     # (P40d) Constant true: the apply route does not exist before P40d.
     assert body["features"]["project_apply"] is True
     assert body["features"]["app_authorization_v1"] is True
+    # Constant true: the schedule routes are a plain 404 on an older daemon.
+    assert body["features"]["schedules_v1"] is True
+    # Constant true: the monthly AI token limit routes are a plain 404 before it.
+    assert body["features"]["ai_budget_v1"] is True
+    # Constant true: the agent guide routes are a plain 404 before it.
+    assert body["features"]["guides_v1"] is True
     # (Lot 5) Constant true: an older daemon 422s `hosted_only` on PUT share.
     assert body["features"]["hosted_only_shares"] is True
     # Constant true: `project` / `service` on a deploy body 422 before this build.
@@ -442,6 +448,7 @@ def _make_real_key_file() -> Path:
     """
     path = Path(tempfile.mkdtemp(prefix="nerdit-doctor-key-")) / "secrets.key"
     path.write_text("ab" * 32 + "\n", encoding="utf-8")
+    path.chmod(0o600)  # a looser key is a `warn` row
     return path
 
 
@@ -607,6 +614,57 @@ def test_doctor_data_dir_perms_ok_when_private(tmp_path):
     settings = _doctor_settings(str(tmp_path))
     body = _doctor_app(settings=settings).get("/api/doctor", headers=_ADMIN).json()
     assert _check(body, "data_dir_perms")["status"] == "ok"
+
+
+def test_doctor_data_dir_perms_warns_on_a_loose_upload_dir(tmp_path):
+    """F32: the build contexts live in upload_dir, so it is probed too."""
+    data_dir, upload_dir = tmp_path / "data", tmp_path / "uploads"
+    data_dir.mkdir(mode=0o700)
+    upload_dir.mkdir()
+    upload_dir.chmod(0o755)
+    settings = _doctor_settings(str(data_dir))
+    settings.daemon = SimpleNamespace(upload_dir=str(upload_dir))
+    check = _check(
+        _doctor_app(settings=settings).get("/api/doctor", headers=_ADMIN).json(), "data_dir_perms"
+    )
+    assert check["status"] == "warn"
+    assert check["detail"] == "upload_dir is group/world-accessible (mode 0755)"
+    upload_dir.chmod(0o700)
+    check = _check(
+        _doctor_app(settings=settings).get("/api/doctor", headers=_ADMIN).json(), "data_dir_perms"
+    )
+    assert check["status"] == "ok"
+    assert check["detail"] == "data_dir is private (mode 0700); upload_dir is private (mode 0700)"
+
+
+def test_doctor_link_key_perms_warns_while_the_repair_marker_exists(tmp_path):
+    """F18: a node.key found readable by others keeps asking for a re-link."""
+    link_dir = tmp_path / "link"
+    link_dir.mkdir()
+    (link_dir / "node.key.perms-repaired").touch()
+    settings = _doctor_settings(str(tmp_path))
+    body = _doctor_app(settings=settings).get("/api/doctor", headers=_ADMIN).json()
+    check = _check(body, "link_key_perms")
+    assert check["status"] == "warn"
+    assert "nerdit unlink && nerdit link" in check["detail"]
+    assert str(tmp_path) not in check["detail"]
+
+
+def test_doctor_link_key_perms_ok_without_a_marker(tmp_path):
+    settings = _doctor_settings(str(tmp_path))
+    body = _doctor_app(settings=settings).get("/api/doctor", headers=_ADMIN).json()
+    assert _check(body, "link_key_perms")["status"] == "ok"
+
+
+def test_doctor_link_key_perms_reads_the_key_a_claim_enrolled(tmp_path):
+    """A claim after re-staging `[link].key_file` enrolls a key the boot path is not."""
+    staged = tmp_path / "staged" / "node.key"
+    staged.parent.mkdir()
+    (staged.parent / "node.key.perms-repaired").touch()
+    settings = _doctor_settings(str(tmp_path))
+    client = _doctor_app(settings=settings, link_enrolled_key_file=str(staged))
+    body = client.get("/api/doctor", headers=_ADMIN).json()
+    assert _check(body, "link_key_perms")["status"] == "warn"
 
 
 # --- GET /doctor: the acme_http_port row (P26 WP2 / S-W2-8) -------------------
@@ -878,11 +936,12 @@ def test_doctor_acme_details_carry_no_filesystem_path(monkeypatch, error):
 
 
 def _materialize_key_shape(key_path: Path, shape: str) -> None:
-    """Create *shape* at *key_path* — the six things a key path can actually be."""
+    """Create *shape* at *key_path* — the things a key path can actually be."""
     if shape == "absent":
         return
-    if shape == "regular":
+    if shape in ("regular", "loose"):
         key_path.write_text("ab" * 32 + "\n", encoding="utf-8")
+        key_path.chmod(0o644 if shape == "loose" else 0o600)
     elif shape == "dir":
         key_path.mkdir()
     elif shape == "dangling":
@@ -1019,12 +1078,45 @@ def test_doctor_secrets_key_non_regular_path_with_ciphertexts_says_both():
 
 
 @_POSIX_ONLY
-def test_doctor_secrets_key_symlink_to_a_real_key_is_ok():
-    """A key file reached through a symlink is an ordinary deployment, not a fault."""
+def test_doctor_secrets_key_symlink_to_a_real_key_fails():
+    """F57: the key reader refuses a symlinked key file (`O_NOFOLLOW`), so
+    doctor must not call one `ok` while every secret operation fails."""
     row, calls, body = _secrets_key_row(shape="symlink_to_file", ciphertexts=True)
-    assert row["status"] == "ok"
+    assert row["status"] == "fail"
+    assert "not a regular file" in row["detail"]
+    assert calls["self_check_called"] is False
+    assert body["status"] == "fail"
+
+
+def test_doctor_secrets_key_warns_on_a_loose_or_foreign_owned_key(monkeypatch):
+    """F57: mode bits and owner of a usable key; fail still beats warn."""
+    row, calls, _ = _secrets_key_row(shape="loose", ciphertexts=True)
+    assert row["status"] == "warn"
+    assert "group- or world-readable (mode 0644)" in row["detail"]
     assert calls["self_check_called"] is True
-    assert body["status"] != "fail"
+    # A broken key still fails: fail beats warn.
+    assert _secrets_key_row(shape="loose", ciphertexts=True, round_trip=False)[0]["status"] == (
+        "fail"
+    )
+    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+    row, _, _ = _secrets_key_row(shape="regular", ciphertexts=True)
+    assert row["status"] == "warn"
+    assert row["detail"] == "secrets key file is owned by another user"
+
+
+def test_doctor_secrets_key_keeps_warning_on_a_real_loose_key_and_writes_nothing(tmp_path):
+    """F57 with a real SecretManager: the probe reports a loose key, never tightens it."""
+    from nerdit.core.secrets import SecretManager
+
+    manager = SecretManager(tmp_path / "secrets")
+    manager.set("demo", {"A": "1"})
+    manager.key_path.chmod(0o644)
+    client = _doctor_app(secret_manager=manager)
+    for _ in range(2):
+        row = _check(client.get("/api/doctor", headers=_ADMIN).json(), "secrets_key")
+        assert row["status"] == "warn"
+        assert "mode 0644" in row["detail"]
+    assert manager.key_path.stat().st_mode & 0o777 == 0o644
 
 
 def test_key_path_shape_separates_absent_from_present_but_unusable(tmp_path):
@@ -1043,6 +1135,9 @@ def test_key_path_shape_separates_absent_from_present_but_unusable(tmp_path):
         # The trap this classification exists to remove: the entry IS there.
         assert dangling.exists() is False
         assert _key_path_shape(dangling) == "other"
+        linked = tmp_path / "linked"
+        linked.symlink_to(regular)
+        assert _key_path_shape(linked) == "other"  # the reader refuses it
 
     directory = tmp_path / "dir"
     directory.mkdir()
@@ -1059,6 +1154,7 @@ def test_doctor_secrets_key_details_carry_no_filesystem_path(tmp_path):
         _secrets_key_row(shape="absent", ciphertexts=True)[0],
         _secrets_key_row(shape="regular", ciphertexts=True)[0],
         _secrets_key_row(shape="regular", ciphertexts=True, round_trip=False)[0],
+        _secrets_key_row(shape="loose", ciphertexts=True)[0],
     ]
     if os.name != "nt":
         rows += [
@@ -1380,6 +1476,24 @@ def test_doctor_proxy_disabled_stays_skipped():
     proxy = _check(body, "proxy")
     assert proxy["status"] == "skipped"
     assert proxy["detail"] == "proxy disabled"
+
+
+def test_doctor_warns_when_the_caddy_admin_api_is_on_tcp():
+    """F49: TCP loopback is an explicit opt-in that doctor flags; the socket is ok."""
+    settings = _doctor_settings()
+
+    def proxy_admin(admin_addr: str | None, *, enabled: bool = True) -> dict:
+        settings.proxy = SimpleNamespace(mdns=False, enabled=enabled, admin_addr=admin_addr)
+        return _check(
+            _doctor_app(settings=settings).get("/api/doctor", headers=_ADMIN).json(), "proxy_admin"
+        )
+
+    tcp = proxy_admin("localhost:2019")
+    assert tcp["status"] == "warn"
+    assert "remove [proxy].admin_addr" in tcp["detail"]
+    assert "/" not in tcp["detail"] and "2019" not in tcp["detail"]  # no address leaks
+    assert proxy_admin("unix//home/me/.nerdit/caddy/admin.sock")["status"] == "ok"
+    assert proxy_admin("localhost:2019", enabled=False)["status"] == "skipped"
 
 
 def _mdns_settings(advertiser_reason=None):

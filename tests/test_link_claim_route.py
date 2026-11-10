@@ -11,6 +11,7 @@ ConfigStore files, mocked queries and MockTransport for the cloud hop.
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import tomllib
@@ -625,6 +626,51 @@ def test_claim_malformed_200_502(tmp_path: Path) -> None:
 
     assert response.status_code == 502
     assert response.json()["code"] == "link.cloud_protocol"
+    assert h.link_section() == {}
+
+
+def test_claim_oversized_cloud_answer_is_refused_unparsed(tmp_path: Path) -> None:
+    """F98: a valid identity padded past 1 MiB is never buffered or parsed."""
+    h = _build(tmp_path)
+    padded = {"node_id": NODE_ID, "node_slug": SLUG, "pad": "x" * (2 << 20)}
+    h.app.state.link_claim_transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json=padded)
+    )
+
+    response = h.client.post("/api/link/claim", json=_claim_body(), headers=_ADMIN)
+
+    assert response.status_code == 502
+    assert response.json()["code"] == "link.cloud_protocol"
+    assert "xxxx" not in response.text
+    assert CODE not in response.text
+    assert h.link_section() == {}
+
+
+def test_claim_refuses_a_compressed_cloud_answer_unread(tmp_path: Path) -> None:
+    """F98: httpx inflates a whole read, and stacked layers multiply the ratio.
+
+    Only identity is asked for, and any encoded reply is refused before its
+    body is read, so a few KB on the wire can never inflate past the cap.
+    """
+    h = _build(tmp_path)
+    identity = json.dumps({"node_id": NODE_ID, "node_slug": SLUG}).encode()
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("accept-encoding"))
+        return httpx.Response(
+            200,
+            content=gzip.compress(gzip.compress(identity)),
+            headers={"content-encoding": "gzip, gzip"},
+        )
+
+    h.app.state.link_claim_transport = httpx.MockTransport(handler)
+
+    response = h.client.post("/api/link/claim", json=_claim_body(), headers=_ADMIN)
+
+    assert response.status_code == 502, response.text
+    assert response.json()["code"] == "link.cloud_protocol"
+    assert seen == ["identity"]
     assert h.link_section() == {}
 
 

@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from nerdit.config.settings import AiGatewaySettings, ModelsSettings, ServicesSettings
-from nerdit.core.ai_gateway.keys import service_for_key
+from nerdit.core.ai_gateway.keys import key_grant, service_for_key
 from nerdit.core.app_build import _sensitive_env_values
 from nerdit.core.models.backend import sanitize_model_name
 from nerdit.core.models.binding import (
@@ -24,6 +24,7 @@ from nerdit.core.models.binding import (
     ResolvedBinding,
     inject_env,
     inject_env_key_names,
+    mint_gateway_key,
     resolve_binding,
     resolve_bindings,
 )
@@ -43,6 +44,10 @@ API_SPEC = {
 }
 OLLAMA_SPEC = {"provider": "ollama", "model": "llama3.1:8b"}
 MODEL_SERVICE_NAME = sanitize_model_name("llama3.1:8b")  # 'ollama-llama3-1-8b'
+GATEWAY_ON = AiGatewaySettings(enabled=True, port=9330)
+# Model readiness is the same whether the app reaches the model directly or
+# through the AI gateway (F37/F53).
+BOTH_POSTURES = pytest.mark.parametrize("gateway", [None, GATEWAY_ON], ids=["direct", "gateway"])
 
 
 def _model_row(
@@ -175,15 +180,69 @@ async def test_invalid_persisted_spec_is_not_ready(queries):
 # --- provider='ollama' -----------------------------------------------------------
 
 
-async def test_ollama_running_and_pulled_resolves_bridge_url(queries):
+@pytest.mark.parametrize(
+    "posture",
+    [
+        {},
+        {"gateway": AiGatewaySettings(enabled=False)},
+        {"gateway": GATEWAY_ON, "direct_models": True},
+    ],
+    ids=["no-gateway", "gateway-off", "direct-bridge-access"],
+)
+async def test_ollama_direct_posture_resolves_bridge_url(queries, posture):
     await _serve_model(queries, status=JobStatus.running, pulled=True)
     endpoint = await queries.get_service_endpoint(MODEL_SERVICE_NAME)
 
-    resolved = await resolve_binding("default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST)
+    resolved = await resolve_binding("default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST, **posture)
 
     assert resolved.base_url == f"http://{BRIDGE_HOST}:{endpoint.host_port}/v1"
     assert resolved.api_key == LOCAL_MODEL_API_KEY == "nerdit-local"
     assert resolved.model == "llama3.1:8b"
+
+
+async def test_ollama_with_gateway_on_resolves_the_gateway_url_keyless(queries):
+    """F37/F53: the app gets the gateway, never the model's (unpublished) port."""
+    await _serve_model(queries, status=JobStatus.running, pulled=True)
+
+    resolved = await resolve_binding(
+        "default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST, gateway=GATEWAY_ON
+    )
+
+    assert resolved == ResolvedBinding(f"http://{BRIDGE_HOST}:9330/v1", "", "llama3.1:8b")
+
+
+async def test_ollama_with_gateway_not_listening_is_not_ready(queries):
+    await _serve_model(queries, status=JobStatus.running, pulled=True)
+    with pytest.raises(BindingNotReady, match="failed to start"):
+        await resolve_binding(
+            "default",
+            OLLAMA_SPEC,
+            queries,
+            {},
+            BRIDGE_HOST,
+            gateway=GATEWAY_ON,
+            gateway_listening=False,
+        )
+
+
+async def test_mint_fills_only_bindings_served_through_the_gateway(queries):
+    direct = {"default": ResolvedBinding("http://172.17.0.1:9400/v1", "nerdit-local", "m")}
+    filled = await mint_gateway_key(direct, {"default": OLLAMA_SPEC}, queries, "app", rotate=True)
+    assert filled is direct  # a direct binding keeps its placeholder and mints nothing
+    assert await queries.list_ai_gateway_keys(include_revoked=True) == []
+
+
+async def test_mint_snapshots_the_served_refs_the_container_declares(queries):
+    served = {
+        "chat": ResolvedBinding("http://172.17.0.1:9330/v1", "", "llama3.1:8b"),
+        "fast": ResolvedBinding("http://172.17.0.1:9330/v1", "", "fast"),
+    }
+    specs = {"chat": OLLAMA_SPEC, "fast": GATEWAY_SPEC}
+    filled = await mint_gateway_key(served, specs, queries, "app", rotate=True)
+    key = filled["chat"].api_key
+    assert filled["fast"].api_key == key
+    # Only served (ollama) refs are granted; the alias resolves through routes.
+    assert await key_grant(queries, key) == ("app", {"llama3.1:8b": "chat"}, None)
 
 
 async def test_ollama_custom_named_model_resolves_by_ref(queries):
@@ -216,42 +275,47 @@ async def test_ollama_custom_named_model_resolves_by_ref(queries):
     assert resolved.model == "llama3.1:8b"
 
 
-async def test_ollama_model_missing_is_not_ready(queries):
+@BOTH_POSTURES
+async def test_ollama_model_missing_is_not_ready(queries, gateway):
     with pytest.raises(BindingNotReady) as exc:
-        await resolve_binding("default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST)
+        await resolve_binding("default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST, gateway=gateway)
     assert "nerdit serve llama3.1:8b" in str(exc.value)
 
 
+@BOTH_POSTURES
 @pytest.mark.parametrize("status", [JobStatus.building, JobStatus.stopped, JobStatus.restarting])
-async def test_ollama_non_running_states_are_not_ready(queries, status):
+async def test_ollama_non_running_states_are_not_ready(queries, status, gateway):
     await _serve_model(queries, status=status, pulled=True)
     with pytest.raises(BindingNotReady) as exc:
-        await resolve_binding("default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST)
+        await resolve_binding("default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST, gateway=gateway)
     assert "llama3.1:8b" in str(exc.value)
     assert status.value in str(exc.value)
 
 
-async def test_ollama_running_but_not_pulled_is_not_ready(queries):
+@BOTH_POSTURES
+async def test_ollama_running_but_not_pulled_is_not_ready(queries, gateway):
     # Strict readiness (Decision #5): a live server whose weights are still
     # downloading is NOT ready — the app waits for model_pulled.
     await _serve_model(queries, status=JobStatus.running, pulled=False)
     with pytest.raises(BindingNotReady) as exc:
-        await resolve_binding("default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST)
+        await resolve_binding("default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST, gateway=gateway)
     assert "still pulling" in str(exc.value)
 
 
-async def test_ollama_running_without_endpoint_is_not_ready(queries):
+@BOTH_POSTURES
+async def test_ollama_running_without_endpoint_is_not_ready(queries, gateway):
     await _serve_model(queries, status=JobStatus.running, pulled=True, endpoint=False)
-    with pytest.raises(BindingNotReady):
-        await resolve_binding("default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST)
+    with pytest.raises(BindingNotReady, match="no live endpoint"):
+        await resolve_binding("default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST, gateway=gateway)
 
 
-async def test_non_model_row_with_matching_name_is_not_ready(queries):
+@BOTH_POSTURES
+async def test_non_model_row_with_matching_name_is_not_ready(queries, gateway):
     # A plain app service squatting the sanitized name must never resolve as a
     # model endpoint.
     await queries.create_job(_model_row(kind=JobKind.service, pulled=True))
-    with pytest.raises(BindingNotReady):
-        await resolve_binding("default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST)
+    with pytest.raises(BindingNotReady, match="not served yet"):
+        await resolve_binding("default", OLLAMA_SPEC, queries, {}, BRIDGE_HOST, gateway=gateway)
 
 
 # --- resolve_bindings (all-or-nothing) -------------------------------------------
@@ -893,4 +957,74 @@ async def test_gateway_wait_never_mints(queries, tmp_path):
     cfg = json.loads(job.config)
     with pytest.raises(LaunchEnvNotReady):
         await controller._resolve_launch_env(job, cfg, 8000, cfg["ai"], None, gateway_key="rotate")
+    assert await queries.list_ai_gateway_keys(include_revoked=True) == []
+
+
+async def test_ollama_and_gateway_bindings_share_one_minted_key(queries, tmp_path):
+    """F37/F53: an ollama binding rides the gateway with the service's one virtual key."""
+    await _serve_model(queries)
+    await _add_fast_alias(queries)
+    controller = _gateway_controller(queries, SecretManager(tmp_path / "secrets"))
+    job = _svc_job("app", ai={"default": OLLAMA_SPEC, "judge": GATEWAY_SPEC})
+    await queries.create_job(job)
+    cfg = json.loads(job.config)
+
+    resolved = await controller._resolve_launch_env(
+        job, cfg, 8000, cfg["ai"], None, gateway_key="rotate"
+    )
+
+    env = resolved.env
+    gateway_url = f"http://{ModelsSettings().bridge_advertise_host}:9330/v1"
+    assert env["OPENAI_BASE_URL"] == env["NERDIT_AI_JUDGE_URL"] == gateway_url
+    assert env["OPENAI_MODEL"] == "llama3.1:8b"  # the ref the gateway accepts
+    key = env["OPENAI_API_KEY"]
+    assert key.startswith("nk_") and len(key) == 35
+    assert env["NERDIT_AI_DEFAULT_KEY"] == env["NERDIT_AI_JUDGE_KEY"] == key
+    assert await service_for_key(queries, key) == "app"
+    assert len(await queries.list_ai_gateway_keys(include_revoked=True)) == 1
+
+
+async def test_ollama_launch_waits_while_the_gateway_is_down(queries, tmp_path):
+    await _serve_model(queries)
+    controller = _gateway_controller(queries, SecretManager(tmp_path / "secrets"))
+    controller.mark_ai_gateway_down()
+    job = _svc_job("app", ai={"default": OLLAMA_SPEC})
+    await queries.create_job(job)
+    cfg = json.loads(job.config)
+    with pytest.raises(LaunchEnvNotReady, match="failed to start"):
+        await controller._resolve_launch_env(job, cfg, 8000, cfg["ai"], None, gateway_key="rotate")
+    assert await queries.list_ai_gateway_keys(include_revoked=True) == []
+
+
+async def test_direct_bridge_access_keeps_the_model_port_and_mints_nothing(queries, tmp_path):
+    from nerdit.core.models.backend import OllamaBackend
+    from nerdit.core.models.controller import ModelController
+
+    await _serve_model(queries)
+    endpoint = await queries.get_service_endpoint(MODEL_SERVICE_NAME)
+    models = ModelController(
+        OllamaBackend(),
+        _FakeRuntime(),
+        queries,
+        models_settings=ModelsSettings(bridge_host=BRIDGE_HOST),
+        publish_on_bridge=True,
+    )
+    controller = ServiceController(
+        queries=queries,
+        runtime=_FakeRuntime(),
+        services_settings=ServicesSettings(service_port_range="9400-9499"),
+        secrets=SecretManager(tmp_path / "secrets"),
+        model_controller=models,
+        ai_gateway=GATEWAY_ON,
+    )
+    job = _svc_job("app", ai={"default": OLLAMA_SPEC})
+    await queries.create_job(job)
+    cfg = json.loads(job.config)
+
+    resolved = await controller._resolve_launch_env(
+        job, cfg, 8000, cfg["ai"], None, gateway_key="rotate"
+    )
+
+    assert resolved.env["OPENAI_BASE_URL"] == f"http://{BRIDGE_HOST}:{endpoint.host_port}/v1"
+    assert resolved.env["OPENAI_API_KEY"] == LOCAL_MODEL_API_KEY
     assert await queries.list_ai_gateway_keys(include_revoked=True) == []

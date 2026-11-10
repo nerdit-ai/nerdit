@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tarfile
 from pathlib import Path
@@ -48,6 +49,17 @@ def test_binary_build_and_publication_consume_one_clean_seed():
         'tar -cf "$RUNNER_TEMP/seed.tar" -C "$RUNNER_TEMP/seed" .'
         in _step("publish_source", "Pack the validated seed")["run"]
     )
+
+
+def test_release_actions_are_pinned_to_commit_shas():
+    """release.yml holds the signing key, so no step runs an action by mutable tag."""
+    steps = [s for job in _jobs().values() for s in job["steps"] if "uses" in s]
+    text = (ROOT / ".github/workflows/release.yml").read_text()
+    # Raw lines: YAML parsing drops the "# vX.Y.Z" comment naming the pinned tag.
+    uses = re.findall(r"^\s*(?:-\s*)?uses:\s*(.+)$", text, re.M)
+    assert len(uses) == len(steps)
+    for ref in uses:
+        assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}\s+# v\S+", ref), ref
 
 
 @pytest.mark.parametrize("value", ["", "false", "true"])

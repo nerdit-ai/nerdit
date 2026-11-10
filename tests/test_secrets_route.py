@@ -22,7 +22,7 @@ from nerdit.daemon.middleware import ScopedTokenAuthMiddleware
 from nerdit.daemon.routes.secrets import router as secrets_router
 from nerdit.db.database import Database
 from nerdit.db.models import ApiToken, Job, JobKind, JobStatus, Project, SecretClaim, TokenRole
-from nerdit.db.queries import Queries
+from nerdit.db.queries import Queries, ServiceNameComposed
 
 LEGACY = "legacy-global"
 ADMIN_RAW = "admin-raw"
@@ -75,7 +75,9 @@ def _queries(service: Job | None = None) -> AsyncMock:
     claims: dict[str, SecretClaim] = {}
     q.claims = claims
 
-    async def _mint(name: str, token_id: str | None, *, admin: bool = False) -> bool:
+    async def _mint(
+        name: str, token_id: str | None, *, admin: bool = False, declared: bool = False
+    ) -> bool:
         if name in claims:
             return False
         claims[name] = SecretClaim(service_name=name, token_id=token_id)
@@ -267,6 +269,16 @@ def test_audit_masks_secret_values(tmp_path):
     assert "supersecret" not in logged
     # The key name is fine to log (auditability).
     assert "API_KEY" in logged
+
+
+def test_audit_stamp_keeps_64_key_names_and_the_count(tmp_path):
+    """F113: the names stamp is bounded at the route; the count keeps the real size."""
+    q = _queries()
+    c = _client(tmp_path, q, with_audit=True)
+    values = {f"K{i:03d}": "v" for i in range(70)}
+    assert c.post("/secrets/demo", json={"values": values}, headers=_auth(SUB_RAW)).is_success
+    params = json.loads(q.insert_audit_log.call_args.kwargs["params_redacted"])
+    assert (params["keys"], params["key_count"]) == (sorted(values)[:64], 70)
 
 
 # --- ownership authorization (Codex #2) --------------------------------------
@@ -463,7 +475,9 @@ def test_delete_all_drops_the_claim_single_key_delete_keeps_it(tmp_path):
 def _losing_mint(q: AsyncMock, winner: str | None) -> None:
     """The mint loses to a claim `winner` minted after the route's claim read."""
 
-    async def _mint(name: str, token_id: str | None, *, admin: bool = False) -> bool:
+    async def _mint(
+        name: str, token_id: str | None, *, admin: bool = False, declared: bool = False
+    ) -> bool:
         q.claims[name] = SecretClaim(service_name=name, token_id=winner)
         return False
 
@@ -522,7 +536,7 @@ def test_lost_mint_to_a_foreign_project_is_the_claim_403_with_no_oracle(tmp_path
     assert "project" not in resp.text.lower()
     assert not SecretManager(tmp_path / "secrets").exists("ghost")
     assert q.claims == {}
-    q.mint_secret_claim.assert_awaited_once_with("ghost", "tok-sub", admin=False)
+    q.mint_secret_claim.assert_awaited_once_with("ghost", "tok-sub", admin=False, declared=False)
 
 
 def test_admin_mint_passes_admin_and_bypasses_a_foreign_project(tmp_path):
@@ -531,8 +545,23 @@ def test_admin_mint_passes_admin_and_bypasses_a_foreign_project(tmp_path):
     c = _client(tmp_path, q)
     resp = c.post("/secrets/ghost", json={"values": {"A": "1"}}, headers=_auth(ADMIN_RAW))
     assert resp.status_code == 200, resp.text
-    q.mint_secret_claim.assert_awaited_once_with("ghost", "tok-admin", admin=True)
+    q.mint_secret_claim.assert_awaited_once_with("ghost", "tok-admin", admin=True, declared=False)
     assert q.claims["ghost"].token_id == "tok-admin"
+
+
+def test_set_on_a_new_composed_legacy_name_is_422_and_writes_nothing(tmp_path):
+    """(F75) `/secrets/{service}` is label-only, so `api--blog` would squat a label of
+    another token's project: the mint refuses it before any file is written."""
+    q = _queries_no_service()
+    q.mint_secret_claim = AsyncMock(side_effect=ServiceNameComposed("api--blog"))
+    c = _client(tmp_path, q)
+    resp = c.post("/secrets/api--blog", json={"values": {"A": "1"}}, headers=_auth(SUB_RAW))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "service.name_composed"
+    q.mint_secret_claim.assert_awaited_once_with(
+        "api--blog", "tok-sub", admin=False, declared=False
+    )
+    assert not SecretManager(tmp_path / "secrets").exists("api--blog")
 
 
 def test_row_landing_between_the_row_read_and_the_mint_is_403_for_a_stranger(tmp_path):

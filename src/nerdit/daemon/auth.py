@@ -33,7 +33,8 @@ class Principal:
     `token_id` is `None` for the legacy global token and the `token=None`
     bypass (neither is a row in `api_tokens`). `role` drives every coarse
     and fine-grained authorization decision. Quotas (`max_gpus`,
-    `max_concurrent_jobs`) are enforced atomically at job submission.
+    `max_concurrent_jobs`) are enforced atomically at job submission and when a
+    restart, redeploy or rollback reactivates a row (charged to its owner).
     """
 
     token_id: str | None
@@ -74,10 +75,11 @@ class Principal:
 
 # Synthetic tunnel principals carry `token_id = "link:<node_id>"`
 # — a stable ownership + audit identity that is deliberately NOT a row in
-# `api_tokens`. Row-backed per-token quota reads (`count_active_jobs_public`
-# is fail-closed: missing row => cap 0) must route around them; the daemon-wide
-# caps (D-P20-2) still bind. The prefix is the single discriminator — colons
-# cannot appear in real token ids (`utils/ids.py` mints alphanumerics only).
+# `api_tokens`. The quota checks fail closed on a missing row (cap 0), so they
+# branch on this prefix first and charge the operator's `[link]` caps instead;
+# the daemon-wide caps (D-P20-2) still bind. The prefix is the single
+# discriminator — colons cannot appear in real token ids (`utils/ids.py` mints
+# alphanumerics only).
 LINK_TOKEN_PREFIX = "link:"
 
 
@@ -104,6 +106,9 @@ CLOUD_CONTROL_GITHUB_TOKEN = "github-token"  # noqa: S105 - a header value, not 
 CLOUD_CONTROL_GIT_NUDGE = "git-nudge"
 CLOUD_CONTROL_PUBLIC_ADDRESS = "public-address"
 CLOUD_CONTROL_PROJECT_DISCOVERY = "project-discovery"
+#: A console session raising or removing an app's monthly AI token limit
+#: (D-BUD-3): a hosted box has no admin. The account MCP gateway never sends it.
+CLOUD_CONTROL_AI_BUDGET = "ai-budget"
 
 
 # Sentinel principals for the two permissive-by-default bypasses. Both map to
@@ -181,12 +186,7 @@ def require_cloud_principal(request: Request, control_value: str) -> Principal:
     mirror does not authorize anonymous traffic at the cloud edge.
     """
     principal = current_principal(request)
-    header = request.headers.get(CLOUD_CONTROL_HEADER)
-    if (
-        not is_link_token_id(principal.token_id)
-        or principal.project_id is not None
-        or header != control_value
-    ):
+    if not is_cloud_principal(request, control_value):
         raise NerditError(
             403,
             "link.cloud_principal_required",
@@ -194,6 +194,27 @@ def require_cloud_principal(request: Request, control_value: str) -> Principal:
             hint="Only the cloud can confirm the linked account's access.",
         )
     return principal
+
+
+def is_cloud_principal(request: Request, control_value: str) -> bool:
+    """`require_cloud_principal`'s verdict, without raising."""
+    principal = current_principal(request)
+    return (
+        is_link_token_id(principal.token_id)
+        and principal.project_id is None
+        and request.headers.get(CLOUD_CONTROL_HEADER) == control_value
+    )
+
+
+def may_raise_ai_budget(request: Request) -> bool:
+    """Whether the caller may raise or remove an app's monthly AI token limit (D-BUD-3).
+
+    `admin`, or the cloud principal carrying `x-nerdit-cloud-control: ai-budget`
+    (a console session: a hosted box has no admin). Anyone else may only lower.
+    """
+    return current_principal(request).is_admin or is_cloud_principal(
+        request, CLOUD_CONTROL_AI_BUDGET
+    )
 
 
 def _scope_denial(principal: Principal, service_name: str | None) -> NerditError:

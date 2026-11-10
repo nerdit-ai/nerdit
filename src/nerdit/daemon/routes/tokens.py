@@ -37,6 +37,15 @@ router = APIRouter()
 async def create_token(request: Request, body: TokenCreateRequest) -> TokenCreateResponse:
     """Create a scoped API token (admin-only); the plaintext is shown once."""
     require_role(request, TokenRole.admin)
+    # A token-less daemon serves every local request as LOCAL admin and never
+    # resolves a bearer, so a minted readonly or scoped token would bind nothing.
+    if request.app.state.settings.daemon.auth_token is None:
+        raise NerditError(
+            409,
+            "token.auth_token_required",
+            "This daemon has no [daemon].auth_token, so it would not enforce a minted token.",
+            hint="Mint one first: nerdit init --auth-token-only, then nerdit daemon restart.",
+        )
     # A scoped admin is a contradiction — an admin can mint itself
     # an unscoped token in one call — so it is refused at creation rather than
     # silently ignored at enforcement time.

@@ -8,9 +8,9 @@ The cloud stores only the verifier and fingerprint.
 
 Private material lives only in `node.key`, never settings, audit, diagnostics,
 MCP output, or logs. `NodeIdentity` has no public key-material accessor and its
-repr exposes only public metadata. Generation may log a fingerprint and lax
-parent permissions may log a directory path; failures use key-free,
-path-bearing `LinkIdentityError` messages.
+repr exposes only public metadata. Generation may log a fingerprint, lax
+parent permissions may log a directory path and a repaired lax key logs its
+path; failures use key-free, path-bearing `LinkIdentityError` messages.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import stat
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from secrets import token_hex
@@ -192,14 +193,46 @@ def resolve_key_file(key_file: str | None, data_dir: str) -> Path:
     return Path(data_dir).expanduser() / "link" / "node.key"
 
 
-def _tighten(path: Path, mode: int) -> None:
-    """Drop group/other bits from an existing path, best effort but loud."""
+def perms_repaired_marker(key_file: Path) -> Path:
+    """Return the marker left beside a key whose lax permissions were repaired.
+
+    It is empty (its mtime is the repair time) and lives until a fresh identity
+    is minted, so doctor can keep recommending a re-link.
+    """
+    return key_file.with_name(f"{key_file.name}.perms-repaired")
+
+
+def _tighten(path: Path, mode: int) -> bool:
+    """Drop group/other bits from an existing path; return whether any were set."""
     try:
         current = os.stat(path).st_mode
         if current & 0o077:
             os.chmod(path, mode)
+            return True
     except OSError as exc:
         raise LinkIdentityError(f"cannot secure permissions on {path}: {exc.strerror}") from exc
+    return False
+
+
+def _record_perms_repair(key_file: Path) -> None:
+    """Warn about a key other local accounts could read, and leave the doctor marker.
+
+    Best effort: failing to write the marker must not cost the identity.
+    """
+    logger.warning(
+        "Node key %s was readable by other local accounts and is now 0o600; the "
+        "identity may have been copied, so re-link to rotate it: "
+        "nerdit unlink && nerdit link",
+        key_file,
+    )
+    marker = perms_repaired_marker(key_file)
+    # O_NONBLOCK: a FIFO planted here fails with ENXIO instead of hanging
+    # the identity load (and the link lock a claim holds around it).
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        os.close(os.open(marker, flags, KEY_FILE_MODE))
+    except OSError as exc:
+        logger.warning("Cannot write the key repair marker %s: %s", marker, exc.strerror)
 
 
 def _warn_lax_parent(parent: Path) -> None:
@@ -328,7 +361,8 @@ def load_or_create_identity(key_file: Path) -> NodeIdentity:
     if key_file.exists():
         private_key_b64 = _read_key_file(key_file)
         identity = NodeIdentity(private_key_b64)
-        _tighten(key_file, KEY_FILE_MODE)
+        if _tighten(key_file, KEY_FILE_MODE):
+            _record_perms_repair(key_file)
         # The directory is the operator's (`[link].key_file` may point
         # anywhere): report a lax one, never chmod it out from under them.
         _warn_lax_parent(key_file.parent)
@@ -336,5 +370,8 @@ def load_or_create_identity(key_file: Path) -> NodeIdentity:
 
     private_key_b64 = _generate_key_file(key_file)
     identity = NodeIdentity(private_key_b64)
+    # A fresh identity is the rotation a repair marker asks for.
+    with suppress(OSError):
+        perms_repaired_marker(key_file).unlink(missing_ok=True)
     logger.info("Generated node link identity (fingerprint %s)", identity.fingerprint)
     return identity

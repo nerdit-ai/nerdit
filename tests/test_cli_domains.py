@@ -678,11 +678,13 @@ def test_cli_domains_list_argv(monkeypatch):
     client.list_domains.assert_awaited_once_with("demo")
 
 
-def test_cli_domains_add_help_names_the_acme_requirement():
+def test_cli_domains_add_help_names_the_acme_requirement(monkeypatch):
     """The flag is discoverable and honest: it says what the daemon needs, and
     which code comes back when it does not have it."""
     from nerdit.cli.app import app
 
+    # Keep Rich from wrapping the phrases below across the options box border.
+    monkeypatch.setenv("COLUMNS", "300")
     result = _runner.invoke(app, ["domains", "add", "--help"])
     assert result.exit_code == 0, result.output
     plain = " ".join(result.output.split())

@@ -9,12 +9,14 @@ caveat), plus the deploy-route stamping tests for ``config_source`` /
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from nerdit.config.settings import ContainerSettings, NotificationsSettings
 from nerdit.daemon.audit import AuditMiddleware
 from nerdit.daemon.auth import hash_token
 from nerdit.daemon.errors import RequestIdMiddleware, register_error_handlers
@@ -110,9 +112,7 @@ def _queries(job: Job | None = None) -> AsyncMock:
     q.get_job = AsyncMock(return_value=job)
     q.get_model_by_ref = AsyncMock(return_value=_model_row())
     q.update_app_config = AsyncMock()
-    q.set_desired_state = AsyncMock()
-    q.update_job_status = AsyncMock()
-    q.bump_restart_count = AsyncMock()
+    q.reactivate_service_guarded = AsyncMock()
     return q
 
 
@@ -121,6 +121,9 @@ def _client(queries: AsyncMock, *, with_audit: bool = False) -> TestClient:
     register_error_handlers(app)
     app.include_router(app_config_router)
     app.state.queries = queries
+    app.state.settings = SimpleNamespace(
+        notifications=NotificationsSettings(), containers=ContainerSettings()
+    )
     if with_audit:
         app.add_middleware(AuditMiddleware, get_queries=lambda: queries, get_event_bus=lambda: None)
     app.add_middleware(ScopedTokenAuthMiddleware, token=LEGACY, get_queries=lambda: queries)
@@ -419,6 +422,40 @@ def test_put_deploy_invalid_memory_limit_422():
     assert r.status_code == 422
     assert r.json()["code"] == "deploy.invalid"
     q.update_app_config.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [
+        ({"memory_limit": "4g"}, 422),
+        ({"memory_limit": "1g"}, 200),
+        ({"cpu_limit": 2.5}, 422),
+        ({"cpu_limit": 2}, 200),
+    ],
+)
+def test_put_deploy_limit_above_the_node_ceiling_is_refused(body, status):
+    """F39: `config app set` holds a limit to [containers].max_* like a deploy does."""
+    q = _queries(_app_job())
+    client = _client(q)
+    client.app.state.settings.containers = ContainerSettings(
+        max_memory_limit="1g", max_cpu_limit=2.0
+    )
+    r = _put(client, body=body)
+    assert r.status_code == status, r.text
+    if status == 422:
+        assert r.json()["code"] == "deploy.limit_too_large"
+        q.update_app_config.assert_not_awaited()
+
+
+def test_put_other_section_keeps_a_stored_limit_above_the_ceiling():
+    """A stored limit above a lowered ceiling does not block unrelated writes."""
+    q = _queries(_app_job(config_extra={"memory_limit": "4g", "cpu_limit": 8.0}))
+    client = _client(q)
+    client.app.state.settings.containers = ContainerSettings(
+        max_memory_limit="1g", max_cpu_limit=2.0
+    )
+    assert _put(client, body={"health": "/ready"}).status_code == 200
+    assert _put(client, body={"memory_limit": None}).status_code == 200
 
 
 def test_put_deploy_invalid_cpu_limit_422():
@@ -799,6 +836,39 @@ def test_put_ai_noop_shared_rewrite_records_no_shared_referenced():
     assert _shared_referenced_calls(q) == []
 
 
+@pytest.mark.parametrize(
+    ("section", "body"),
+    [
+        ("ai", {"cheap": {**_SHARED_BINDING, "api_key": "${secrets.shared.PK}"}}),
+        (
+            "db",
+            {
+                "cache": {
+                    "provider": "external",
+                    "url": "redis://h/0",
+                    "password": "${vars.shared.PK}",
+                }
+            },
+        ),
+        ("deploy", {"edge_auth": {"user": "ops", "password": "${secrets.shared.PK}"}}),
+    ],
+    ids=["ai", "db", "edge_auth"],
+)
+@pytest.mark.parametrize("raw", [SUB_RAW, LEGACY])
+def test_put_refuses_a_daemon_reserved_shared_ref(section, body, raw):
+    """F48: a gateway provider key is refused to every app binding, dry runs and admins too."""
+    q = _queries(_app_job())
+    q.get_resource_by_ref = AsyncMock(return_value=None)
+    q.list_ai_routes = AsyncMock(return_value=[SimpleNamespace(api_key_ref="${secrets.shared.PK}")])
+    for dry_run in ("true", "false"):
+        r = _put(_client(q), section=section, body=body, raw=raw, dry_run=dry_run)
+        assert r.status_code == 422, r.text
+        assert r.json()["code"] == "secret.reserved_for_daemon"
+        assert r.json()["keys"] == ["PK"]
+    q.update_app_config.assert_not_awaited()
+    assert _shared_referenced_calls(q) == []
+
+
 # --- PUT ceremony: If-Match / Idempotency-Key / dry-run / authz ------------------
 
 
@@ -857,7 +927,7 @@ def test_dry_run_no_write_and_preview():
     assert body["view"]["source"] == "api"
     assert body["view"]["revision"] == 4
     q.update_app_config.assert_not_awaited()
-    q.set_desired_state.assert_not_awaited()
+    q.reactivate_service_guarded.assert_not_awaited()
 
 
 def test_readonly_blocked_on_put():
@@ -886,9 +956,36 @@ def test_restart_opt_in_triggers_desired_state_path():
     r = _put(client, section="ai", body={"default": None}, restart="true")
     assert r.status_code == 200
     assert r.json()["restarted"] is True
-    q.set_desired_state.assert_awaited_once_with("job-demo-0001", "running")
-    q.update_job_status.assert_awaited_once_with("job-demo-0001", JobStatus.restarting)
-    q.bump_restart_count.assert_awaited_once_with("job-demo-0001", 0, None)
+    # (F5) The write carries the restart, quota charged to the row's owner.
+    _, kwargs = q.update_app_config.await_args
+    assert (kwargs["restart"], kwargs["token_id"], kwargs["gpu_count"]) == (True, "tok-sub", 1)
+    q.reactivate_service_guarded.assert_not_awaited()
+
+
+def test_restart_opt_in_without_a_change_is_the_guarded_restart():
+    q = _queries(_app_job())
+    r = _put(_client(q), body={"gpus": 1}, restart="true")
+    assert r.status_code == 200
+    assert r.json()["restarted"] is True
+    q.update_app_config.assert_not_awaited()
+    q.reactivate_service_guarded.assert_awaited_once_with(
+        "job-demo-0001", token_id="tok-sub", gpu_count=1
+    )
+
+
+def test_restart_opt_in_charges_the_new_gpu_count_and_maps_quota():
+    """F5: the write and the restart are one quota-checked transaction at the GPUs
+    being written, so a breach is the shared 403 envelope with nothing applied."""
+    from nerdit.daemon.auth import QuotaExceeded
+
+    q = _queries(_app_job())
+    q.update_app_config = AsyncMock(side_effect=QuotaExceeded("max_gpus", limit=1, current=0))
+    r = _put(_client(q), body={"gpus": 2}, restart="true")
+    assert r.status_code == 403
+    assert (r.json()["code"], r.json()["limit"], r.json()["current"]) == ("quota_exceeded", 1, 0)
+    _, kwargs = q.update_app_config.await_args
+    assert (kwargs["restart"], kwargs["token_id"], kwargs["gpu_count"]) == (True, "tok-sub", 2)
+    q.reactivate_service_guarded.assert_not_awaited()
 
 
 def test_no_restart_by_default():
@@ -897,8 +994,7 @@ def test_no_restart_by_default():
     r = _put(client, body={"gpus": 2})
     assert r.status_code == 200
     assert r.json()["restarted"] is False
-    q.set_desired_state.assert_not_awaited()
-    q.update_job_status.assert_not_awaited()
+    q.reactivate_service_guarded.assert_not_awaited()
 
 
 # --- audit ------------------------------------------------------------------------
@@ -919,6 +1015,7 @@ def _deploy_client(queries: AsyncMock, tmp_path) -> TestClient:
     settings = MagicMock()
     settings.daemon.max_upload_bytes = 10 * 1024 * 1024
     settings.daemon.upload_dir = str(tmp_path / "uploads")
+    settings.daemon.max_concurrent_ingress = 4
     app.state.settings = settings
     app.add_middleware(ScopedTokenAuthMiddleware, token=LEGACY, get_queries=lambda: queries)
     app.add_middleware(RequestIdMiddleware)
@@ -1217,6 +1314,7 @@ def _db_row(status: JobStatus = JobStatus.running, owner: str | None = "tok-sub"
     # `POST /databases` stamps `submitted_by_token` via new_workload_row, so a
     # realistic row is owned; `owner` drives the H2 cross-owner regressions.
     return Job(
+        id="db-1",
         kind=JobKind.database,
         service_name="pg",
         name="pg",
@@ -1239,7 +1337,9 @@ def test_db_section_write_persists_and_marks_source():
     assert r.status_code == 200, r.text
     assert r.json()["requires_restart"] is True
     new_cfg = json.loads(q.update_app_config.await_args.args[1])
-    assert new_cfg["db"] == {"main": {"provider": "managed", "database": "pg"}}
+    assert new_cfg["db"] == {
+        "main": {"provider": "managed", "database": "pg", "database_id": "db-1"}
+    }
     assert new_cfg["db_source"] == "api"
 
 
@@ -1295,7 +1395,9 @@ def test_db_section_admin_binds_any_database():
     )
     assert r.status_code == 200, r.text
     new_cfg = json.loads(q.update_app_config.await_args.args[1])
-    assert new_cfg["db"] == {"main": {"provider": "managed", "database": "pg"}}
+    assert new_cfg["db"] == {
+        "main": {"provider": "managed", "database": "pg", "database_id": "db-1"}
+    }
 
 
 def test_db_section_external_needs_no_row():
@@ -1503,15 +1605,16 @@ def test_ai_url_userinfo_is_hidden_in_config_views_and_preview():
     }
     q = _queries(_app_job(config_extra={"ai": {"remote": binding}}))
     client = _client(q)
-    for response in (
-        client.get("/config/apps/demo", headers=_auth(RO_RAW)),
-        _put(client, section="ai", body={"remote": binding}, dry_run="true"),
-    ):
-        assert response.status_code == 200, response.text
-        body = response.json()
-        view = body.get("view", body)
-        assert view["ai"]["remote"]["base_url"] == "https://api.example.com/v1"
-        assert canary not in response.text
+    # A row stored before the write-time check still reads back without userinfo.
+    response = client.get("/config/apps/demo", headers=_auth(RO_RAW))
+    assert response.status_code == 200, response.text
+    assert response.json()["ai"]["remote"]["base_url"] == "https://api.example.com/v1"
+    assert canary not in response.text
+    # A new write of it is refused, value-free (F56).
+    response = _put(client, section="ai", body={"remote": binding}, dry_run="true")
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "deploy.invalid_ai"
+    assert canary not in response.text
 
 
 def test_get_view_masks_a_non_table_edge_auth_blob_wholesale():
@@ -1598,8 +1701,22 @@ def test_edge_auth_audit_params_mask_the_password_ref():
     kwargs = q.insert_audit_log.await_args.kwargs
     assert kwargs["action"] == "config.app_update"
     params = json.loads(kwargs["params_redacted"])
-    assert params == {"section": "deploy", "submitted_keys": ["edge_auth"], "restart": False}
+    assert params == {
+        "section": "deploy",
+        "submitted_keys": ["edge_auth"],
+        "submitted_key_count": 1,
+        "restart": False,
+    }
     assert "hunter2-FORGED" not in kwargs["params_redacted"]
+
+    # F113: the stamp is bounded in names and in characters per name; the
+    # count keeps the real size.
+    q_many = _queries(_app_job())
+    many = {"a" * 100_000: 1, **{f"k{i:03d}": 1 for i in range(199)}}
+    _put(_client(q_many, with_audit=True), body=many)
+    params_many = json.loads(q_many.insert_audit_log.await_args.kwargs["params_redacted"])
+    assert params_many["submitted_keys"] == ["a" * 128] + [f"k{i:03d}" for i in range(63)]
+    assert params_many["submitted_key_count"] == 200
 
     # The accepted write records the changed key by NAME, never the declaration.
     q2 = _queries(_app_job())
@@ -1670,7 +1787,12 @@ def test_db_url_password_never_reaches_the_audit_row_on_rejection():
     assert _DB_CANARY not in r.text
     row, frame = _recorded(q, bus)
     assert _DB_CANARY not in row and _DB_CANARY not in frame
-    assert json.loads(row) == {"section": "db", "submitted_keys": ["default"], "restart": False}
+    assert json.loads(row) == {
+        "section": "db",
+        "submitted_keys": ["default"],
+        "submitted_key_count": 1,
+        "restart": False,
+    }
 
 
 def test_db_binding_dry_run_records_names_only():
@@ -1692,7 +1814,12 @@ def test_db_binding_dry_run_records_names_only():
     assert r.json()["applied"] is False
     row, frame = _recorded(q, bus)
     assert _DB_CANARY not in row and _DB_CANARY not in frame
-    assert json.loads(row) == {"section": "db", "submitted_keys": ["cache"], "restart": False}
+    assert json.loads(row) == {
+        "section": "db",
+        "submitted_keys": ["cache"],
+        "submitted_key_count": 1,
+        "restart": False,
+    }
 
 
 def test_db_binding_commit_records_changed_key_names_only():
@@ -1784,7 +1911,9 @@ def test_db_section_null_owner_database_is_bindable_by_its_app_owner():
     r = _put(_client(q), section="db", body={"main": {"provider": "managed", "database": "pg"}})
     assert r.status_code == 200, r.text
     new_cfg = json.loads(q.update_app_config.await_args.args[1])
-    assert new_cfg["db"] == {"main": {"provider": "managed", "database": "pg"}}
+    assert new_cfg["db"] == {
+        "main": {"provider": "managed", "database": "pg", "database_id": "db-1"}
+    }
 
 
 def test_db_cross_owner_refusal_names_the_binding_and_the_database():
@@ -1818,6 +1947,71 @@ def test_restating_a_foreign_binding_unchanged_is_still_allowed():
     q = _queries_db(job, _db_row(owner="tok-other"))
     r = _put(_client(q), section="db", body={"main": {"provider": "managed", "database": "pg"}})
     assert r.status_code == 200, r.text
+
+
+def test_db_section_refuses_a_caller_supplied_database_id():
+    """Only the gate writes the pin; a body that sets one could aim it anywhere."""
+    q = _queries_db(_app_job(), _db_row(owner="tok-other"))
+    spec = {"provider": "managed", "database": "pg", "database_id": "db-1"}
+    r = _put(_client(q), section="db", body={"main": spec})
+    assert r.status_code == 422, r.text
+    assert r.json()["code"] == "deploy.invalid_db"
+    q.update_app_config.assert_not_awaited()
+
+
+def test_restating_a_pinned_binding_is_a_no_op():
+    """The stored pin is the daemon's: the change diff ignores it."""
+    pinned = {"provider": "managed", "database": "pg", "database_id": "db-1"}
+    q = _queries_db(_app_job(config_extra={"db": {"main": pinned}}), _db_row())
+    r = _put(_client(q), section="db", body={"main": {"provider": "managed", "database": "pg"}})
+    assert r.status_code == 200, r.text
+    assert r.json()["requires_restart"] is False
+    q.update_app_config.assert_not_awaited()
+
+
+def test_a_db_section_write_keeps_the_pin_of_a_restated_binding():
+    """The body replaces each table wholesale and never carries the pin, so the
+    persisted spec is the gate's model dump, not the raw merge."""
+    pinned = {"provider": "managed", "database": "pg", "database_id": "db-1"}
+    q = _queries_db(_app_job(config_extra={"db": {"main": pinned}}), _db_row())
+    spec = {"provider": "managed", "database": "pg"}
+    r = _put(_client(q), section="db", body={"main": spec, "other": spec})
+    assert r.status_code == 200, r.text
+    new_cfg = json.loads(q.update_app_config.await_args.args[1])
+    assert new_cfg["db"] == {"main": pinned, "other": pinned}
+
+
+def test_unrelated_section_write_keeps_a_pinned_foreign_binding():
+    """The carry-forward comparison ignores the pin: an admin-written foreign
+    binding stored with it must not re-gate on the owner's `deploy` PUT."""
+    pinned = {"provider": "managed", "database": "pg", "database_id": "db-1"}
+    q = _queries_db(_app_job(config_extra={"db": {"main": pinned}}), _db_row(owner="tok-other"))
+    r = _put(_client(q), body={"memory_limit": "512m"})
+    assert r.status_code == 200, r.text
+    assert json.loads(q.update_app_config.await_args.args[1])["db"] == {"main": pinned}
+
+
+@pytest.mark.parametrize("raw", [SUB_RAW, LEGACY], ids=["owner", "admin"])
+def test_unrelated_section_write_never_repins_a_stale_binding(raw):
+    """F58: a stale pin rides along on an incidental write, for the owner (no
+    lockout) and for an admin (no re-pin to the row now holding the name)."""
+    stale = {"provider": "managed", "database": "pg", "database_id": "db-old"}
+    q = _queries_db(_app_job(config_extra={"db": {"main": stale}}), _db_row(owner="tok-other"))
+    r = _put(_client(q), body={"memory_limit": "512m"}, raw=raw)
+    assert r.status_code == 200, r.text
+    assert json.loads(q.update_app_config.await_args.args[1])["db"] == {"main": stale}
+
+
+def test_db_section_accepts_an_echo_of_the_stored_pin():
+    """A read-modify-write sends GET's view back verbatim; only a different
+    pin is the caller choosing the row."""
+    pinned = {"provider": "managed", "database": "pg", "database_id": "db-1"}
+    q = _queries_db(_app_job(config_extra={"db": {"main": pinned}}), _db_row())
+    r = _put(_client(q), section="db", body={"main": pinned})
+    assert r.status_code == 200, r.text
+    q.update_app_config.assert_not_awaited()  # nothing changed
+    r = _put(_client(q), section="db", body={"main": {**pinned, "database_id": "db-2"}})
+    assert (r.status_code, r.json()["code"]) == (422, "deploy.invalid_db")
 
 
 def test_changing_a_foreign_binding_is_still_refused():

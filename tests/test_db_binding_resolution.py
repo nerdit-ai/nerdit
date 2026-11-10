@@ -23,7 +23,7 @@ from nerdit.core.data.binding import (
 )
 from nerdit.core.models.binding import BindingNotReady, inject_env_key_names
 from nerdit.core.secrets import SecretManager, project_storage_name
-from nerdit.core.services import ServiceController
+from nerdit.core.services import LaunchEnvNotReady, ServiceController
 from nerdit.db.models import Job, JobKind, JobStatus
 
 BRIDGE_HOST = "172.17.0.1"
@@ -48,11 +48,14 @@ def _backend_for(_cfg: dict) -> PostgresBackend:
     return _BACKEND
 
 
-async def _serve_db(queries, *, name="pg", ready=True, status=JobStatus.running, endpoint=True):
+async def _serve_db(
+    queries, *, name="pg", ready=True, status=JobStatus.running, endpoint=True, owner=None
+):
     cfg = {"backend": "postgres", "image": "postgres:16", "port": 5432}
     if ready:
         cfg["db_ready"] = True
     job = Job(
+        submitted_by_token=owner,
         name=name,
         kind=JobKind.database,
         service_name=name,
@@ -297,6 +300,74 @@ async def test_resolve_db_bindings_all_or_nothing(queries):
     assert set(resolved) == {"default", "cache"}
 
 
+# --- Row pin + owner (F58/F100): the row must be the one that was authorized ---
+
+
+class _Scope:
+    """A `load_scope` that records whether the minted secret was ever read."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def __call__(self, ref: str) -> dict[str, str]:
+        self.calls.append(ref)
+        return {"POSTGRES_PASSWORD": PW}
+
+
+async def test_managed_pin_match_resolves_without_an_owner_check(queries):
+    """A pinned binding is id-only: an admin-authored foreign binding still launches."""
+    row = await _serve_db(queries, owner="tok-b")
+    spec = {**MANAGED_SPEC, "database_id": row.id}
+    resolved = await resolve_db_bindings(
+        {"default": spec}, queries, {}, BRIDGE_HOST, _backend_for, _Scope(), app_owner="tok-a"
+    )
+    assert resolved["default"].default_alias == "DATABASE_URL"
+
+
+async def test_managed_pin_mismatch_is_refused_before_the_secret(queries):
+    await _serve_db(queries, owner="tok-a")
+    scope = _Scope()
+    spec = {**MANAGED_SPEC, "database_id": "a-deleted-row"}
+    with pytest.raises(BindingNotReady) as exc:
+        await resolve_db_bindings(
+            {"default": spec}, queries, {}, BRIDGE_HOST, _backend_for, scope, app_owner="tok-a"
+        )
+    assert "was recreated" in str(exc.value)
+    assert scope.calls == []
+
+
+@pytest.mark.parametrize("owner", ["tok-a", None])
+async def test_managed_unpinned_same_or_null_owner_resolves(queries, owner):
+    await _serve_db(queries, owner=owner)
+    resolved = await resolve_db_bindings(
+        {"default": MANAGED_SPEC},
+        queries,
+        {},
+        BRIDGE_HOST,
+        _backend_for,
+        _Scope(),
+        app_owner="tok-a",
+    )
+    assert set(resolved) == {"default"}
+
+
+async def test_managed_unpinned_foreign_owner_is_refused_before_the_secret(queries):
+    await _serve_db(queries, owner="tok-b")
+    scope = _Scope()
+    with pytest.raises(BindingNotReady) as exc:
+        await resolve_db_bindings(
+            {"default": MANAGED_SPEC},
+            queries,
+            {},
+            BRIDGE_HOST,
+            _backend_for,
+            scope,
+            app_owner="tok-a",
+        )
+    assert "belongs to another token" in str(exc.value)
+    assert scope.calls == []
+
+
 # --- Launch-env merge order: injected binding beats a same-named user secret ----
 
 
@@ -353,3 +424,40 @@ async def test_injected_database_url_beats_user_secret(queries, tmp_path):
         env["DATABASE_URL"] == f"postgresql://nerdit:{PW}@{BRIDGE_HOST}:{endpoint.host_port}/nerdit"
     )
     assert env["NERDIT_DB_DEFAULT_URL"] == env["DATABASE_URL"]
+
+
+@pytest.mark.parametrize("db_owner, refused", [("tok-b", True), ("tok-a", False)])
+async def test_launch_judges_an_unpinned_database_by_the_app_owner(
+    queries, tmp_path, db_owner, refused
+):
+    """The launch call site passes the APP row's owner, so a pre-pin binding to a
+    database another token recreated under the same name never launches (F58),
+    while the app owner's own database still does."""
+    mgr = SecretManager(tmp_path / "secrets")
+    mgr.set("pg", {"POSTGRES_PASSWORD": PW})
+    await _serve_db(queries, owner=db_owner)
+    controller = ServiceController(
+        queries=queries,
+        runtime=None,
+        services_settings=ServicesSettings(service_port_range="9500-9599"),
+        secrets=mgr,
+        data_controller=_FakeData(),
+    )
+    app = Job(
+        name="app",
+        kind=JobKind.service,
+        service_name="app",
+        submitted_by_token="tok-a",
+        gpu_count=0,
+        status=JobStatus.building,
+        config=json.dumps({"image": "demo:1", "port": 8000, "db": {"default": MANAGED_SPEC}}),
+    )
+    controller._bridge_host = BRIDGE_HOST
+    args = (app, json.loads(app.config), 8000, None, {"default": MANAGED_SPEC})
+    if not refused:
+        assert "DATABASE_URL" in (await controller._resolve_launch_env(*args)).env
+        return
+    with pytest.raises(LaunchEnvNotReady) as exc:
+        await controller._resolve_launch_env(*args)
+    assert exc.value.kind == "binding"
+    assert "belongs to another token" in exc.value.message

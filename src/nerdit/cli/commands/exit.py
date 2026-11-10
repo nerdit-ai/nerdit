@@ -40,9 +40,17 @@ async def _services_up_count() -> int | None:
     try:
         from nerdit.cli.client import NerditClient
         from nerdit.config.settings import load_settings as _load
+        from nerdit.utils.net import dial_host
 
         daemon = _load().daemon
-        client = NerditClient(host=daemon.host, port=daemon.port, token=daemon.auth_token)
+        # Same-host hop to the daemon's own bind address, never refused (F95).
+        client = NerditClient(
+            host=dial_host(daemon.host),
+            port=daemon.port,
+            token=daemon.auth_token,
+            trust_env=False,
+            insecure_http=True,
+        )
         stats = await client.cluster_stats()
         return int(stats.get("services_up", 0))
     except Exception:

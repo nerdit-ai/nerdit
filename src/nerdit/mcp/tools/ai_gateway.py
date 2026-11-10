@@ -1,7 +1,8 @@
-"""AI gateway MCP tools: machine aliases and their usage.
+"""AI gateway MCP tools: machine aliases, their usage and the monthly token limits.
 
 Thin loopback projections of ``/api/ai-gateway/routes``,
-``/api/ai-gateway/providers/models`` and ``/api/ai-gateway/usage`` (Invariant
+``/api/ai-gateway/providers/models``, ``/api/ai-gateway/usage`` and
+``/api/ai-gateway/budgets`` (no remove tool: an agent cannot remove a limit) (Invariant
 #3): every refusal (role, alias grammar, base_url SSRF gate, secret-ref grammar,
 alias in use) is the daemon's structured envelope. No tool takes or returns a key: an alias names a
 ``${secrets.shared.KEY}`` reference, and virtual keys exist only in app envs.
@@ -72,6 +73,21 @@ async def _remove_ai_route_impl(
     return await _call(
         client.remove_ai_route(
             alias, force=force, idempotency_key=idempotency_key or str(uuid.uuid4())
+        )
+    )
+
+
+async def _list_ai_budgets_impl(client: NerditClient) -> Any:
+    return await _call(client.list_ai_budgets())
+
+
+async def _set_ai_budget_impl(
+    client: NerditClient, service: str, *, tokens_month: int, idempotency_key: str | None = None
+) -> Any:
+    """Set an app's monthly token limit, minting an idempotency key when absent."""
+    return await _call(
+        client.set_ai_budget(
+            service, tokens_month, idempotency_key=idempotency_key or str(uuid.uuid4())
         )
     )
 
@@ -194,6 +210,40 @@ async def get_ai_usage(
         """AI gateway usage per (UTC day, app, alias): requests, prompt and
         completion tokens, upstream errors. No cost estimate, no prompt trace."""
         return await _get_ai_usage_impl(_request_client(), service=service, days=days)
+
+async def list_ai_budgets() -> Any:
+        """List the monthly AI gateway token limits in force and this UTC month's use.
+
+        Returns ``{default_tokens_month, budgets: [{service, tokens_month,
+        used_tokens, month, state, own}]}``; ``state`` is ``ok``, ``warning``
+        (80 %) or ``exceeded`` (the gateway answers that app 429
+        ``budget_exceeded`` until the UTC month turns). ``own: false`` means
+        the machine default alone applies. A non-admin sees its own apps only.
+        """
+        return await _list_ai_budgets_impl(_request_client())
+
+async def set_ai_budget(
+        service: Annotated[str, Field(description="The app to limit.")],
+        tokens_month: Annotated[
+            int,
+            Field(gt=0, description="Prompt + completion tokens per UTC month, every alias "
+                  "of the app summed."),
+        ],
+        idempotency_key: IdempotencyKey = None,
+    ) -> Any:
+        """Set an app's monthly AI gateway token limit.
+
+        A submitter may only set a value at or below the limit in force (the
+        app's own, else the machine default) on apps it owns: raising or
+        removing a limit is for an admin or the console, 403
+        ``ai_budget.raise_forbidden``. Not a spending guarantee: a
+        ``provider = "api"`` binding or a key in a variable never crosses the
+        gateway. Refusals: 404 ``service.not_found``, 403 ``forbidden`` (not
+        your app).
+        """
+        return await _set_ai_budget_impl(
+            _request_client(), service, tokens_month=tokens_month, idempotency_key=idempotency_key
+        )
 # fmt: on
 
 
@@ -203,4 +253,6 @@ TOOLS = (
     set_ai_route,
     remove_ai_route,
     get_ai_usage,
+    list_ai_budgets,
+    set_ai_budget,
 )

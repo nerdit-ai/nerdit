@@ -344,7 +344,7 @@ async def test_call_names_a_message_less_transport_error():
 @pytest.mark.asyncio
 async def test_list_gpus_impl():
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/gpus"
+        assert request.url.path == "/api/gpus"
         return httpx.Response(200, json=[{"id": "GPU-0"}])
 
     result = await server._list_gpus_impl(_client(handler))
@@ -2381,6 +2381,15 @@ async def test_build_server_registers_all_tools():
         "list_hooks",
         "add_hook",
         "remove_hook",
+        "list_schedules",
+        "add_schedule",
+        "remove_schedule",
+        "run_schedule",
+        "list_schedule_runs",
+        "list_ai_budgets",
+        "set_ai_budget",
+        "list_guides",
+        "get_guide",
     }
     # The tool set is a public contract for external agents: pin the count so a
     # tool cannot be added or dropped without an explicit CHANGELOG decision.
@@ -2396,8 +2405,13 @@ async def test_build_server_registers_all_tools():
     # key tool: revoking an app's key stays on the CLI/REST; 0.8.5 adds
     # list_ai_provider_models (64), the console's model picker; inbound webhooks
     # add list_hooks/add_hook/remove_hook (67) — deliberately no secret tool:
-    # the signing secret goes through set_secret.
-    assert len(names) == 67
+    # the signing secret goes through set_secret; app schedules add list/add/
+    # remove/run_schedule + list_schedule_runs (72) — deliberately no tool for
+    # the machine-wide next run (the cloud's wake timer reads it over REST);
+    # the monthly AI token limit adds list/set_ai_budget (74) — deliberately no
+    # remove tool: an agent cannot remove a limit anyway (D-BUD-3); the agent
+    # guides add list_guides/get_guide (76), static reads.
+    assert len(names) == 76
 
 
 _MCP_TOOLS_GOLDEN_PATH = Path(__file__).parent / "data" / "mcp_tools_golden.json"
@@ -2931,6 +2945,57 @@ async def test_add_hook_impl_surfaces_the_daemon_refusal_unchanged():
     )
 
     assert result["error"]["code"] == "hook.exists"
+    assert result["error"]["status"] == 409
+
+
+@pytest.mark.asyncio
+async def test_schedule_impls_are_thin_projections_with_minted_keys():
+    """Writes mint an Idempotency-Key; unset knobs are omitted; reads carry no key."""
+    seen: list[tuple[str, str, str | None, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (
+                request.method,
+                request.url.raw_path.decode(),
+                request.headers.get("idempotency-key"),
+                request.content,
+            )
+        )
+        return httpx.Response(200, json={"ok": True})
+
+    client = _client(handler)
+    kw = {"name": "demo", "schedule_name": "daily"}
+    await exposure_tools._add_schedule_impl(client, **kw, cron="0 7 * * *", path="/run")
+    await exposure_tools._remove_schedule_impl(client, **kw)
+    await exposure_tools._run_schedule_impl(client, **kw)
+    await exposure_tools._list_schedules_impl(client, name="demo")
+    await exposure_tools._list_schedule_runs_impl(client, **kw, limit=5)
+
+    assert [s[:2] for s in seen] == [
+        ("POST", "/api/services/demo/schedules"),
+        ("DELETE", "/api/services/demo/schedules/daily"),
+        ("POST", "/api/services/demo/schedules/daily/run"),
+        ("GET", "/api/services/demo/schedules"),
+        ("GET", "/api/services/demo/schedules/daily/runs?limit=5"),
+    ]
+    assert json.loads(seen[0][3]) == {"name": "daily", "cron": "0 7 * * *", "path": "/run"}
+    for _, _, key, _ in seen[:3]:
+        uuid.UUID(key)
+    assert [s[2] for s in seen[3:]] == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_add_schedule_impl_surfaces_the_daemon_refusal_unchanged():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            409, json={"code": "schedule.restart_required", "message": "m", "hint": "h"}
+        )
+
+    result = await exposure_tools._add_schedule_impl(
+        _client(handler), name="demo", schedule_name="daily", cron="0 7 * * *", path="/run"
+    )
+    assert result["error"]["code"] == "schedule.restart_required"
     assert result["error"]["status"] == 409
 
 

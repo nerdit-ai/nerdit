@@ -47,6 +47,7 @@ from fastapi import APIRouter, Request
 import nerdit
 from nerdit.config.settings import _is_ip_literal, _validate_dns_name
 from nerdit.config.store import ConfigError, ConfigStore
+from nerdit.core.link.frames import ERROR_CODE_RE
 from nerdit.core.link.hosted import hosted_host, hosted_label_fits, public_address_url
 from nerdit.core.link.identity import (
     LinkIdentityError,
@@ -111,16 +112,6 @@ router = APIRouter()
 #: concurrent claims into claim-then-409 instead of a double cloud exchange.
 _LINK_MUTATION_LOCK = asyncio.Lock()
 
-#: What a cloud refusal `code` may look like before it is reflected to the
-#: caller as `cloud_code`: the frozen `link_code_*` vocabulary and this
-#: module's own `http_<status>` fallback are all lowercase machine tokens. An
-#: operator-supplied `--api-url` endpoint is UNTRUSTED — a nonconforming one
-#: could echo the submitted link code (or anything else) inside
-#: `{"error": {"code": …}}`, and reflecting that verbatim would violate the
-#: secret-value response contract. Anything outside this shape degrades to the
-#: fallback.
-_CLOUD_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
-
 #: How long the daemon waits on the cloud claim hop. Short on purpose: a claim
 #: is an interactive operator action, and the CLI is parked on it.
 _CLAIM_TIMEOUT_S = 10.0
@@ -129,6 +120,10 @@ _CLAIM_TIMEOUT_S = 10.0
 #: per-read inactivity budget, not a total one — a byte every nine seconds
 #: satisfies it forever — and the exchange runs holding the mutation lock.
 _CLAIM_TOTAL_TIMEOUT_S = 30.0
+
+#: Cloud link replies are small JSON documents. An operator-supplied
+#: `--api-url` is untrusted, so a larger answer is refused, not buffered.
+_CLOUD_MAX_BODY = 1024 * 1024
 
 #: Operator guidance per cloud refusal code. The cloud's `link_code_*`
 #: vocabulary is frozen (`nerdit-cloud` `errors.py`); anything unmapped
@@ -223,15 +218,17 @@ def _require_idempotency_key(request: Request, what: str) -> None:
 def _cloud_code(response: httpx.Response, submitted_code: str) -> str:
     """Read a safe error.code, falling back to http_<status>; never read response text.
 
-    Reject malformed tokens and case-insensitive containment of submitted_code,
-    including embedded echoes. Skip containment when no secret was submitted.
+    The `--api-url` endpoint is untrusted and could echo the submitted link
+    code. Reject codes outside `ERROR_CODE_RE` and case-insensitive containment
+    of submitted_code, including embedded echoes. Skip containment when no
+    secret was submitted.
     """
     try:
         payload = response.json()
         code = payload["error"]["code"]
     except (KeyError, TypeError, ValueError):
         return f"http_{response.status_code}"
-    if not isinstance(code, str) or not _CLOUD_CODE_RE.fullmatch(code):
+    if not isinstance(code, str) or not ERROR_CODE_RE.fullmatch(code):
         return f"http_{response.status_code}"
     if submitted_code and submitted_code.lower() in code:
         return f"http_{response.status_code}"
@@ -722,7 +719,9 @@ async def _cloud_request(
 
     Status and body handling stay with the caller. A transport failure is 502
     `link.cloud_unreachable` naming the netloc only — never the full URL (it
-    could carry an operator's paste), never a grant, never a response body.
+    could carry an operator's paste), never a grant, never a response body. A
+    content-encoded reply or a body over `_CLOUD_MAX_BODY` is 502
+    `link.cloud_protocol`.
     """
     # `transport=None` is the real network; tests inject an
     # `httpx.MockTransport` through app.state so no suite ever dials out.
@@ -738,9 +737,31 @@ async def _cloud_request(
                 timeout=_CLAIM_TIMEOUT_S, follow_redirects=False, transport=transport
             ) as http:
                 url = api_url.rstrip("/") + path
-                if payload is None:
-                    return await http.get(url)
-                return await http.post(url, json=payload)
+                method = "GET" if payload is None else "POST"
+                # Identity only: httpx inflates a whole read before yielding it
+                # and stacks encodings (`gzip, gzip`), so a few KB of compressed
+                # reply could fill memory before the cap below is checked.
+                async with http.stream(
+                    method, url, json=payload, headers={"Accept-Encoding": "identity"}
+                ) as response:
+                    encodings = response.headers.get_list("content-encoding", split_commas=True)
+                    if any(value.lower() != "identity" for value in encodings):
+                        raise _protocol_error(
+                            "The endpoint answered a compressed body; check --api-url."
+                        )
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        body += chunk
+                        if len(body) > _CLOUD_MAX_BODY:
+                            raise _protocol_error(
+                                "The endpoint answered more than 1 MiB; check --api-url."
+                            )
+        return httpx.Response(
+            response.status_code,
+            headers=response.headers,
+            content=bytes(body),
+            request=response.request,
+        )
     except (httpx.HTTPError, TimeoutError) as exc:
         raise NerditError(
             502,
@@ -1176,7 +1197,7 @@ def _linked_link_section(store: ConfigStore) -> dict[str, Any]:
             409,
             "link.not_linked",
             "This daemon is not linked to a cloud account.",
-            hint="Run 'nerdit link <code>' first — the hosted domain comes with the claim.",
+            hint="Run 'nerdit link --code' first — the hosted domain comes with the claim.",
         )
     return effective
 

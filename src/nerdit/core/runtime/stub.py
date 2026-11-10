@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
-from typing import AsyncIterator
+from typing import AsyncGenerator, AsyncIterator
 
 from nerdit.core.runtime.container import ContainerConfig
 from nerdit.core.runtime.protocol import (
@@ -64,6 +64,9 @@ class StubRuntime:
     async def inspect_state(self, container_id: str) -> ContainerStateInfo | None:
         return None
 
+    async def port_bind_ips(self, container_id: str) -> set[str] | None:
+        return None
+
     async def stats(self, container_id: str) -> ContainerStats | None:
         # There is no Docker to sample. `None` — never a zero-filled
         # `ContainerStats`, which the /stats route would surface as a live but
@@ -91,7 +94,8 @@ class StubRuntime:
         tag: str,
         dockerfile: str | None = None,
         build_args: Mapping[str, str] | None = None,
-    ) -> AsyncIterator[str]:
+        registry_auth: bool = True,
+    ) -> AsyncGenerator[str, None]:
         raise ContainerRuntimeError("Docker is not available. Start Docker and restart the daemon.")
         # Make this an async generator
         yield  # pragma: no cover

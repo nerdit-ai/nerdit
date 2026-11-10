@@ -18,6 +18,7 @@ import json
 import re
 import zipfile
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -25,7 +26,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from nerdit.config.project import MAX_VOLUMES
-from nerdit.config.settings import ServicesSettings
+from nerdit.config.settings import ContainerSettings, ServicesSettings
 from nerdit.core.models import sanitize_model_name
 from nerdit.core.runtime.protocol import BuildError
 from nerdit.core.services import ServiceController
@@ -36,7 +37,7 @@ from nerdit.daemon.errors import RequestIdMiddleware, register_error_handlers
 from nerdit.daemon.middleware import ScopedTokenAuthMiddleware
 from nerdit.daemon.routes.deploy import router as deploy_router
 from nerdit.db.models import ApiToken, Job, JobKind, JobStatus, SecretClaim, TokenRole
-from nerdit.db.queries import ServiceNameClaimed
+from nerdit.db.queries import ServiceNameClaimed, ServiceNameComposed
 
 LEGACY = "legacy-global"
 SUB_RAW = "sub-raw"
@@ -114,8 +115,10 @@ def _make_app(queries: AsyncMock, tmp_path, *, with_audit: bool = False) -> Fast
     app.include_router(deploy_router)
     app.state.queries = queries
     settings = MagicMock()
+    settings.containers = ContainerSettings()
     settings.daemon.max_upload_bytes = 10 * 1024 * 1024
     settings.daemon.upload_dir = str(tmp_path / "uploads")
+    settings.daemon.max_concurrent_ingress = 4
     app.state.settings = settings
     if with_audit:
         app.add_middleware(AuditMiddleware, get_queries=lambda: queries, get_event_bus=lambda: None)
@@ -367,6 +370,185 @@ def test_dockerfile_start_override_persisted(tmp_path):
     job = q.reserve_service_for_token.call_args.args[0]
     cfg = json.loads(job.config)
     assert cfg["command"] == "./run.sh"
+
+
+_FOREIGN_DOCKERFILES = {
+    "from": "FROM nerdit-app/other:1\n",
+    "lowercase-platform-alias": "from --platform=$BUILDPLATFORM nerdit-app/other:1 AS b\n",
+    "docker-io": "FROM docker.io/nerdit-app/other@sha256:" + "a" * 64 + "\n",
+    "continuation": "FROM \\\n  nerdit-app/other:1\n",
+    "copy-from": "FROM python:3.11-slim\nCOPY --link --from=nerdit-app/other:1 /app /app\n",
+    "mount-from": "FROM python:3.11-slim\n"
+    "RUN --mount=type=bind,from=nerdit-app/other:1,target=/x true\n",
+    "arg-default": "ARG BASE=nerdit-app/other:1\nFROM ${BASE}\n",
+    "expansion-default": "FROM ${BASE:-nerdit-app/other:1}\n",
+    "variable-host": "ARG REG=docker.io\nFROM ${REG}/nerdit-app/other:1\n",
+    # BuildKit's lexer drops these before it resolves the name.
+    "quoted": 'FROM "nerdit-app"/other:1\n',
+    "escaped": "FROM nerdit\\-app/other:1\n",
+    "split-name": "FROM nerdit-ap\\\n# note\n\np/other:1\n",
+    "backtick-escape": "# escape=`\nFROM nerdit-ap`\np/other:1\n",
+}
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    "dockerfile", list(_FOREIGN_DOCKERFILES.values()), ids=list(_FOREIGN_DOCKERFILES)
+)
+def test_submitter_dockerfile_on_another_apps_image_is_422(tmp_path, dockerfile, dry_run):
+    """F101: refused before any row write, dry run included."""
+    q = _queries()
+    post = _dry_post if dry_run else _post
+    resp = post(_client(q, tmp_path), _zip({"Dockerfile": dockerfile}))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "deploy.foreign_base_image"
+    assert "nerdit-app/other" in resp.json()["message"]
+    q.reserve_service_for_token.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("raw", "dockerfile"),
+    [
+        (SUB_RAW, "FROM nerdit-app/demo:1\n"),  # own repo
+        (
+            SUB_RAW,
+            "FROM python:3.11 AS nerdit\nFROM scratch\n"
+            "COPY --from=nerdit /a /a\nCOPY --from=0 /b /b\n",
+        ),
+        (LEGACY, "FROM nerdit-app/other:1\n"),  # admin
+    ],
+    ids=["own-repo", "stage-alias", "admin"],
+)
+def test_dockerfile_base_image_allowed(tmp_path, raw, dockerfile):
+    resp = _post(_client(_queries(), tmp_path), _zip({"Dockerfile": dockerfile}), raw=raw)
+    assert resp.status_code == 201, resp.text
+
+
+_CACHE_MOUNT_DOCKERFILES = {
+    "cache": "RUN --mount=type=cache,target=/root/.cache/pip pip install x\n",
+    "reordered-uppercase": "RUN --mount=target=/root/.npm,type=CACHE npm ci\n",
+    "continuation": "RUN --mount=target=/x,\\\n    type=cache true\n",
+    "quoted": 'RUN --mount="target=/a b,type=cache" true\n',
+    "variable-type": "ARG T=cache\nRUN --mount=type=$T,target=/x true\n",
+}
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    "run", list(_CACHE_MOUNT_DOCKERFILES.values()), ids=list(_CACHE_MOUNT_DOCKERFILES)
+)
+def test_submitter_dockerfile_with_a_cache_mount_is_422(tmp_path, run, dry_run):
+    """F41: the node-wide BuildKit cache is refused before any row write."""
+    q = _queries()
+    post = _dry_post if dry_run else _post
+    resp = post(_client(q, tmp_path), _zip({"Dockerfile": "FROM python:3.12\n" + run}))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "deploy.cache_mount_forbidden"
+    assert "--mount=type=cache" in resp.json()["hint"]
+    q.reserve_service_for_token.assert_not_awaited()
+
+
+_FRONTEND_DOCKERFILES = {
+    "custom": "# syntax=evil.example/frontend:1\nFROM python:3.12\n",
+    "bom-uppercase": "\ufeff#SYNTAX = evil/x\nFROM python:3.12\n",
+    "c-style": "// syntax=evil/x\nFROM python:3.12\n",
+    "lookalike": "# syntax=ghcr.io/docker/dockerfile:1\nFROM python:3.12\n",
+    "json": '#!/bin/x\n{"syntax": "evil/x"}\n',
+}
+
+
+@pytest.mark.parametrize(
+    "dockerfile", list(_FRONTEND_DOCKERFILES.values()), ids=list(_FRONTEND_DOCKERFILES)
+)
+def test_submitter_dockerfile_with_a_custom_frontend_is_422(tmp_path, dockerfile):
+    """F41: a custom frontend could emit any cache mount the text scan cannot see."""
+    q = _queries()
+    resp = _post(_client(q, tmp_path), _zip({"Dockerfile": dockerfile}))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "deploy.custom_frontend_forbidden"
+    q.reserve_service_for_token.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("raw", "run"),
+    [
+        (SUB_RAW, "RUN --mount=type=bind,target=/root/.cache true\n"),
+        (SUB_RAW, "RUN --mount=type=secret,id=tok cat /run/secrets/tok\n"),
+        (SUB_RAW, "# RUN --mount=type=cache,target=/root/.cache/pip true\nRUN true\n"),
+        (SUB_RAW, "RUN true \\\n  # --mount=type=cache,target=/x\n  && true\n"),
+        (LEGACY, "RUN --mount=type=cache,target=/root/.cache/pip true\n"),  # admin
+    ],
+    ids=["bind", "secret", "commented-out", "comment-in-continuation", "admin-cache"],
+)
+def test_dockerfile_mount_allowed(tmp_path, raw, run):
+    dockerfile = "FROM python:3.12\n" + run
+    resp = _post(_client(_queries(), tmp_path), _zip({"Dockerfile": dockerfile}), raw=raw)
+    assert resp.status_code == 201, resp.text
+
+
+@pytest.mark.parametrize(
+    ("raw", "syntax"),
+    [
+        (SUB_RAW, "# syntax=docker/dockerfile:1"),
+        (SUB_RAW, "#syntax = docker.io/docker/dockerfile:1.7-labs"),
+        (SUB_RAW, "# syntax=docker/dockerfile@sha256:" + "a" * 64),
+        (LEGACY, "# syntax=evil.example/frontend:1"),  # admin
+    ],
+    ids=["official", "official-docker-io", "official-digest", "admin-custom"],
+)
+def test_dockerfile_frontend_allowed(tmp_path, raw, syntax):
+    dockerfile = syntax + "\nFROM python:3.12\n"
+    resp = _post(_client(_queries(), tmp_path), _zip({"Dockerfile": dockerfile}), raw=raw)
+    assert resp.status_code == 201, resp.text
+
+
+def test_dockerfile_scan_reads_build_args_and_refuses_an_unreadable_file(tmp_path):
+    from nerdit.core.builder import BuildPlan
+    from nerdit.daemon.auth import Principal
+    from nerdit.daemon.deploy_pipeline import _reject_foreign_base_image
+    from nerdit.daemon.errors import NerditError
+
+    sub = Principal(token_id="tok-sub", name="s", role=TokenRole.submitter)
+    plan = BuildPlan(
+        language="dockerfile",
+        dockerfile_name="Dockerfile",
+        dockerfile_text=None,
+        port=None,
+        start_command=None,
+    )
+    (tmp_path / "Dockerfile").write_text("ARG BASE\nFROM ${BASE}\n")
+    with pytest.raises(NerditError) as exc:
+        _reject_foreign_base_image(
+            sub, "tok-sub", plan, tmp_path, "demo", {"BASE": "nerdit-app/other:1"}
+        )
+    assert exc.value.code == "deploy.foreign_base_image"
+    (tmp_path / "Dockerfile").unlink()
+    (tmp_path / "Dockerfile").symlink_to(tmp_path / "elsewhere")
+    (tmp_path / "elsewhere").write_text("FROM nerdit-app/other:1\n")
+    with pytest.raises(NerditError) as exc:
+        _reject_foreign_base_image(sub, "tok-sub", plan, tmp_path, "demo", {})
+    assert exc.value.code == "deploy.unsafe_source_file"
+    # An admin deploying a submitter's row is judged as that owner.
+    admin = Principal(token_id="tok-admin", name="a", role=TokenRole.admin)
+    with pytest.raises(NerditError):
+        _reject_foreign_base_image(admin, "tok-sub", plan, tmp_path, "demo", {})
+    _reject_foreign_base_image(admin, None, plan, tmp_path, "demo", {})
+    # The cache-mount refusal follows the same owner rule; a generated
+    # Dockerfile is never scanned.
+    (tmp_path / "Dockerfile").unlink()
+    (tmp_path / "Dockerfile").write_text("FROM x\nRUN --mount=type=cache,target=/c true\n")
+    with pytest.raises(NerditError) as exc:
+        _reject_foreign_base_image(admin, "tok-sub", plan, tmp_path, "demo", {})
+    assert exc.value.code == "deploy.cache_mount_forbidden"
+    _reject_foreign_base_image(admin, None, plan, tmp_path, "demo", {})
+    generated = BuildPlan(
+        language="python",
+        dockerfile_name="Dockerfile",
+        dockerfile_text="FROM python:3.12-slim\n",
+        port=8000,
+        start_command=None,
+    )
+    _reject_foreign_base_image(sub, "tok-sub", generated, tmp_path, "demo", {})
 
 
 def test_node_deploy_has_no_command(tmp_path):
@@ -1334,6 +1516,23 @@ def test_rollback_swaps_to_previous(tmp_path):
     assert kwargs["status"] is JobStatus.restarting
 
 
+def test_rollback_rechecks_the_owners_quota(tmp_path):
+    """F5: a rollback reactivates the row, so the owner (not the actor) is charged."""
+    existing = _svc_with_config(
+        {"image": "nerdit-app/demo:2", "previous_image": "nerdit-app/demo:1"},
+        owner="someone-else",
+    )
+    q = _queries(existing)
+    q.update_service_config_guarded = AsyncMock(
+        side_effect=QuotaExceeded("max_concurrent_jobs", limit=0, current=1)
+    )
+    resp = _client(q, tmp_path).post("/deploy/demo/rollback", headers=_auth(LEGACY))
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["code"] == "quota_exceeded"
+    kwargs = q.update_service_config_guarded.call_args.kwargs
+    assert (kwargs["token_id"], kwargs["gpu_count"]) == ("someone-else", 0)
+
+
 def test_rollback_without_previous_is_409(tmp_path):
     existing = _svc_with_config({"image": "nerdit-app/demo:1", "build_version": 1})
     resp = _client(_queries(existing), tmp_path).post(
@@ -1537,26 +1736,59 @@ def test_deploy_malformed_project_toml_422(tmp_path):
     assert resp.json()["code"] == "deploy.invalid_ai"
 
 
-def test_deploy_reads_all_project_sections_once(tmp_path, monkeypatch):
-    from pathlib import Path
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "subdir"])
+def test_deploy_reads_all_project_sections_once(tmp_path, monkeypatch, nested):
+    """One bounded read per file, in a worker thread: never on the event loop (F30)."""
+    import asyncio
 
-    read_text = Path.read_text
-    reads = []
+    import nerdit.daemon.deploy_pipeline as pipeline
+
+    read_regular = pipeline._read_regular
+    on_loop = []
 
     def counted(path, *args, **kwargs):
         if path.name == "nerdit.toml":
-            reads.append(path)
-        return read_text(path, *args, **kwargs)
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(True)
+            except RuntimeError:
+                on_loop.append(False)
+        return read_regular(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", counted)
+    monkeypatch.setattr(pipeline, "_read_regular", counted)
     q = _queries()
     toml = "[deploy]\nport = 3000\n" + _AI_API_TOML + _DB_EXTERNAL_TOML
-    resp = _post(_client(q, tmp_path), _node_ai_zip(toml))
+    if not nested:
+        archive = _node_ai_zip(toml)
+    else:  # The selected subdir's own nerdit.toml is the second read.
+        app = {
+            "package.json": json.dumps({"name": "demo", "scripts": {"start": "node index.js"}}),
+            "index.js": "console.log('hi')",
+            "nerdit.toml": "[deploy]\nport = 3000\n",
+        }
+        archive = _zip(
+            {
+                "nerdit.toml": toml.replace(
+                    "[deploy]\n", '[deploy]\nbuild_settings = { subdir = "web" }\n'
+                ),
+                **{f"web/{path}": text for path, text in app.items()},
+            }
+        )
+    resp = _post(_client(q, tmp_path), archive)
     assert resp.status_code == 201, resp.text
-    assert len(reads) == 1
+    assert on_loop == [False] * (1 + nested)
     cfg = json.loads(q.reserve_service_for_token.call_args.args[0].config)
     assert cfg["ai"]["default"]["provider"] == "api"
     assert cfg["db"]["cache"]["provider"] == "external"
+
+
+def test_oversized_project_toml_is_422_before_parsing(tmp_path):
+    """A `nerdit.toml` past 1 MiB is refused unread, value-free (F30)."""
+    resp = _post(_client(_queries(), tmp_path), _node_ai_zip("#" * (1 << 20) + "\n"))
+    assert resp.status_code == 422, resp.text
+    body = resp.json()
+    assert body["code"] == "deploy.config_too_large"
+    assert body["detail"] == "nerdit.toml is larger than 1048576 bytes."
 
 
 def test_malformed_project_preserves_buildpack_error_precedence(tmp_path):
@@ -2518,6 +2750,64 @@ def test_deploy_zip_memory_and_cpu_limit_land_in_config_blob(tmp_path):
     assert cfg["cpu_limit"] == 1.5
 
 
+@pytest.mark.parametrize(
+    ("limit", "status"),
+    [
+        ('memory_limit = "2g"', 422),
+        ('memory_limit = "1024m"', 201),
+        ("cpu_limit = 2.5", 422),
+        ("cpu_limit = 2.0", 201),
+    ],
+)
+def test_deploy_limit_above_the_node_ceiling_is_refused(tmp_path, limit, status):
+    """F39: a [deploy] limit above [containers].max_* is 422; one at the ceiling deploys."""
+    q = _queries()
+    client = _client(q, tmp_path)
+    client.app.state.settings.containers = ContainerSettings(
+        max_memory_limit="1g", max_cpu_limit=2.0
+    )
+    resp = _post_name_only(client, _deploy_zip(f'[deploy]\nname = "demo"\n{limit}\n'))
+    assert resp.status_code == status, resp.text
+    if status == 422:
+        assert resp.json()["code"] == "deploy.limit_too_large"
+        q.reserve_service_for_token.assert_not_called()
+
+
+def test_deploy_limit_error_names_only_the_value_and_the_ceiling(tmp_path):
+    client = _client(_queries(), tmp_path)
+    client.app.state.settings.containers = ContainerSettings(max_memory_limit="16g")
+    resp = _post_name_only(client, _deploy_zip('[deploy]\nname = "demo"\nmemory_limit = "32g"\n'))
+    assert resp.json()["message"] == "memory_limit 32g is above the node ceiling 16g."
+    # No section name: a project apply sets it under [services.<name>], not [deploy].
+    assert resp.json()["hint"] == (
+        "Set memory_limit to at most 16g, or ask the operator to raise "
+        "[containers].max_memory_limit."
+    )
+
+
+def test_redeploy_keeps_a_stored_limit_above_a_lowered_ceiling(tmp_path):
+    """F39: a carried-forward (or re-declared) stored value is clamped at launch, never refused."""
+    existing = Job(
+        id="svc-1",
+        service_name="demo",
+        name="demo",
+        kind=JobKind.service,
+        gpu_count=0,
+        submitted_by_token="tok-sub",
+        config=json.dumps(
+            {"image": "nerdit-app/demo:1", "build_version": 1, "port": 8000, "memory_limit": "2g"}
+        ),
+    )
+    q = _queries(existing)
+    client = _client(q, tmp_path)
+    client.app.state.settings.containers = ContainerSettings(max_memory_limit="1g")
+    assert _post(client, _node_zip()).status_code == 201
+    toml = '[deploy]\nname = "demo"\nmemory_limit = "2g"\n'
+    assert _post_name_only(client, _deploy_zip(toml)).status_code == 201
+    cfg = json.loads(q.update_service_config_guarded.call_args.args[1])
+    assert cfg["memory_limit"] == "2g"
+
+
 def test_deploy_zip_invalid_memory_limit_fails_loud(tmp_path):
     """P13 WP5: a previously-ignored invalid value now 422s via the fail-loud validator."""
     q = _queries()
@@ -2759,6 +3049,53 @@ def test_redeploy_over_an_unchanged_foreign_binding_passes(tmp_path):
     q.update_service_config_guarded = AsyncMock(return_value=True)
     resp = _post(_client(q, tmp_path), _node_ai_zip(_DB_MANAGED_TOML))
     assert resp.status_code == 201, resp.text
+    # A pre-pin binding is never pinned blindly to whatever row holds the name
+    # now: that would launder a recreate (F58). Launch's owner rule decides.
+    cfg = json.loads(q.update_service_config_guarded.call_args.args[1])
+    assert "database_id" not in cfg["db"]["default"]
+
+
+def test_redeploy_carries_the_pin_of_an_unchanged_foreign_binding(tmp_path):
+    """The toml never carries `database_id`, so the carry-forward comparison
+    ignores it on both sides and the prior pin survives the redeploy."""
+    pinned = {"provider": "managed", "database": "pg", "database_id": "db-1"}
+    q = _queries_with_db(
+        _db_row(owner="tok-other"), _redeploy_existing({"db": {"default": pinned}})
+    )
+    q.update_service_config_guarded = AsyncMock(return_value=True)
+    resp = _post(_client(q, tmp_path), _node_ai_zip(_DB_MANAGED_TOML))
+    assert resp.status_code == 201, resp.text
+    cfg = json.loads(q.update_service_config_guarded.call_args.args[1])
+    assert cfg["db"]["default"] == pinned
+
+
+@pytest.mark.parametrize(
+    ("db_owner", "raw"),
+    [("tok-other", SUB_RAW), ("tok-other", LEGACY), ("tok-sub", SUB_RAW)],
+    ids=["owner-foreign-row", "admin-foreign-row", "owner-own-row"],
+)
+def test_redeploy_never_repins_a_stale_binding(tmp_path, db_owner, raw):
+    """F58: an unchanged toml carries a stale pin forward as-is, whoever
+    redeploys. Re-pinning it would hand the app whatever row now holds the
+    name; launch refuses it until the binding is removed and added again."""
+    stale = {"provider": "managed", "database": "pg", "database_id": "db-old"}
+    q = _queries_with_db(_db_row(owner=db_owner), _redeploy_existing({"db": {"default": stale}}))
+    q.update_service_config_guarded = AsyncMock(return_value=True)
+    resp = _post(_client(q, tmp_path), _node_ai_zip(_DB_MANAGED_TOML), raw=raw)
+    assert resp.status_code == 201, resp.text
+    cfg = json.loads(q.update_service_config_guarded.call_args.args[1])
+    assert cfg["db"]["default"] == stale
+
+
+def test_deploy_refuses_a_caller_supplied_database_id(tmp_path):
+    """Only the gate writes the pin; a toml that sets one could aim it anywhere."""
+    q = _queries_with_db(_db_row(owner="tok-other"))
+    toml = _DB_MANAGED_TOML + 'database_id = "db-1"\n'
+    resp = _post(_client(q, tmp_path), _node_ai_zip(toml))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "deploy.invalid_db"
+    assert "database_id" in resp.json()["message"]
+    q.reserve_service_for_token.assert_not_called()
 
 
 def test_redeploy_that_changes_a_foreign_binding_is_refused(tmp_path):
@@ -2787,7 +3124,9 @@ def test_deploy_persists_db_spec(tmp_path):
     resp = _post(_client(q, tmp_path), _node_ai_zip(_DB_MANAGED_TOML))
     assert resp.status_code == 201, resp.text
     cfg = json.loads(q.reserve_service_for_token.call_args.args[0].config)
-    assert cfg["db"] == {"default": {"provider": "managed", "database": "pg"}}
+    assert cfg["db"] == {
+        "default": {"provider": "managed", "database": "pg", "database_id": "db-1"}
+    }
 
 
 def test_deploy_invalid_db_url_rejected(tmp_path):
@@ -2851,7 +3190,9 @@ def test_redeploy_db_declared_replaces_and_drops_marker(tmp_path):
     q.update_service_config_guarded = AsyncMock(side_effect=_apply)
     resp = _post(_client(q, tmp_path), _node_ai_zip(_DB_MANAGED_TOML))
     assert resp.status_code == 201, resp.text
-    assert _apply.cfg["db"] == {"default": {"provider": "managed", "database": "pg"}}
+    assert _apply.cfg["db"] == {
+        "default": {"provider": "managed", "database": "pg", "database_id": "db-1"}
+    }
     assert "db_source" not in _apply.cfg
     assert resp.json()["overwrote_api_config"] is True
 
@@ -3855,11 +4196,44 @@ def test_claim_raced_into_the_transaction_maps_to_409(tmp_path):
     assert resp.json()["code"] == "service.name_claimed"
 
 
+def test_fresh_composed_name_422_before_extract_and_admin_proceeds(tmp_path):
+    """(F75) A NEW non-admin legacy name may not hold `--`, the project label separator."""
+    q = _queries()
+    resp = _post(_client(q, tmp_path), _node_zip(), name="api--blog")
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "service.name_composed"
+    q.reserve_service_for_token.assert_not_called()
+    assert not (tmp_path / "uploads").exists()  # refused before the upload is unpacked
+    resp = _post(_client(q, tmp_path), _node_zip(), raw=LEGACY, name="api--blog")
+    assert resp.status_code == 201, resp.text
+
+
+def test_composed_name_refused_by_the_transaction_maps_to_422(tmp_path):
+    q = _queries()
+    q.reserve_service_for_token = AsyncMock(side_effect=ServiceNameComposed("demo"))
+    resp = _post(_client(q, tmp_path), _node_zip())
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "service.name_composed"
+
+
 def test_redeploy_never_reads_the_claim(tmp_path):
     q = _queries(_redeploy_existing())
     resp = _post(_client(q, tmp_path), _node_zip())
     assert resp.status_code == 201, resp.text
     q.get_secret_claim.assert_not_awaited()
+
+
+def test_zip_redeploy_of_a_grandfathered_composed_row_by_its_submitter(tmp_path):
+    """(F75) An existing non-admin `api--blog` row takes the redeploy path: no
+    pre-ingress `--` refusal, no reserve."""
+    existing = _redeploy_existing().model_copy(
+        update={"service_name": "api--blog", "name": "api--blog"}
+    )
+    q = _queries(existing)
+    q.reserve_service_for_token = AsyncMock(side_effect=ServiceNameComposed("api--blog"))
+    resp = _post(_client(q, tmp_path), _node_zip(), name="api--blog")
+    assert resp.status_code == 201, resp.text
+    q.reserve_service_for_token.assert_not_awaited()
 
 
 def test_build_context_walk_runs_off_the_event_loop(tmp_path, monkeypatch):
@@ -3882,3 +4256,29 @@ def test_build_context_walk_runs_off_the_event_loop(tmp_path, monkeypatch):
     resp = _post(_client(_queries(), tmp_path), _node_zip())
     assert resp.status_code == 201, resp.text
     assert seen == [False]
+
+
+# --- F48: daemon-reserved shared keys -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "toml",
+    [
+        _AI_SHARED_TOML.replace("OPENAI_KEY", "PK"),
+        _DB_EXTERNAL_TOML.replace("${secrets.REDIS_PW}", "${secrets.shared.PK}"),
+        _EDGE_AUTH_TOML.replace("${secrets.APP_PW}", "${vars.shared.PK}"),
+    ],
+    ids=["ai", "db", "edge_auth"],
+)
+@pytest.mark.parametrize("raw", [SUB_RAW, LEGACY])
+def test_deploy_refuses_a_daemon_reserved_shared_ref(tmp_path, toml, raw):
+    """A gateway provider key is refused to every binding, before the plan and for admins."""
+    q = _queries()
+    q.list_ai_routes = AsyncMock(return_value=[SimpleNamespace(api_key_ref="${secrets.shared.PK}")])
+    for post in (_dry_post, _post):
+        resp = post(_client(q, tmp_path), _node_ai_zip(toml), raw=raw)
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["code"] == "secret.reserved_for_daemon"
+        assert resp.json()["keys"] == ["PK"]
+    q.reserve_service_for_token.assert_not_called()
+    assert _shared_referenced_calls(q) == []

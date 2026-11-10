@@ -143,7 +143,8 @@ async def test_set_calls_client_and_prints_names_only(fake_client, capsys):
     assert "s3cret" not in out  # values are never shown
 
 
-def test_set_command_rejects_pair_without_equals(fake_client):
+def test_set_command_rejects_pair_without_equals(fake_client, monkeypatch):
+    monkeypatch.delenv("NOEQUALS", raising=False)
     with pytest.raises(typer.Exit):
         secrets_set("demo", ["NOEQUALS"])
     assert fake_client.calls == []

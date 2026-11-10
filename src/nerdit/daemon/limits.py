@@ -38,12 +38,26 @@ _MAX_DIAGNOSE_TAIL = 200
 # via `GET /events?since_id=…` — never a silently truncated replay.
 MAX_SSE_REPLAY = 1000
 
-# Global concurrency cap on `/events/stream`. Mirrors `WAIT_CONCURRENCY_MAX`
-# and for the same reason: an SSE connection is held open indefinitely, so an
-# uncapped stream route is a cheap connection-exhaustion vector on a LAN daemon.
-# A saturated daemon emits one `feed.saturated` frame and closes, which is
-# agent-branchable, rather than accepting a connection it cannot serve.
+# Global concurrency cap on `/events/stream` (and `/audit/stream`, which draws
+# on the same budget). An SSE connection is held open for up to
+# `STREAM_MAX_LIFETIME_S`, so an uncapped stream route is a cheap
+# connection-exhaustion vector on a LAN daemon. A saturated daemon emits one
+# `feed.saturated` frame and closes rather than accepting a connection it
+# cannot serve.
 EVENTS_STREAM_CONCURRENCY_MAX = 32
+
+# Concurrent streams one principal may hold on each stream budget, so one token
+# cannot starve every other client (F71/F117). Keyed on the token id
+# (`link:<node_id>` for the tunnel), else the role: LOCAL and the legacy token
+# share the `admin` bucket.
+# ponytail: per process, not per cluster.
+STREAM_PER_PRINCIPAL_MAX = 8
+
+# A stream ends with `*.closed` / `max_lifetime` after this long (checked on a
+# 15 s tick); clients resume with `Last-Event-ID` (events) or `since_id` (logs).
+# Kept below the tunnel mux's `stream_absolute_timeout_s` (3600 in node-link/v1)
+# so tunnel clients get the frame rather than the mux's `stream_error`.
+STREAM_MAX_LIFETIME_S = 3300.0
 
 # --- Audit & log queryability -------------------------------------
 
@@ -60,7 +74,7 @@ EVENTS_STREAM_CONCURRENCY_MAX = 32
 # entirely, so the prefix is literal at both layers.
 _ACTION_PREFIX_MAX = 40
 
-# Global concurrency cap on `/services/{ident}/logs/stream`. Its own object,
+# Global concurrency cap on `/services/{ident}/logs/stream`. Its own budget,
 # never shared with `EVENTS_STREAM_CONCURRENCY_MAX`: the two streams are
 # independent resources and one saturating the other would be a surprise.
 LOGS_STREAM_CONCURRENCY_MAX = 32

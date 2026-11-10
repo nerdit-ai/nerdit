@@ -54,12 +54,15 @@ from nerdit.core.secrets import (
 from nerdit.core.services import ServiceController
 from nerdit.core.variables import load_scoped
 from nerdit.core.workload import WorkloadManager
+from nerdit.daemon.secret_scope import daemon_reserved_shared_keys
 from nerdit.db.models import GpuVendor
+from nerdit.utils.net import dial_host
 
 if TYPE_CHECKING:
     from datetime import datetime
 
     from nerdit.config.settings import DaemonSettings, NerditSettings
+    from nerdit.config.store import ConfigStore
     from nerdit.core.discovery import GpuBackend
     from nerdit.core.events import EventBus
     from nerdit.core.runtime.protocol import ContainerRuntime
@@ -153,24 +156,13 @@ def resolve_hostname(settings: NerditSettings) -> str:
 
 
 def resolve_dashboard_upstream(settings: NerditSettings) -> str:
-    """Resolve the apex dial host:port.
+    """Resolve the Caddy dial `host:port` of the dashboard-apex catch-all.
 
-    The dashboard-apex catch-all reverse-proxies to the daemon. Dial loopback
-    when the daemon listens on all-interfaces/unset (reachable from the
-    co-located Caddy); dial an explicit non-loopback host verbatim so
-    `127.0.0.1` wouldn't miss the listener. Host/port policy lives here, out
-    of the proxy module.
+    It is the daemon's own listener (`dial_host`), so the co-located Caddy never
+    misses a specific-interface bind. Host/port policy lives here, out of the
+    proxy module.
     """
-    daemon_host = settings.daemon.host
-    # Normalize the various all-interfaces spellings — incl. the bracketed IPv6
-    # form `[::]` some tooling uses — before deciding to dial loopback; a raw
-    # `[::]` upstream is not a reachable destination and would 502 every apex
-    # request. A specific non-loopback host is dialed verbatim.
-    daemon_host_norm = daemon_host.strip().strip("[]")
-    apex_dial_host = (
-        "127.0.0.1" if daemon_host_norm in ("0.0.0.0", "::", "::0", "") else daemon_host
-    )
-    return f"{apex_dial_host}:{settings.daemon.port}"
+    return f"{dial_host(settings.daemon.host)}:{settings.daemon.port}"
 
 
 def build_proxy_manager(
@@ -279,18 +271,23 @@ def build_edge_auth_resolver(
     return resolve
 
 
-def build_controllers(
+def build_controllers(  # noqa: PLR0913 - one boot-time collaborator each
     settings: NerditSettings,
     runtime: ContainerRuntime,
     queries: Queries,
     event_bus: EventBus,
     proxy_manager: ProxyManager,
     secret_manager: SecretManager,
+    config_store: ConfigStore,
 ) -> tuple[ModelController, DataController, ServiceController, WorkloadManager, EventRecorder]:
     """Construct backend-registered controllers and the workload manager.
 
     Rows select backends through config['backend']; lifecycle hooks are backend
-    agnostic. Model and database bridge reachability both use models.bridge_host.
+    agnostic. Model and database bridge reachability both use models.bridge_host;
+    model ports are published there only in the direct posture
+    (`models.direct_bridge_access`, or the AI gateway off).
+    `config_store` is the file a restart will load: the F48 launch backstop
+    reserves its staged notification refs too, not only the running ones.
     """
     # One EventRecorder per daemon, built beside the EventBus: it
     # inserts the durable `events` row and then tees to the (lossy) bus.
@@ -320,6 +317,7 @@ def build_controllers(
         data_dir=str(Path(settings.data_dir).expanduser()),
         event_bus=event_bus,
         events=event_recorder,
+        publish_on_bridge=settings.models.direct_bridge_access or not settings.ai_gateway.enabled,
     )
     postgres_backend = PostgresBackend(
         image=settings.databases.postgres_image,
@@ -359,6 +357,8 @@ def build_controllers(
         events=event_recorder,
         ai_gateway=settings.ai_gateway,
         link=settings.link,
+        reserved_shared_keys=partial(daemon_reserved_shared_keys, queries, settings, config_store),
+        bridge_bind_ip=settings.models.bridge_bind_ip,
     )
     workload_manager = WorkloadManager(
         service_controller,
@@ -374,17 +374,8 @@ def build_controllers(
 
 
 def _loopback_base_url(daemon: DaemonSettings) -> str:
-    """Build a dialable URL for replaying tunnel streams to this daemon.
-
-    Use loopback for wildcard bind addresses, preserve explicit hosts and bracket
-    IPv6 literals, including already-bracketed input.
-    """
-    host_norm = daemon.host.strip().strip("[]")
-    if host_norm in ("0.0.0.0", "::", "::0", ""):
-        return f"http://127.0.0.1:{daemon.port}"
-    if ":" in host_norm:
-        return f"http://[{host_norm}]:{daemon.port}"
-    return f"http://{host_norm}:{daemon.port}"
+    """Build the URL tunnel streams replay to: this daemon's own listener."""
+    return f"http://{dial_host(daemon.host)}:{daemon.port}"
 
 
 async def build_license_state(

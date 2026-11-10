@@ -262,6 +262,7 @@ def _make_app(  # noqa: PLR0913 - a test harness knob per fact under test
     with_audit: bool = False,
     with_idempotency: bool = False,
     acme_enabled: bool | None = None,
+    suffixes: list[str] | None = None,
 ) -> FastAPI:
     app = FastAPI()
     register_error_handlers(app)
@@ -279,6 +280,7 @@ def _make_app(  # noqa: PLR0913 - a test harness knob per fact under test
         public_port=public_port,
         hostname_override=None,
         extra_hostnames=[],
+        submitter_domain_suffixes=suffixes,
     )
     # ``None`` leaves the block ABSENT — the pre-WP2 settings shape, which is
     # what pins the ``getattr`` chain's fail-closed default. ``False``/``True``
@@ -940,6 +942,60 @@ def test_a_submitter_acme_denial_is_audited_by_digest() -> None:
     # Still a digest, never the bytes as sent — the gate fires before validation.
     assert DOMAIN not in json.dumps(params)
     assert q.domain_table == {}
+
+
+# --- (F108) [proxy].submitter_domain_suffixes ---------------------------------
+
+
+@pytest.mark.parametrize("domain", ["foo.apps.test", "apps.test", "a.b.apps.test"])
+def test_a_submitter_binds_under_an_allowed_suffix(domain: str) -> None:
+    q = _queries(_svc())
+
+    response = _put(_client(q, suffixes=["apps.test"]), domain=domain)
+
+    assert response.status_code == 200, response.text
+    assert domain in q.domain_table
+
+
+@pytest.mark.parametrize(
+    ("suffixes", "domain"),
+    [(["apps.test"], "foo.other.test"), (["apps.test"], "evilapps.test"), ([], "foo.apps.test")],
+)
+def test_a_submitter_is_refused_outside_the_suffixes(suffixes: list[str], domain: str) -> None:
+    """A non-admin name outside the operator's suffixes never reaches the row;
+    ``[]`` refuses every non-admin binding (it is not ``None``)."""
+    q = _queries(_svc())
+
+    response = _put(_client(q, suffixes=suffixes, with_audit=True), domain=domain)
+
+    assert response.status_code == 403, response.text
+    body = response.json()
+    assert body["code"] == "domain.suffix_forbidden"
+    assert body["reason"] == "suffix_forbidden"
+    assert body["message"] == (
+        f"Domain '{domain}' is not under a suffix this node allows for non-admin tokens."
+    )
+    q.add_service_domain.assert_not_awaited()
+    assert q.domain_table == {}
+    row = q.insert_audit_log.await_args_list[-1].kwargs
+    assert (row["action"], row["result"]) == ("domain.added", "denied")
+    assert json.loads(row["params_redacted"])["domain"] == domain
+
+
+def test_an_admin_is_never_suffix_restricted() -> None:
+    q = _queries(_svc(owner="tok-other"))
+
+    response = _put(_client(q, suffixes=[]), ADMIN_RAW, domain="foo.other.test")
+
+    assert response.status_code == 200, response.text
+
+
+def test_unset_suffixes_leave_submitters_unrestricted() -> None:
+    q = _queries(_svc())
+
+    response = _put(_client(q, suffixes=None), domain="foo.other.test")
+
+    assert response.status_code == 200, response.text
 
 
 def test_a_submitter_binds_an_internal_ca_domain_exactly_as_before() -> None:
@@ -1610,6 +1666,20 @@ def test_add_domain_refused_on_a_hosted_only_app() -> None:
     assert response.json()["code"] == "share.hosted_only_conflict"
     assert "nerdit share demo --local-route" in response.json()["hint"]
     q.add_service_domain.assert_awaited_once()
+
+
+def test_add_domain_past_the_per_service_cap_is_a_409() -> None:
+    """F118: the insert counts under its own lock; the route maps the refusal."""
+    q = _queries(_svc())
+    q.add_service_domain = AsyncMock(return_value=("limit_reached", None))
+
+    response = _put(_client(q))
+
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert body["code"] == "domain.limit_reached"
+    assert "16" in body["message"]
+    assert "nerdit domains remove demo" in body["hint"]
 
 
 def test_add_domain_on_a_hosted_only_app_still_validates_the_name_first() -> None:

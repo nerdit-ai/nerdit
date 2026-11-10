@@ -17,8 +17,64 @@ from ._base import (
     QueriesBase,
     ServiceNameClaimed,
     ServiceNameTaken,
+    _refuse_composed_legacy_name,
     _serialized,
 )
+
+
+async def _quota_check_locked(
+    q: QueriesBase,
+    token_id: str,
+    gpu_count: int,
+    *,
+    exclude_job_id: str | None = None,
+    concurrency: bool = True,
+) -> None:
+    """Check the owner's caps inside the caller's BEGIN IMMEDIATE transaction.
+
+    Count the token's rows in every active status, minus `exclude_job_id`, then add
+    this row: one more job and `gpu_count` GPUs. A `link:` id takes `q.link_caps`; a
+    missing or revoked token row caps both at 0 (F77), as `count_active_jobs_public`
+    does. The caller skips the check for a NULL (admin-owned) owner and owns commit
+    and rollback.
+
+    Args:
+        exclude_job_id: The row being rewritten or reactivated, so it is charged once.
+        concurrency: False checks GPUs only, for a config edit that activates nothing.
+
+    Raises:
+        QuotaExceeded: A cap would be breached; concurrency is checked first.
+    """
+    from nerdit.daemon.auth import QuotaExceeded, is_link_token_id
+
+    conn = q._db.conn
+    max_gpus: int | None
+    max_concurrent: int | None
+    if is_link_token_id(token_id):
+        max_gpus, max_concurrent = q.link_caps
+    else:
+        cursor = await conn.execute(
+            "SELECT max_gpus, max_concurrent_jobs FROM api_tokens WHERE id = ? AND revoked = 0",
+            (token_id,),
+        )
+        caps = await cursor.fetchone()
+        max_gpus, max_concurrent = (
+            (caps["max_gpus"], caps["max_concurrent_jobs"]) if caps else (0, 0)
+        )
+
+    placeholders = ",".join("?" for _ in _ACTIVE_STATUSES)
+    cursor = await conn.execute(
+        f"SELECT COUNT(*) AS jobs, COALESCE(SUM(gpu_count), 0) AS gpus FROM jobs "
+        f"WHERE submitted_by_token = ? AND id IS NOT ? AND status IN ({placeholders})",
+        (token_id, exclude_job_id, *_ACTIVE_STATUSES),
+    )
+    counts = cast(sqlite3.Row, await cursor.fetchone())
+    active_jobs, active_gpus = counts["jobs"], counts["gpus"]
+
+    if concurrency and max_concurrent is not None and active_jobs + 1 > max_concurrent:
+        raise QuotaExceeded("max_concurrent_jobs", limit=max_concurrent, current=active_jobs)
+    if max_gpus is not None and active_gpus + gpu_count > max_gpus:
+        raise QuotaExceeded("max_gpus", limit=max_gpus, current=active_gpus)
 
 
 class WorkloadQueries(QueriesBase):
@@ -124,39 +180,6 @@ class WorkloadQueries(QueriesBase):
         await self._db.conn.commit()
         return job
 
-    async def _check_quota_locked(
-        self, token_id: str, gpu_count: int, statuses: tuple[str, ...]
-    ) -> None:
-        """Check caps against all active workload kinds inside the caller's BEGIN IMMEDIATE
-        transaction.
-
-        Include building, degraded and restarting states. Raise QuotaExceeded on breach;
-        the caller owns commit and rollback.
-        """
-        from nerdit.daemon.auth import QuotaExceeded
-
-        cursor = await self._db.conn.execute(
-            "SELECT max_gpus, max_concurrent_jobs FROM api_tokens WHERE id = ? AND revoked = 0",
-            (token_id,),
-        )
-        caps = await cursor.fetchone()
-        max_gpus = caps["max_gpus"] if caps else None
-        max_concurrent = caps["max_concurrent_jobs"] if caps else None
-
-        placeholders = ",".join("?" for _ in statuses)
-        cursor = await self._db.conn.execute(
-            f"SELECT COUNT(*) AS jobs, COALESCE(SUM(gpu_count), 0) AS gpus "
-            f"FROM jobs WHERE submitted_by_token = ? AND status IN ({placeholders})",
-            (token_id, *statuses),
-        )
-        counts = cast(sqlite3.Row, await cursor.fetchone())
-        active_jobs, active_gpus = counts["jobs"], counts["gpus"]
-
-        if max_concurrent is not None and active_jobs + 1 > max_concurrent:
-            raise QuotaExceeded("max_concurrent_jobs", limit=max_concurrent, current=active_jobs)
-        if max_gpus is not None and active_gpus + gpu_count > max_gpus:
-            raise QuotaExceeded("max_gpus", limit=max_gpus, current=active_gpus)
-
     @_serialized
     async def reserve_service_for_token(self, job: Job, *, admin: bool = False) -> Job:
         """Check token quotas, consume the name's secret claim and insert a workload
@@ -184,7 +207,12 @@ class WorkloadQueries(QueriesBase):
         judged on the project it joins, by id, as well; a preset id whose
         project is gone refuses every caller.
 
+        A non-admin legacy label holding `--` is refused before the
+        transaction opens (F75), so nothing is consumed; a declared service's
+        composed label is exempt.
+
         Raises:
+            ServiceNameComposed: A non-admin legacy label contains `--`.
             QuotaExceeded: The token's active footprint exceeds a cap.
             ServiceNameClaimed: Another token set this name's secrets first (D-P39-3).
             ProjectOwned: Another token owns the project this row would join (D-P40-5).
@@ -193,10 +221,11 @@ class WorkloadQueries(QueriesBase):
         import sqlite3
 
         token_id = job.submitted_by_token
+        _refuse_composed_legacy_name(job.service_name, admin=admin or bool(job.project_id))
         await self._db.conn.execute("BEGIN IMMEDIATE")
         try:
             if token_id is not None:
-                await self._check_quota_locked(token_id, job.gpu_count, _ACTIVE_STATUSES)
+                await _quota_check_locked(self, token_id, job.gpu_count)
             cursor = await self._db.conn.execute(
                 "SELECT token_id FROM secret_claims WHERE service_name = ?", (job.service_name,)
             )
@@ -261,17 +290,24 @@ class WorkloadQueries(QueriesBase):
     async def count_active_jobs_public(self, token_id: str) -> tuple[int, int | None]:
         """Read active workload count and concurrency cap without taking the write lock.
 
-        Include all active kinds; missing or revoked tokens receive cap zero. Only a
-        live token with a NULL cap is uncapped. One-off runs add their in-memory pending
+        Include all active kinds; missing or revoked tokens receive cap zero and a
+        `link:` id the daemon-wide `link_caps`. Only a live token with a NULL cap (or
+        an unset link cap) is uncapped. One-off runs add their in-memory pending
         count because they create no row. This is a snapshot: callers own race control
         and must account for the remaining cross-pool race.
         """
-        cursor = await self._db.conn.execute(
-            "SELECT max_concurrent_jobs FROM api_tokens WHERE id = ? AND revoked = 0",
-            (token_id,),
-        )
-        caps = await cursor.fetchone()
-        max_concurrent: int | None = caps["max_concurrent_jobs"] if caps else 0
+        from nerdit.daemon.auth import is_link_token_id
+
+        max_concurrent: int | None
+        if is_link_token_id(token_id):
+            max_concurrent = self.link_caps[1]
+        else:
+            cursor = await self._db.conn.execute(
+                "SELECT max_concurrent_jobs FROM api_tokens WHERE id = ? AND revoked = 0",
+                (token_id,),
+            )
+            caps = await cursor.fetchone()
+            max_concurrent = caps["max_concurrent_jobs"] if caps else 0
 
         placeholders = ",".join("?" for _ in _ACTIVE_STATUSES)
         cursor = await self._db.conn.execute(

@@ -143,7 +143,8 @@ async def _service_row(env, label: str, owner: str | None, project: str | None =
         config=json.dumps({"image": "demo:1", "port": 8000}),
         submitted_by_token=owner,
     )
-    await env.queries.reserve_service_for_token(job, admin=owner is None)
+    # A legacy `--` label is admin-made or predates F75: only an admin reserves one now.
+    await env.queries.reserve_service_for_token(job, admin=owner is None or "--" in label)
     row = await env.queries.get_service_by_name(label)
     assert row is not None
     return row
@@ -569,6 +570,7 @@ async def test_the_audit_row_is_names_only_and_never_says_environment(env):
         "scope": "production/web",
         "service": "web",
         "keys": ["A", "B"],
+        "key_count": 2,
         "plain": False,
         "claimed": True,
     }
@@ -576,6 +578,14 @@ async def test_the_audit_row_is_names_only_and_never_says_environment(env):
         "asso",
         {"project": "asso", "scope": "production/web", "service": "web", "keys": ["A"]},
     )
+
+
+async def test_the_audit_stamp_keeps_64_key_names_and_the_count(env):
+    """F113: the names stamp is bounded at the route; the count keeps the real size."""
+    values = {f"K{i:03d}": "v" for i in range(70)}
+    assert (await _put(env, "asso", values, service="web")).status_code == 200
+    (_, params) = (await env.audit("variable.set"))[-1]
+    assert (params["keys"], params["key_count"]) == (sorted(values)[:64], 70)
     cursor = await env.db.conn.execute("SELECT params_redacted FROM audit_log")
     assert all("environment" not in (r[0] or "") for r in await cursor.fetchall())
 

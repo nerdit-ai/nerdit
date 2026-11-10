@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import logging.handlers
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,7 +15,9 @@ from fastapi import FastAPI
 
 import nerdit.daemon.server as server_module
 from nerdit.config.defaults import DEFAULT_DB_NAME
+from nerdit.core.ai_gateway.app import GatewayServer
 from nerdit.core.discovery import GpuDiscoveryResult
+from nerdit.core.eventlog import EventRecorder
 from nerdit.core.monitor import ResourceMonitor
 from nerdit.core.proxy.manager import ProxyManager
 from nerdit.core.runtime.stub import StubRuntime
@@ -57,6 +62,7 @@ def _settings_for_test(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_lifespan_happy_path_populates_app_state(tmp_path, monkeypatch):
     settings = _settings_for_test(tmp_path, monkeypatch)
+    settings.link.max_gpus, settings.link.max_concurrent_jobs = 2, 1
 
     # Two discovered GPUs
     gpus = [
@@ -89,6 +95,7 @@ async def test_lifespan_happy_path_populates_app_state(tmp_path, monkeypatch):
         assert isinstance(state.service_controller, ServiceController)
         assert state.zombie_task is not None
         assert not state.zombie_task.done()
+        link_caps = state.queries.link_caps
 
         # Discovered GPUs landed in the DB
         rows = await state.queries.list_gpus()
@@ -97,6 +104,70 @@ async def test_lifespan_happy_path_populates_app_state(tmp_path, monkeypatch):
     # After exit
     assert state.zombie_task.done()
     assert state.workload_manager._running is False
+    # F12: the only place the tunnel's quota reaches the locked checks. Asserted
+    # after shutdown: a failure inside the context would hang the teardown.
+    assert link_caps == (2, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bind", "dial_entry"),
+    # A LAN-IP bind is what Caddy (Go, loopback-only bypass) dials for the apex.
+    [("127.0.0.1", ""), ("192.168.1.50", ",192.168.1.50")],
+)
+async def test_lifespan_exempts_loopback_and_the_bridge_from_env_proxies(
+    tmp_path, monkeypatch, bind, dial_entry
+):
+    """F95: set at boot, before Caddy or any loopback/bridge httpx client exists."""
+    settings = _settings_for_test(tmp_path, monkeypatch)
+    settings.daemon.host = bind
+    settings.models.bridge_host = "172.17.0.1"
+    monkeypatch.setenv("ALL_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setattr(
+        "nerdit.core.discovery.discover_gpu_system",
+        lambda _path, **_kwargs: _discovery_result([]),
+        raising=False,
+    )
+
+    def _no_docker(*_args, **_kwargs):
+        raise RuntimeError("docker unavailable in tests")
+
+    monkeypatch.setattr(server_module, "DockerRuntime", _no_docker)
+
+    app = FastAPI(lifespan=server_module.lifespan)
+    async with app.router.lifespan_context(app):
+        # Asserted after shutdown: a failure inside the context would skip it.
+        seen = {os.environ.get(name) for name in ("NO_PROXY", "no_proxy")}
+    assert seen == {"127.0.0.1,localhost,::1,172.17.0.1" + dial_entry}
+
+
+@pytest.mark.asyncio
+async def test_lifespan_gives_the_runtime_its_build_config_dir_and_rocm_profile(
+    tmp_path, monkeypatch
+):
+    """F40/F42: unwired, every non-admin build would fail closed, and an operator's
+    ``rocm_seccomp_profile`` would be ignored for the shipped one, with the suite green."""
+    settings = _settings_for_test(tmp_path, monkeypatch)
+    settings.containers.rocm_seccomp_profile = "unconfined"
+    monkeypatch.setattr(
+        "nerdit.core.discovery.discover_gpu_system",
+        lambda _path, **_kwargs: _discovery_result([]),
+        raising=False,
+    )
+    seen: dict = {}
+
+    def _no_docker(**kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("docker unavailable in tests")
+
+    monkeypatch.setattr(server_module, "DockerRuntime", _no_docker)
+    app = FastAPI(lifespan=server_module.lifespan)
+    async with app.router.lifespan_context(app):
+        pass
+    assert seen["build_config_dir"] == Path(settings.data_dir) / "build-docker-config"
+    assert seen["rocm_seccomp_profile"] == "unconfined"
 
 
 @pytest.mark.asyncio
@@ -273,6 +344,14 @@ async def test_lifespan_wires_service_controller_into_workload_manager(tmp_path,
             raise RuntimeError("no")
 
     monkeypatch.setattr(server_module, "DockerRuntime", _BadDocker)
+    # A notification ref staged by hand in the file a restart will load: the
+    # launch backstop must reserve it too, not only the running settings.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".nerdit").mkdir()
+    (tmp_path / ".nerdit" / "config.toml").write_text(
+        '[[notifications.targets]]\nurl = "https://hooks.example.com"\n'
+        'secret_ref = "${secrets.shared.NK}"\n'
+    )
     app = FastAPI(lifespan=server_module.lifespan)
 
     async with app.router.lifespan_context(app):
@@ -283,6 +362,20 @@ async def test_lifespan_wires_service_controller_into_workload_manager(tmp_path,
         # (P24c WP10) The GitWatch poller joins the same loop via register()
         # when [git] is enabled; nothing else is ever appended.
         assert manager._controllers[1:] == [app.state.gitwatch]
+        # F48 launch backstop: the controller reads the live reserved set.
+        await app.state.queries.upsert_ai_route(
+            "fast",
+            provider="api",
+            model="m",
+            base_url="https://api.example.com/v1",
+            api_key_ref="${secrets.shared.PK}",
+            owner_token_id="admin",
+            admin=True,
+        )
+        backstop = app.state.service_controller._reserved_shared_keys
+        reserved = backstop and await backstop()
+    # Judged after exit: a failure inside the lifespan context hangs its teardown.
+    assert reserved == {"PK", "NK"}
 
 
 @pytest.mark.asyncio
@@ -331,6 +424,44 @@ async def test_lifespan_starts_proxy_before_workload_loop(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_lifespan_binds_the_ai_gateway_before_the_workload_loop(tmp_path, monkeypatch):
+    """A failed gateway bind is known before the first tick could launch an app with its URL."""
+    _settings_for_test(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "nerdit.core.discovery.discover_gpu_system",
+        lambda _path, **_kwargs: _discovery_result([]),
+        raising=False,
+    )
+
+    class _BadDocker:
+        def __init__(self):
+            raise RuntimeError("no")
+
+    monkeypatch.setattr(server_module, "DockerRuntime", _BadDocker)
+
+    order: list[str] = []
+    real_workload_start = WorkloadManager.start
+
+    async def _gateway_start(self):
+        order.append("gateway")
+        return False  # the bind failed
+
+    async def _workload_start(self):
+        order.append("workload")
+        await real_workload_start(self)
+
+    monkeypatch.setattr(GatewayServer, "start", _gateway_start)
+    monkeypatch.setattr(WorkloadManager, "start", _workload_start)
+
+    app = FastAPI(lifespan=server_module.lifespan)
+    async with app.router.lifespan_context(app):
+        assert app.state.ai_gateway_listening is False
+        assert app.state.service_controller._ai_gateway_listening is False
+
+    assert order == ["gateway", "workload"]
+
+
+@pytest.mark.asyncio
 async def test_lifespan_readiness_check_failure_keeps_docker_runtime(tmp_path, monkeypatch, caplog):
     """A transient failure in a startup readiness check (e.g. dockerd restarting)
     must never downgrade the daemon to StubRuntime — only client construction may."""
@@ -376,6 +507,9 @@ async def test_lifespan_readiness_check_failure_keeps_docker_runtime(tmp_path, m
 
         async def list_managed_containers(self):
             return []
+
+        async def status(self, container_id):  # handed to the schedule runner at boot
+            raise ConnectionError("dockerd restarting")
 
     monkeypatch.setattr(server_module, "DockerRuntime", _FlakyDocker)
     app = FastAPI(lifespan=server_module.lifespan)
@@ -449,6 +583,101 @@ class _RecordingSessionCm:
 
 
 @pytest.mark.asyncio
+async def test_lifespan_refuses_an_exposed_tokenless_boot_before_starting_anything(
+    tmp_path, monkeypatch
+):
+    """The refusal runs before the DB, Caddy or the tunnel: raised later it
+    would skip the shutdown block and leak them."""
+    settings = _settings_for_test(tmp_path, monkeypatch)
+    settings.daemon.auth_token = None
+    settings.daemon.host = "0.0.0.0"
+    # Keep a late refusal (the regression) from reaching real GPUs or Docker.
+    monkeypatch.setattr(
+        "nerdit.core.discovery.discover_gpu_system",
+        lambda _path, **_kwargs: _discovery_result([]),
+        raising=False,
+    )
+
+    class _BadDocker:
+        def __init__(self, **_kwargs):
+            raise RuntimeError("docker unavailable in tests")
+
+    monkeypatch.setattr(server_module, "DockerRuntime", _BadDocker)
+    app = FastAPI(lifespan=server_module.lifespan)
+
+    with pytest.raises(RuntimeError, match="Refusing to start"):
+        async with app.router.lifespan_context(app):
+            pass  # pragma: no cover — startup never completes
+
+    assert not (Path(settings.data_dir) / DEFAULT_DB_NAME).exists()
+    assert not hasattr(app.state, "restore_lock_fd")
+
+
+def _no_gpus_no_docker(monkeypatch):
+    monkeypatch.setattr(
+        "nerdit.core.discovery.discover_gpu_system",
+        lambda _path, **_kwargs: _discovery_result([]),
+        raising=False,
+    )
+
+    class _BadDocker:
+        def __init__(self, **_kwargs):
+            raise RuntimeError("docker unavailable in tests")
+
+    monkeypatch.setattr(server_module, "DockerRuntime", _BadDocker)
+
+
+@pytest.mark.asyncio
+async def test_lifespan_makes_data_dir_and_upload_dir_private(tmp_path, monkeypatch, umask_022):
+    """F94/F32: a pre-existing 0755 data_dir is tightened, a new upload_dir is 0700.
+
+    The data_dir WARNING must come after `setup_logging`: only then does it
+    reach the handlers that write `nerditd.log`, as the sink stands in for.
+    """
+    settings = _settings_for_test(tmp_path, monkeypatch)
+    _no_gpus_no_docker(monkeypatch)
+    data_dir, upload_dir = Path(settings.data_dir), Path(settings.daemon.upload_dir)
+    data_dir.mkdir()
+    data_dir.chmod(0o755)
+    sink = logging.handlers.BufferingHandler(10_000)
+    monkeypatch.setattr(
+        server_module, "setup_logging", lambda *_a, **_k: logging.getLogger().addHandler(sink)
+    )
+    app = FastAPI(lifespan=server_module.lifespan)
+
+    try:
+        async with app.router.lifespan_context(app):
+            pass
+    finally:
+        logging.getLogger().removeHandler(sink)
+
+    persisted = [r.getMessage() for r in sink.buffer]
+    assert f"Tightened [nerdit].data_dir {data_dir} from 0755 to 0700" in persisted
+    assert data_dir.stat().st_mode & 0o777 == 0o700
+    assert upload_dir.stat().st_mode & 0o777 == 0o700
+    assert (data_dir / DEFAULT_DB_NAME).stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.asyncio
+async def test_lifespan_refuses_a_foreign_owned_data_dir_before_opening_anything(
+    tmp_path, monkeypatch
+):
+    settings = _settings_for_test(tmp_path, monkeypatch)
+    _no_gpus_no_docker(monkeypatch)
+    data_dir = Path(settings.data_dir)
+    data_dir.mkdir()
+    monkeypatch.setattr(os, "geteuid", lambda: data_dir.stat().st_uid + 1)
+    app = FastAPI(lifespan=server_module.lifespan)
+
+    with pytest.raises(RuntimeError, match="data_dir .* is owned by uid"):
+        async with app.router.lifespan_context(app):
+            pass  # pragma: no cover — startup never completes
+
+    assert not (data_dir / DEFAULT_DB_NAME).exists()
+    assert not hasattr(app.state, "restore_lock_fd")
+
+
+@pytest.mark.asyncio
 async def test_lifespan_exits_the_mcp_session_manager_when_startup_fails(tmp_path, monkeypatch):
     """A startup step raising after ``run().__aenter__()`` must not leak it.
 
@@ -484,10 +713,15 @@ async def test_lifespan_exits_the_mcp_session_manager_when_startup_fails(tmp_pat
     class _FakeMcpServer:
         session_manager = _FakeSessionManager()
 
-    def _boom(*_args, **_kwargs):
-        raise RuntimeError("startup step failed after the session manager was entered")
+    # The `daemon.started` bookend is the first awaited step inside the `try`.
+    real_record = EventRecorder.record
 
-    monkeypatch.setattr(server_module, "_warn_if_unauthenticated_exposure", _boom)
+    async def _boom(self, event_type, *args, **kwargs):
+        if event_type == "daemon.started":
+            raise RuntimeError("startup step failed after the session manager was entered")
+        return await real_record(self, event_type, *args, **kwargs)
+
+    monkeypatch.setattr(EventRecorder, "record", _boom)
 
     app = FastAPI(lifespan=server_module.lifespan)
     app.state.mcp_server = _FakeMcpServer()

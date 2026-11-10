@@ -100,6 +100,8 @@ _SINGLE_FILE_READS = {
     # database's label (its minted credential), never the app's own scope.
     ("core/services.py", "_resolve_launch_env"),
     ("daemon/routes/service_diagnose.py", "_classify_bindings"),
+    # The daemon-reserved schedule-token scope: no route or app label maps to it.
+    ("core/schedules.py", "load_schedule_token"),
 }
 # Receivers whose `.load` is not a `SecretManager` read. The secrets route and
 # `daemon/secret_scope.py` are absent on purpose: they address one scope file

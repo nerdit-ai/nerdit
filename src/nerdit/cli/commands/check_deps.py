@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json as _json
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import typer
+from rich.markup import escape
 
 from nerdit.cli import checks
 from nerdit.cli.checks import CheckResult, platform_label, run_checks
@@ -50,11 +52,31 @@ def _install_docker() -> bool:
         ["sh", "-c", "curl -fsSL https://get.docker.com | sudo sh"],
     )
     if ok:
-        subprocess.run(
-            ["sudo", "usermod", "-aG", "docker", str(Path.home().name)],
-            timeout=10,
-        )
-        console.print("  [yellow]Log out and back in for group changes to take effect.[/yellow]")
+        import pwd  # POSIX-only, like this apt/curl installer.
+
+        # The calling login, never $HOME's basename; under sudo, the operator (not root).
+        uid = os.getuid()
+        try:
+            user = (uid == 0 and os.environ.get("SUDO_USER")) or pwd.getpwuid(uid).pw_name
+        except KeyError:  # a uid with no passwd entry (container, unresolved directory user)
+            user = ""
+        cmd = ["sudo", "usermod", "-aG", "docker", user or "<your-login>"]
+        rc, detail = -1, "no passwd entry"
+        if user:
+            try:
+                rc = subprocess.run(cmd, timeout=10, check=False).returncode
+                detail = f"exit {rc}"
+            except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+                detail = type(exc).__name__
+        if rc == 0:
+            console.print(
+                "  [yellow]Log out and back in for group changes to take effect.[/yellow]"
+            )
+        else:
+            console.print(
+                f"  [yellow]Could not add {escape(user or f'uid {uid}')} to the docker group "
+                f"({detail}); run: {escape(' '.join(cmd))}[/yellow]"
+            )
     return ok
 
 

@@ -8,21 +8,36 @@ secrets-at-rest masking against the database.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import Response
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers
 from starlette.requests import Request
 
 from nerdit.core.events import EventBus
-from nerdit.daemon.audit import AuditMiddleware, audit_params, derive_action, redact
-from nerdit.daemon.auth import LEGACY_ADMIN, hash_token
+from nerdit.daemon import sse
+from nerdit.daemon.audit import (
+    AuditMiddleware,
+    actor_of,
+    audit_params,
+    derive_action,
+    record_out_of_band,
+    redact,
+)
+from nerdit.daemon.auth import ANONYMOUS, LEGACY_ADMIN, LOCAL, Principal, hash_token
 from nerdit.daemon.errors import RequestIdMiddleware, register_error_handlers
+from nerdit.daemon.limits import EVENTS_STREAM_CONCURRENCY_MAX
 from nerdit.daemon.middleware import ScopedTokenAuthMiddleware
 from nerdit.daemon.routes.audit import router as audit_router
+from nerdit.daemon.routes.audit import stream_audit
+from nerdit.daemon.routes.events import _event_slots
 from nerdit.daemon.routes.services import router as services_router
 from nerdit.db.models import (
     ApiToken,
@@ -170,6 +185,20 @@ def test_redact_masks_all_env_values_by_value():
     assert out["name"] == "svc"
     assert set(out["env"].keys()) == {"OPENAI_API_KEY", "DB_PASSWORD", "LOG_LEVEL"}
     assert all(v == "***" for v in out["env"].values())
+
+
+def test_audit_params_masks_credential_shaped_start_before_validation_rejects_it():
+    # The ZIP deploy route stamps its form fields before any validator runs:
+    # `start` as typed, `env` as the raw JSON string.
+    params = audit_params(
+        {
+            "start": "./worker --token=start-sentinel",
+            "release": "psql postgresql://app:release-sentinel@db/app",
+            "env": '{"API": "env-sentinel"}',
+        }
+    )
+    assert params == {"start": "***", "release": "***", "env": "***"}
+    assert audit_params({"start": "uvicorn app:app"}) == {"start": "uvicorn app:app"}
 
 
 # --- middleware: row recording via TestClient ---------------------------------
@@ -435,6 +464,60 @@ def test_audit_stream_admin_only():
     # readonly: GET is a safe method so the coarse gate passes, but the route's
     # require_role(admin) rejects before the SSE response is built.
     assert client.get("/api/audit/stream", headers=_auth(RO_RAW)).status_code == 403
+
+
+class _StreamRequest:
+    """What `stream_audit` and its frames read from a request: an admin principal."""
+
+    def __init__(self, reauth=None) -> None:
+        self.app = SimpleNamespace(state=SimpleNamespace(event_bus=EventBus()))
+        self.state = SimpleNamespace(
+            principal=Principal(token_id="tok-admin", name="admin", role=TokenRole.admin),
+            reauth=reauth,
+        )
+
+    async def is_disconnected(self) -> bool:
+        return False
+
+
+async def _audit_frames(request) -> list[dict]:
+    response = await stream_audit(request)
+    assert response.send_timeout == sse.SEND_TIMEOUT_SECONDS  # a stalled reader frees its slot
+    return await asyncio.wait_for(_collect(response.body_iterator), timeout=2)
+
+
+async def _collect(body) -> list[dict]:
+    return [frame async for frame in body if frame["event"] != "ping"]
+
+
+async def test_audit_stream_ends_with_audit_closed_once_the_token_is_revoked(monkeypatch):
+    """F3: a revoked admin token stops receiving the live audit feed."""
+    monkeypatch.setattr(sse, "HEARTBEAT_SECONDS", 0.01)
+
+    async def revoked() -> bool:
+        return False
+
+    assert await _audit_frames(_StreamRequest(revoked)) == [
+        {
+            "event": "audit.closed",
+            "data": json.dumps({"type": "audit.closed", "reason": "unauthorized"}),
+        }
+    ]
+    assert _event_slots.total == 0
+
+
+async def test_audit_stream_draws_on_the_events_budget():
+    with ExitStack() as held:
+        for i in range(EVENTS_STREAM_CONCURRENCY_MAX):
+            held.enter_context(_event_slots.acquire(f"tok-{i}"))
+        frames = await _audit_frames(_StreamRequest())
+    assert [json.loads(f["data"]) for f in frames] == [
+        {
+            "type": "feed.saturated",
+            "reason": "concurrency_limit",
+            "limit": EVENTS_STREAM_CONCURRENCY_MAX,
+        }
+    ]
 
 
 # --- middleware: replay + publish (direct _record, no SSE streaming) ----------
@@ -719,6 +802,97 @@ def test_action_git_nudge():
     assert derive_action("POST", "/api/link/git-nudge")[0] == "gitwatch.nudge"
 
 
+# --- the cloud actor carrier -------------------------------------------------
+
+_LINK = Principal(token_id="link:node-1", name="node-link", role=TokenRole.submitter)
+_ACTOR = {"x-nerdit-actor": "ana@example.com", "x-nerdit-actor-role": "admin"}
+
+
+async def test_link_principal_records_the_actor_on_row_and_event():
+    mw, captured, bus = _stamp_recorder()
+    sub = bus.subscribe()
+    req = _make_request("POST", "/services", _ACTOR)
+    req.state.principal = _LINK
+    await mw._record(req, status_code=201, result="ok")
+    assert (captured["actor_id"], captured["actor_role"]) == ("ana@example.com", "admin")
+    event = await sub.__anext__()
+    assert (event["actor_id"], event["actor_role"]) == ("ana@example.com", "admin")
+
+
+@pytest.mark.parametrize(
+    "principal",
+    [
+        LEGACY_ADMIN,
+        LOCAL,
+        ANONYMOUS,
+        Principal(token_id="tok-sub", name="sub", role=TokenRole.submitter),
+    ],
+)
+async def test_a_non_link_principal_cannot_forge_an_actor(principal):
+    mw, captured, bus = _stamp_recorder()
+    sub = bus.subscribe()
+    req = _make_request("POST", "/services", _ACTOR)
+    req.state.principal = principal
+    await mw._record(req, status_code=201, result="ok")
+    assert captured["actor_id"] is None and captured["actor_role"] is None
+    event = await sub.__anext__()
+    assert event["actor_id"] is None and event["actor_role"] is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ([("x-nerdit-actor", "x" * 254), ("x-nerdit-actor-role", "owner")], ("x" * 254, "owner")),
+        ([("x-nerdit-actor", "x" * 255)], (None, None)),
+        ([("x-nerdit-actor", "")], (None, None)),
+        ([("x-nerdit-actor", "ana smith@example.com")], (None, None)),
+        ([("x-nerdit-actor", "ana\t@example.com")], (None, None)),
+        ([("x-nerdit-actor", "ana\x01@example.com")], (None, None)),
+        ([("x-nerdit-actor", "anaé@example.com")], (None, None)),
+        ([("x-nerdit-actor", "a@x"), ("x-nerdit-actor", "b@x")], (None, None)),
+        ([("x-nerdit-actor", "a@x"), ("x-nerdit-actor-role", "superuser")], ("a@x", None)),
+        ([("x-nerdit-actor-role", "Admin")], (None, None)),
+        ([("x-nerdit-actor-role", "reader"), ("x-nerdit-actor-role", "owner")], (None, None)),
+    ],
+)
+def test_actor_of_drops_each_malformed_or_repeated_value(raw, expected):
+    headers = Headers(raw=[(k.encode(), v.encode()) for k, v in raw])
+    assert actor_of(_LINK, headers) == expected
+
+
+async def test_denial_rows_carry_the_actor_only_for_a_link_principal():
+    q = AsyncMock()
+    rows: list[dict] = []
+    q.insert_audit_log = AsyncMock(side_effect=lambda **kw: rows.append(kw))
+    bus = EventBus()
+    sub = bus.subscribe()
+    mw = ScopedTokenAuthMiddleware(app=MagicMock(), token=LEGACY, get_queries=lambda: q)
+    req = _make_request("POST", "/services", _ACTOR)
+    req.scope["app"] = SimpleNamespace(state=SimpleNamespace(event_bus=bus))
+    await mw._record_denial(req, 403, _LINK)
+    await mw._record_denial(req, 401, None)
+    # F9/F70: the unattributed denial writes no row; the bus still sees it.
+    assert [(r["actor_id"], r["actor_role"]) for r in rows] == [("ana@example.com", "admin")]
+    event = await sub.__anext__()
+    assert (event["actor_id"], event["actor_role"]) == ("ana@example.com", "admin")
+    event = await sub.__anext__()
+    assert (event["type"], event["status_code"]) == ("audit.auth.denied", 401)
+    assert (event["target_id"], event["actor_id"], event["actor_role"]) == (None, None, None)
+
+
+async def test_out_of_band_rows_carry_the_actor():
+    q = AsyncMock()
+    q.insert_audit_log = AsyncMock()
+    req = _make_request("POST", "/services/demo/purge", _ACTOR)
+    req.scope["app"] = SimpleNamespace(state=SimpleNamespace(queries=q))
+    req.state.principal = _LINK
+    await record_out_of_band(
+        req, action="service.purge", target_type="service", target_id="demo", params={}
+    )
+    kwargs = q.insert_audit_log.await_args.kwargs
+    assert (kwargs["actor_id"], kwargs["actor_role"]) == ("ana@example.com", "admin")
+
+
 # --- DB: insert + list round-trip --------------------------------------------
 
 
@@ -734,6 +908,8 @@ async def test_insert_and_list_audit_round_trip(queries):
         status_code=201,
         request_id="rid-1",
         idempotency_key="idem-1",
+        actor_id="ana@example.com",
+        actor_role="deployer",
     )
     items, next_cursor = await queries.list_audit_log(limit=10)
     assert next_cursor is None
@@ -746,6 +922,7 @@ async def test_insert_and_list_audit_round_trip(queries):
     # params parsed back to a dict; secret already masked at the write site.
     assert entry.params_redacted == {"name": "n", "api_key": "***"}
     assert entry.idempotency_key == "idem-1"
+    assert (entry.actor_id, entry.actor_role) == ("ana@example.com", "deployer")
 
 
 async def test_list_audit_cursor_pagination(queries):

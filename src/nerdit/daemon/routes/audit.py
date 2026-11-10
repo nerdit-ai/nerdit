@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -18,7 +19,16 @@ from sse_starlette.sse import EventSourceResponse
 from nerdit.daemon.auth import require_role
 from nerdit.daemon.errors import NerditError
 from nerdit.daemon.limits import _ACTION_PREFIX_MAX, valid_ts_filter
-from nerdit.daemon.sse import default_frame, heartbeat_only, sse_from_bus
+from nerdit.daemon.routes.events import _event_slots
+from nerdit.daemon.sse import (
+    SEND_TIMEOUT_SECONDS,
+    StreamsSaturated,
+    default_frame,
+    heartbeat_only,
+    saturated_frame,
+    sse_from_bus,
+    stream_key,
+)
 from nerdit.db.models import AuditLogPage, TokenRole
 
 logger = logging.getLogger(__name__)
@@ -115,7 +125,12 @@ async def list_audit(
 
 @router.get("/audit/stream", operation_id="stream_audit")
 async def stream_audit(request: Request):
-    """Admin-only SSE stream of live `audit.*` events."""
+    """Admin-only SSE stream of live `audit.*` events, with no replay.
+
+    Draws on the events stream budget (`feed.saturated` when spent) and ends
+    with one `audit.closed` frame on a revoked/expired token or at the maximum
+    stream lifetime.
+    """
     require_role(request, TokenRole.admin)
     event_bus = getattr(request.app.state, "event_bus", None)
     if event_bus is None:
@@ -137,9 +152,23 @@ async def stream_audit(request: Request):
             return None
         return default_frame(event)
 
-    # Filter at the SUBSCRIPTION source too, not only in the mapper: since P24a
-    # every durable feed row is teed to the same bus, so a mapper-only filter
-    # would enqueue the entire feed per admin stream just to throw it away.
-    return EventSourceResponse(
-        sse_from_bus(request, event_bus, predicate=is_audit, frame=audit_only)
-    )
+    async def frames() -> AsyncIterator[dict[str, Any]]:
+        try:
+            slot = _event_slots.acquire(stream_key(request))
+        except StreamsSaturated as exc:
+            yield saturated_frame("feed.saturated", exc.limit, exc.reason)
+            return
+        with slot:
+            # Filter at the SUBSCRIPTION source too, not only in the mapper:
+            # every durable feed row is teed to the same bus, so a mapper-only
+            # filter would enqueue the entire feed per admin stream.
+            async for frame in sse_from_bus(
+                request,
+                event_bus,
+                predicate=is_audit,
+                frame=audit_only,
+                closed_event="audit.closed",
+            ):
+                yield frame
+
+    return EventSourceResponse(frames(), send_timeout=SEND_TIMEOUT_SECONDS)

@@ -7,9 +7,9 @@ Daemon API requests retain those headers so middleware records the synthetic
 
 App streams use a separate client with no daemon base URL. Resolve only shared
 app ports; all misses return the same 404 without connecting. Strip capability,
-role, app-carrier, and cloud-control headers before forwarding to the app, and
-rewrite Host to its hosted name. Hop-by-hop headers are dropped; this protocol
-does not support WebSockets.
+role, app-carrier, cloud-control, and actor headers before forwarding to the
+app, and rewrite Host to its hosted name. Hop-by-hop headers are dropped; this
+protocol does not support WebSockets.
 
 A stream carrying `x-nerdit-hook` is an inbound webhook: POST only, admitted
 by `MuxContext.admit_hook` before the share resolver (only the gate knows
@@ -34,7 +34,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import httpx
 
@@ -55,6 +55,7 @@ from nerdit.core.link.frames import (
     stream_error_frame,
 )
 from nerdit.core.project_identity import PROJECT_DELEGATION_HEADER
+from nerdit.core.schedules import RUN_HEADER, SCHEDULE_HEADER, TOKEN_HEADER
 
 logger = logging.getLogger("nerdit.link.mux")
 
@@ -142,6 +143,13 @@ CLOUD_CONTROL_HEADER = "x-nerdit-cloud-control"
 #: The three webhook carriers join them so no app ever sees a relay-supplied or
 #: forged `X-Nerdit-Hook-*`; the mux re-adds its own only on an admitted hook
 #: stream. The fake daemon gains the same three names in the cloud edge PR.
+#:
+#: The three schedule carriers join them too: only the daemon's own loopback
+#: call sets them, never a tunnelled request (the cloud strips them as well).
+#:
+#: The three actor carriers are the cloud's audit metadata about the signed-in
+#: person, read by the daemon's audit log and never meant for an app. The fake
+#: daemon gains the same three names in a cloud PR.
 _APP_REQUEST_DROPPED = frozenset(
     {
         "host",
@@ -159,6 +167,12 @@ _APP_REQUEST_DROPPED = frozenset(
         HOOK_HEADER,
         DELIVERY_HEADER,
         RECEIVED_AT_HEADER,
+        SCHEDULE_HEADER,
+        RUN_HEADER,
+        TOKEN_HEADER,
+        "x-nerdit-actor",
+        "x-nerdit-actor-role",
+        "x-nerdit-actor-assertion",
     }
 )
 
@@ -483,10 +497,15 @@ class StreamMux:
             stream.body_parts.append(chunk)
             stream.body_bytes = len(chunk)
             stream.complete.set()
+            # Nothing reads the base64 text again: keep only the decoded copy.
+            stream.frame = replace(frame, body_b64=None)
         elif frame.method.upper() in _BODILESS_METHODS:
             stream.complete.set()
         if stream.body_bytes > limits.max_body_bytes:
+            # Drop the decoded copy now, as `_append_body` does; the serving
+            # task answers the overflow.
             stream.body_overflow = True
+            stream.body_parts.clear()
 
         self._streams[frame.stream_id] = stream
         stream.task = asyncio.create_task(

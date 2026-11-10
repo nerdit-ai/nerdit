@@ -15,6 +15,7 @@ no network, no git binary — and writes a real Python app tree so the buildpack
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -33,6 +34,7 @@ from nerdit.daemon.middleware import ScopedTokenAuthMiddleware
 from nerdit.daemon.routes.deploy import router as deploy_router
 from nerdit.daemon.views.service import _cutover_in_progress_error, _run_in_progress_error
 from nerdit.db.models import ApiToken, Job, JobKind, JobStatus, TokenRole
+from nerdit.db.queries import ServiceNameComposed
 
 LEGACY = "legacy-global"
 SUB_RAW = "sub-raw"
@@ -87,6 +89,8 @@ def _git_row(*, source: dict | None = None, owner: str | None = "tok-sub") -> Jo
 def _queries(existing: Job | None) -> AsyncMock:
     q = AsyncMock()
     q.get_api_token_by_hash = AsyncMock(side_effect=lambda h: _TOKENS.get(h))
+    by_id = {t.id: t for t in _TOKENS.values()}
+    q.get_api_token_by_id = AsyncMock(side_effect=lambda tid: by_id.get(tid))
     q.insert_audit_log = AsyncMock()
     q.touch_api_token = AsyncMock()
     q.get_service_by_name = AsyncMock(return_value=existing)
@@ -104,6 +108,7 @@ def _settings(tmp_path) -> MagicMock:
     settings = MagicMock()
     settings.daemon.max_upload_bytes = 10 * 1024 * 1024
     settings.daemon.upload_dir = str(tmp_path / "uploads")
+    settings.daemon.max_concurrent_ingress = 4
     settings.git.enabled = True
     settings.git.allowed_hosts = ["github.com"]
     settings.git.github_host = "github.com"
@@ -167,6 +172,8 @@ class _FakeClone:
         self.error = error
         self.commit_sha = commit_sha
         self.calls: list[dict] = []
+        self.toml: str | None = None  # a nerdit.toml to commit, when set
+        self.dockerfile: str | None = None  # a Dockerfile to commit, when set
 
     async def __call__(self, repo_url, **kwargs):
         self.calls.append({"repo_url": repo_url, **kwargs})
@@ -177,6 +184,10 @@ class _FakeClone:
         sub.mkdir(parents=True, exist_ok=True)
         (sub / "requirements.txt").write_text("fastapi\n")
         (sub / "main.py").write_text("app = object()\n")
+        if self.toml is not None:
+            (sub / "nerdit.toml").write_text(self.toml)
+        if self.dockerfile is not None:
+            (sub / "Dockerfile").write_text(self.dockerfile)
         return GitSourceInfo(
             commit_sha=self.commit_sha,
             resolved_ref=kwargs.get("ref") or "main",
@@ -226,6 +237,18 @@ def test_non_owner_submitter_is_403_before_any_clone(tmp_path, fake_clone):
 def test_admin_may_redeploy_another_owners_service(tmp_path, fake_clone):
     resp = _post(_client(_queries(_git_row(owner="tok-other")), tmp_path), LEGACY)
     assert resp.status_code == 201, resp.text
+
+
+def test_a_grandfathered_composed_row_redeploys_for_its_submitter(tmp_path, fake_clone):
+    """(F75) Only NEW non-admin `--` names are refused: an existing `api--blog` row
+    redeploys without re-entering the reserve, which would answer 422."""
+    row = _git_row().model_copy(update={"service_name": "api--blog", "name": "api--blog"})
+    q = _queries(row)
+    q.reserve_service_for_token = AsyncMock(side_effect=ServiceNameComposed("api--blog"))
+    resp = _client(q, tmp_path).post("/deploy/api--blog/redeploy", headers=_auth(SUB_RAW))
+    assert resp.status_code == 201, resp.text
+    q.reserve_service_for_token.assert_not_awaited()
+    q.get_secret_claim.assert_not_awaited()
 
 
 def test_git_disabled_is_403(tmp_path, fake_clone):
@@ -608,8 +631,8 @@ def test_a_refused_redeploy_is_audited_as_denied(tmp_path, fake_clone):
 
 async def test_system_shim_redeploys_without_a_request(tmp_path, fake_clone):
     """The GitWatch poller has no ``Request``. The shim supplies the four facets
-    the pipeline reads and runs as an admin ``system`` principal, so a row owned
-    by someone else still redeploys unattended — in-process, no HTTP self-call."""
+    the pipeline reads and runs as the row's owner, so any owner's row
+    redeploys unattended — in-process, no HTTP self-call."""
     job = _git_row(owner="tok-other")
     config = json.loads(job.config)
     config["build_overrides"] = {"build": False, "start": "python custom.py"}
@@ -637,6 +660,141 @@ async def test_system_shim_redeploys_without_a_request(tmp_path, fake_clone):
     # No middleware runs on this path: the poller's own deploy.auto_redeploy row
     # is the audit record, not a route-middleware row.
     q.insert_audit_log.assert_not_awaited()
+
+
+async def test_gitwatch_redeploy_refuses_a_cache_mount_on_a_submitter_row(tmp_path, fake_clone):
+    """F41 on the unattended path: the push runs as the submitter owner, so the
+    admission scan refuses the cache mount before the row is written."""
+    fake_clone.dockerfile = "FROM python:3.12\nRUN --mount=type=cache,target=/c true\n"
+    job = _git_row(owner="tok-other")
+    q = _queries(job)
+    app = _make_app(q, tmp_path)
+
+    with pytest.raises(NerditError) as exc:
+        await deploy_pipeline.redeploy_from_source(
+            request_or_none=None,
+            app=app,
+            queries=q,
+            settings=app.state.settings,
+            secrets=None,
+            job=job,
+            principal="system",
+        )
+
+    assert exc.value.code == "deploy.cache_mount_forbidden"
+    q.update_service_config_guarded.assert_not_awaited()
+
+
+_DB_TOML = '[db.default]\nprovider = "managed"\ndatabase = "pg"\n'
+
+
+def _pg_row(owner: str | None) -> Job:
+    return Job(
+        id="db-1",
+        service_name="pg",
+        name="pg",
+        kind=JobKind.database,
+        gpu_count=0,
+        status=JobStatus.running,
+        submitted_by_token=owner,
+        config=json.dumps({"backend": "postgres"}),
+    )
+
+
+async def _shim_redeploy(tmp_path, fake_clone, *, row_owner, db_owner):
+    fake_clone.toml = _DB_TOML
+    job = _git_row(owner=row_owner)
+    q = _queries(job)
+    q.get_resource_by_ref = AsyncMock(return_value=_pg_row(db_owner))
+    app = _make_app(q, tmp_path)
+    await deploy_pipeline.redeploy_from_source(
+        request_or_none=None,
+        app=app,
+        queries=q,
+        settings=app.state.settings,
+        secrets=None,
+        job=job,
+        principal="system",
+    )
+    return q
+
+
+async def test_system_shim_refuses_a_push_that_binds_a_foreign_database(tmp_path, fake_clone):
+    """F27: the push is the owner's, so it gets the owner's 403, not admin's pass."""
+    with pytest.raises(NerditError) as exc:
+        await _shim_redeploy(tmp_path, fake_clone, row_owner="tok-sub", db_owner="tok-other")
+    assert (exc.value.status_code, exc.value.code) == (403, "forbidden")
+    assert "db.default" in exc.value.message
+
+
+async def test_system_shim_binds_and_pins_the_owners_own_database(tmp_path, fake_clone):
+    q = await _shim_redeploy(tmp_path, fake_clone, row_owner="tok-sub", db_owner="tok-sub")
+    cfg = json.loads(q.update_service_config_guarded.call_args.args[1])
+    assert cfg["db"]["default"] == {"provider": "managed", "database": "pg", "database_id": "db-1"}
+
+
+async def test_system_shim_keeps_admin_for_a_null_owner_row(tmp_path, fake_clone):
+    """A legacy/local row has no owner to borrow: the single operator's daemon."""
+    q = await _shim_redeploy(tmp_path, fake_clone, row_owner=None, db_owner="tok-other")
+    q.update_service_config_guarded.assert_awaited_once()
+
+
+async def test_system_shim_reads_only_a_project_scope_the_owner_owns(tmp_path, fake_clone):
+    """As the owner, a NULL-owner project's secret is admin-only: an owned row
+    adopted into that project re-clones without it; a NULL-owner row keeps it."""
+    prj = "prj_" + "a" * 16
+    source = {**_GIT_SOURCE, "token_ref": "${secrets.GH_TOKEN}"}
+    store = _secret_manager({f"_project-{prj}": {"GH_TOKEN": "ghp-project"}})
+
+    async def redeploy(owner):
+        job = _git_row(source=source, owner=owner).model_copy(update={"project_id": prj})
+        q = _queries(job)
+        q.get_project = AsyncMock(return_value=SimpleNamespace(id=prj, submitted_by_token=None))
+        app = _make_app(q, tmp_path)
+        await deploy_pipeline.redeploy_from_source(
+            request_or_none=None,
+            app=app,
+            queries=q,
+            settings=app.state.settings,
+            secrets=store,
+            job=job,
+            principal="system",
+        )
+
+    with pytest.raises(NerditError) as exc:
+        await redeploy("tok-sub")
+    assert exc.value.code == "deploy.no_source_credential"
+    assert fake_clone.calls == []
+    await redeploy(None)
+    assert fake_clone.calls[-1]["token"] == "ghp-project"
+
+
+async def test_gitwatch_principal_never_exceeds_the_owner():
+    admin = ApiToken(
+        id="tok-adm", name="a", role=TokenRole.admin, token_hash="h", scope_services=["demo"]
+    )
+    revoked = admin.model_copy(update={"id": "tok-rev", "revoked": True})
+    # Naive, as a hand-edited DB stores it: the middleware's own expiry check.
+    expired = admin.model_copy(update={"id": "tok-exp", "expires_at": datetime(2000, 1, 1)})
+    tokens = {t.id: t for t in (admin, revoked, expired)}
+    q = AsyncMock()
+    q.get_api_token_by_id = AsyncMock(side_effect=lambda tid: tokens.get(tid))
+
+    live = await deploy_pipeline._gitwatch_principal(q, "tok-adm")
+    assert (live.token_id, live.role, live.scope_services) == (
+        "tok-adm",
+        TokenRole.admin,
+        frozenset({"demo"}),
+    )
+    gone = await deploy_pipeline._gitwatch_principal(q, "tok-rev")
+    assert (gone.role, gone.scope_services) == (TokenRole.submitter, frozenset({"demo"}))
+    assert (await deploy_pipeline._gitwatch_principal(q, "tok-exp")).role is TokenRole.submitter
+    assert (await deploy_pipeline._gitwatch_principal(q, "tok-gone")).role is TokenRole.submitter
+    q.get_api_token_by_id.reset_mock()
+    link = await deploy_pipeline._gitwatch_principal(q, "link:node-1")
+    assert (link.token_id, link.role) == ("link:node-1", TokenRole.submitter)
+    q.get_api_token_by_id.assert_not_awaited()
+    assert (await deploy_pipeline._gitwatch_principal(q, None)).role is TokenRole.admin
 
 
 async def test_system_shim_is_refused_while_a_run_is_active(tmp_path, fake_clone):

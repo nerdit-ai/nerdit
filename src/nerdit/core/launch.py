@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from nerdit.config.project import parse_memory_bytes
 from nerdit.config.settings import ContainerSettings, RetentionSettings
 from nerdit.core.data.backend import DataBackend
 from nerdit.core.deploy_state import stamp_last_deploy
@@ -253,10 +254,23 @@ class _SandboxProfile(NamedTuple):
 
 
 def _sandbox_profile(cfg: dict, cs: ContainerSettings) -> _SandboxProfile:
-    """Resolve shared service/run limits and hardening so one-off containers are no weaker."""
+    """Resolve shared service/run limits and hardening so one-off containers are no weaker.
+
+    A ``[containers].max_*`` ceiling clamps the per-app or default limit, and
+    replaces no limit (``None``, 0, or a CPU under one nano-CPU: docker reads a
+    0 byte count or ``NanoCpus`` as unlimited), so a row stored before the
+    ceiling was lowered launches within it.
+    """
+    memory = cfg.get("memory_limit") or cs.default_memory_limit
+    ceiling = cs.max_memory_limit
+    if ceiling and not 0 < parse_memory_bytes(memory or "0") <= parse_memory_bytes(ceiling):
+        memory = ceiling
+    cpu = cfg.get("cpu_limit") or cs.default_cpu_limit
+    if cs.max_cpu_limit and not (cpu and int(cpu * 1_000_000_000) and cpu <= cs.max_cpu_limit):
+        cpu = cs.max_cpu_limit
     return _SandboxProfile(
-        memory_limit=(cfg.get("memory_limit") or cs.default_memory_limit),
-        cpu_limit=cfg.get("cpu_limit") or cs.default_cpu_limit,
+        memory_limit=memory,
+        cpu_limit=cpu,
         pids_limit=cs.pids_limit,
         cap_drop=["ALL"] if cs.drop_all_caps else None,
         no_new_privileges=cs.no_new_privileges,
@@ -502,7 +516,7 @@ async def settle_started(
         logger.debug("append_log skipped for job %s (spurious FK)", job.id)
     sc._emit_status_change(job.id, JobStatus.running)
     sc._health_failures.pop(job.id, None)
-    sc._spawn_log_task(job.id, container_id)
+    sc._spawn_log_task(job, container_id)
     # Model post-launch hook: fire the off-tick, idempotent
     # ensure_model (weights pull) unless config['model_pulled'] already
     # says the weights are present.

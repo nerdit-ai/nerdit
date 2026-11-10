@@ -179,21 +179,42 @@ async def test_list_images_degrades_to_empty_on_error(mock_docker):
 # --- AMD ROCm passthrough tests ---
 
 
+def _kfd_topology(root, nodes: dict[str, str]):
+    """Write a fake KFD topology: node directory name -> its ``properties`` text."""
+    for name, properties in nodes.items():
+        (root / name).mkdir(parents=True)
+        (root / name / "properties").write_text(properties)
+    return root
+
+
+def _gpu_node(minor: int) -> str:
+    return f"cpu_cores_count 0\nsimd_count 256\ndrm_render_minor {minor}\n"
+
+
+# A CPU node, then GPU nodes 1, 2 and 10: ROCm counts them 0, 1, 2 in node-number
+# order, which a lexical sort ("10" before "2") would get wrong.
+_CPU_NODE = "cpu_cores_count 16\nsimd_count 0\ndrm_render_minor 0\n"
+_TOPOLOGY = {"0": _CPU_NODE, "1": _gpu_node(128), "2": _gpu_node(129), "10": _gpu_node(130)}
+
+
 @pytest.mark.asyncio
-async def test_docker_run_amd_passthrough_kwargs(mock_docker, monkeypatch):
+async def test_docker_run_amd_passthrough_kwargs(mock_docker, monkeypatch, tmp_path):
+    """F42: only /dev/kfd and the allocated render nodes, under the shipped seccomp profile."""
     import grp
 
+    import nerdit.core.runtime.docker as _dmod
     from nerdit.core.runtime.docker import DockerRuntime
     from nerdit.db.models import GpuVendor
 
     monkeypatch.setattr(
         grp, "getgrnam", lambda name: MagicMock(gr_gid={"video": 44, "render": 110}[name])
     )
+    monkeypatch.setattr(_dmod, "_KFD_TOPOLOGY", _kfd_topology(tmp_path / "nodes", _TOPOLOGY))
 
     runtime = DockerRuntime(client=mock_docker)
     config = ContainerConfig(
         image="nerdit-runtime-rocm:0.1",
-        gpu_ids=["0", "1"],
+        gpu_ids=["2", "0"],
         vendor=GpuVendor.amd,
         command=["python", "train.py"],
         env={"FOO": "bar", "ROCR_VISIBLE_DEVICES": "spoofed"},
@@ -201,12 +222,121 @@ async def test_docker_run_amd_passthrough_kwargs(mock_docker, monkeypatch):
     await runtime.run(config)
 
     kwargs = mock_docker.containers.run.call_args.kwargs
-    assert kwargs["devices"] == ["/dev/kfd", "/dev/dri"]
+    assert kwargs["devices"] == ["/dev/kfd", "/dev/dri/renderD130", "/dev/dri/renderD128"]
     assert kwargs["group_add"] == ["44", "110"]
-    assert kwargs["security_opt"] == ["seccomp=unconfined"]
+    [seccomp] = kwargs["security_opt"]
+    assert seccomp.startswith('seccomp={"defaultAction":"SCMP_ACT_ERRNO"')
+    # The container sees only its own GPUs, which ROCm numbers from 0.
     assert kwargs["environment"]["ROCR_VISIBLE_DEVICES"] == "0,1"
     assert kwargs["environment"]["FOO"] == "bar"
     assert "device_requests" not in kwargs
+
+
+@pytest.mark.parametrize(
+    "nodes",
+    [
+        None,
+        {"0": _CPU_NODE, "1": _gpu_node(128)},
+        {"0": _CPU_NODE, "1": "simd_count 256\n", "2": _gpu_node(129)},
+        {"0": _CPU_NODE, "gpu": _gpu_node(128), "2": _gpu_node(129)},
+    ],
+    ids=["no-sysfs", "index-out-of-range", "no-render-minor", "unparsable-node"],
+)
+@pytest.mark.asyncio
+async def test_docker_run_amd_falls_back_to_all_render_nodes(
+    mock_docker, monkeypatch, tmp_path, caplog, nodes
+):
+    """F42: an unreadable mapping keeps the GPU usable (all of /dev/dri), loudly."""
+    import nerdit.core.runtime.docker as _dmod
+    from nerdit.core.runtime.docker import DockerRuntime
+    from nerdit.db.models import GpuVendor
+
+    root = tmp_path / "nodes"
+    monkeypatch.setattr(_dmod, "_KFD_TOPOLOGY", _kfd_topology(root, nodes) if nodes else root)
+    runtime = DockerRuntime(client=mock_docker)
+    config = ContainerConfig(
+        image="nerdit-runtime-rocm:0.1",
+        gpu_ids=["0", "1"],
+        vendor=GpuVendor.amd,
+        command=["python", "train.py"],
+    )
+    with caplog.at_level("WARNING"):
+        await runtime.run(config)
+
+    kwargs = mock_docker.containers.run.call_args.kwargs
+    assert kwargs["devices"] == ["/dev/kfd", "/dev/dri"]
+    assert kwargs["environment"]["ROCR_VISIBLE_DEVICES"] == "0,1"
+    assert kwargs["security_opt"][0].startswith("seccomp={")
+    assert [r.message for r in caplog.records if "render nodes" in r.message]
+
+
+@pytest.mark.asyncio
+async def test_rocm_seccomp_unconfined_restores_the_old_option(mock_docker):
+    from nerdit.core.runtime.docker import DockerRuntime
+    from nerdit.db.models import GpuVendor
+
+    runtime = DockerRuntime(client=mock_docker, rocm_seccomp_profile="unconfined")
+    await runtime.run(ContainerConfig(image="rocm", gpu_ids=["0"], vendor=GpuVendor.amd))
+    assert mock_docker.containers.run.call_args.kwargs["security_opt"] == ["seccomp=unconfined"]
+
+
+@pytest.mark.asyncio
+async def test_rocm_seccomp_operator_profile_is_sent_inline(mock_docker, tmp_path):
+    """Docker's API takes the profile text, not a path, so the file content is sent."""
+    from nerdit.core.runtime.docker import DockerRuntime
+    from nerdit.db.models import GpuVendor
+
+    profile = tmp_path / "rocm.json"
+    profile.write_text('{\n  "defaultAction": "SCMP_ACT_LOG"\n}\n')
+    runtime = DockerRuntime(client=mock_docker, rocm_seccomp_profile=str(profile))
+    await runtime.run(ContainerConfig(image="rocm", gpu_ids=["0"], vendor=GpuVendor.amd))
+    assert mock_docker.containers.run.call_args.kwargs["security_opt"] == [
+        'seccomp={"defaultAction":"SCMP_ACT_LOG"}'
+    ]
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory", "not-json"])
+@pytest.mark.asyncio
+async def test_rocm_seccomp_bad_operator_profile_fails_without_its_path(
+    mock_docker, tmp_path, kind
+):
+    from nerdit.core.runtime.docker import DockerRuntime
+    from nerdit.db.models import GpuVendor
+
+    profile = tmp_path / "secret-dir" / "rocm.json"
+    if kind == "directory":
+        profile.mkdir(parents=True)
+    elif kind == "not-json":
+        profile.parent.mkdir()
+        profile.write_text("not json")
+    runtime = DockerRuntime(client=mock_docker, rocm_seccomp_profile=str(profile))
+    with pytest.raises(ContainerStartError, match="rocm_seccomp_profile") as exc:
+        await runtime.run(ContainerConfig(image="rocm", gpu_ids=["0"], vendor=GpuVendor.amd))
+    assert "secret-dir" not in str(exc.value)
+    mock_docker.containers.run.assert_not_called()
+
+
+def test_shipped_rocm_profile_allows_the_rocm_syscalls_unconditionally():
+    """F42: kcmp and process_vm_* sit in an ALLOW entry no capability or kernel gates.
+
+    Upstream already lists them, but only under CAP_SYS_PTRACE or a minimum
+    kernel, so a name check alone would pass on the unmodified file.
+    """
+    import json
+
+    from nerdit.core.runtime.docker import _ROCM_SECCOMP
+
+    profile = json.loads(_ROCM_SECCOMP.read_text())
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+    unconditional = {
+        name
+        for rule in profile["syscalls"]
+        if rule["action"] == "SCMP_ACT_ALLOW" and rule.keys() == {"names", "action"}
+        for name in rule["names"]
+    }
+    assert {"kcmp", "process_vm_readv", "process_vm_writev"} <= unconditional
+    # Still the confining default: namespace and keyring escapes stay denied.
+    assert not {"unshare", "setns", "keyctl", "add_key"} & unconditional
 
 
 @pytest.mark.asyncio
@@ -381,6 +511,28 @@ async def test_docker_inspect_state_not_found_returns_none(mock_docker):
     mock_docker.containers.get.side_effect = _dmod.docker.errors.NotFound("gone")
     runtime = DockerRuntime(client=mock_docker)
     assert await runtime.inspect_state("nope") is None
+
+
+@pytest.mark.asyncio
+async def test_docker_port_bind_ips_reads_the_creation_binds(mock_docker):
+    """The host IPs of every port binding (the models bridge drift check reads them)."""
+    import nerdit.core.runtime.docker as _dmod
+    from nerdit.core.runtime.docker import DockerRuntime
+
+    mock_docker.containers.get.return_value.attrs = {
+        "HostConfig": {
+            "PortBindings": {
+                "11434/tcp": [
+                    {"HostIp": "127.0.0.1", "HostPort": "9412"},
+                    {"HostIp": "172.17.0.1", "HostPort": "9412"},
+                ]
+            }
+        }
+    }
+    runtime = DockerRuntime(client=mock_docker)
+    assert await runtime.port_bind_ips("c1") == {"127.0.0.1", "172.17.0.1"}
+    mock_docker.containers.get.side_effect = _dmod.docker.errors.NotFound("gone")
+    assert await runtime.port_bind_ips("c1") is None
 
 
 @pytest.mark.asyncio

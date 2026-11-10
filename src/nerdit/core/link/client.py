@@ -28,6 +28,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from nerdit.core.link.frames import (
     ERROR_CODE_INTERNAL,
+    ERROR_CODE_RE,
     PROTOCOL_VERSION,
     Downlink,
     ErrorFrame,
@@ -88,6 +89,15 @@ MIN_HEARTBEAT_INTERVAL_S = 1.0
 #: `nerdit.core.link.manager.LinkStatus` and in the durable
 #: `link.disconnected` payload.
 MID_SESSION_ERROR_CODES = frozenset({"relay_stream_unknown", "relay_frame_invalid"})
+
+
+def _relay_error_code(frame: ErrorFrame) -> str:
+    """Return the frame's code if it is a machine token, else `"unrecognized"`.
+
+    The code flows into `LinkStatus` and the durable `link.disconnected`
+    event, both readable by every principal.
+    """
+    return frame.code if ERROR_CODE_RE.fullmatch(frame.code) else "unrecognized"
 
 
 class LinkClosedError(Exception):
@@ -329,11 +339,24 @@ class _WebSocketLinkSocket:
         return None
 
 
+class _NoRedirect(ws_connect):
+    """`connect` that never follows a 3xx.
+
+    TLS to the configured `relay_url` host is the relay's only authentication,
+    so a redirect to another origin must not inherit it.
+    """
+
+    def process_redirect(self, exc: Exception) -> Exception | str:
+        # Returning `exc` itself makes websockets re-raise the `InvalidStatus`.
+        return exc
+
+
 async def dial_relay(relay_url: str) -> LinkSocket:
     """Open one outbound WSS connection to the relay.
 
     An `InvalidStatus` becomes `DialRejected` because the pre-accept
-    refusal is an HTTP status, not a close frame (spec §5 step 1).
+    refusal is an HTTP status, not a close frame (spec §5 step 1). A redirect
+    is refused the same way (`DialRejected(3xx)`), never followed.
 
     No `Sec-WebSocket-Protocol` is offered, deliberately: `node-link/v1` is
     **not a legal subprotocol token** (RFC 6455 §4.1 takes RFC 7230 tokens,
@@ -346,7 +369,7 @@ async def dial_relay(relay_url: str) -> LinkSocket:
     """
     url = dial_url(relay_url)
     try:
-        connection = await ws_connect(
+        connection = await _NoRedirect(
             url,
             open_timeout=HANDSHAKE_TIMEOUT_S,
             max_size=MAX_FRAME_BYTES,
@@ -503,13 +526,14 @@ class LinkConnection:
             # The relay always sends the error frame *before* the close (spec
             # §5 steps 4–6), so waiting for the close here is what pairs the
             # stable code with the close code the manager classifies on.
-            self._error_code = frame.code
+            code = _relay_error_code(frame)
+            self._error_code = code
             close = await self._await_close()
             raise LinkHandshakeError(
                 phase,
-                f"the relay refused the handshake ({frame.code})",
+                f"the relay refused the handshake ({code})",
                 close=close,
-                error_code=frame.code,
+                error_code=code,
             )
         if not isinstance(frame, expected):
             await self.close(1002, "unexpected handshake frame")
@@ -599,10 +623,12 @@ class LinkConnection:
             # unless it is one of the mid-session, stream-scoped answers the
             # relay sends while staying healthy (see MID_SESSION_ERROR_CODES):
             # retaining one of those would pair it with an unrelated later
-            # close. The warning is logged for every code either way.
-            logger.warning("Relay reported %s: %s", frame.code, frame.message)
-            if frame.code not in MID_SESSION_ERROR_CODES:
-                self._error_code = frame.code
+            # close. The warning is logged for every code either way, with the
+            # relay's free-text message escaped and truncated.
+            code = _relay_error_code(frame)
+            logger.warning("Relay reported %s: %.200r", code, frame.message)
+            if code not in MID_SESSION_ERROR_CODES:
+                self._error_code = code
             return
         if isinstance(frame, (NodeChallenge, HelloAck)):
             logger.warning("Ignoring a mid-session %s frame", type(frame).__name__)

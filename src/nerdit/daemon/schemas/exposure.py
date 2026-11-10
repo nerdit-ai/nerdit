@@ -346,3 +346,97 @@ class HookRemovedView(BaseModel):
     service_name: str = Field(description="Stable service name")
     name: str = Field(description="The hook name the call addressed")
     removed: bool = Field(description="False = no live hook of that name; the call was a no-op")
+
+
+class ScheduleRequest(StrictRequestModel):
+    """`POST /api/services/{name}/schedules`: declare or update a schedule by name."""
+
+    name: str = Field(
+        description="Lowercase letters, digits and '-', 1-32 characters, starting with a letter"
+    )
+    cron: str = Field(
+        description=(
+            "Five fields (minute hour day month weekday): digits, '*', lists, ranges, "
+            "'*/n' and 'a-b/n'; at most every 5 minutes"
+        )
+    )
+    path: str = Field(description="App path the daemon POSTs to, e.g. /_agent/run/morning")
+    timezone: str = Field(default="UTC", description="IANA zone name the cron reads in")
+    timeout_s: int = Field(default=300, ge=5, le=900, description="Seconds the call may take")
+
+
+class ScheduleRunView(BaseModel):
+    """One run; the app's response body is never kept."""
+
+    run_id: str = Field(description="Also sent to the app as X-Nerdit-Schedule-Run")
+    trigger: Literal["cron", "manual", "catchup"] = Field(description="What started the run")
+    started_at: datetime = Field(description="When the call started")
+    finished_at: datetime | None = Field(description="When it ended; null while running")
+    outcome: Literal[
+        "running", "ok", "accepted", "failed", "timeout", "unreachable", "skipped_overlap"
+    ] = Field(
+        description=(
+            "'accepted' = 202, 'ok' = other 2xx, 'failed' = any other status, 'timeout', "
+            "'unreachable' = no connection, 'skipped_overlap' = the previous run was still out"
+        )
+    )
+    status_code: int | None = Field(description="The app's HTTP status, when it answered")
+
+
+class ScheduleView(BaseModel):
+    """One live schedule; `next_run_at` is computed per request."""
+
+    name: str = Field(description="Schedule name, unique per service")
+    cron: str = Field(description="The 5-field expression")
+    path: str = Field(description="App path the daemon POSTs to")
+    timezone: str = Field(description="IANA zone name the cron reads in")
+    timeout_s: int = Field(description="Seconds the call may take")
+    next_run_at: datetime | None = Field(
+        description="Next occurrence within 8 days (UTC); null when none. Fires only while running"
+    )
+    last_run: ScheduleRunView | None = Field(default=None, description="The newest run, if any")
+
+
+class ScheduleListView(BaseModel):
+    """A service's live schedules; empty when none. Only a missing service is a 404."""
+
+    service_name: str = Field(description="Stable service name")
+    schedules: list[ScheduleView] = Field(
+        default_factory=list, description="Live schedules, sorted by name"
+    )
+
+
+class ScheduleSetView(BaseModel):
+    """The schedule after an upsert, and whether this call created it."""
+
+    schedule: ScheduleView = Field(description="The live schedule")
+    created: bool = Field(description="True when this call added it; false on an update or replay")
+
+
+class ScheduleRemovedView(BaseModel):
+    """`DELETE /api/services/{name}/schedules/{schedule}`: idempotent, always 200."""
+
+    service_name: str = Field(description="Stable service name")
+    name: str = Field(description="The schedule name the call addressed")
+    removed: bool = Field(description="False = no live schedule of that name; a no-op")
+
+
+class ScheduleRunStartedView(BaseModel):
+    """A `manual` run was recorded; read its outcome with `list_schedule_runs`."""
+
+    run_id: str = Field(description="The run's id")
+    outcome: Literal["running", "skipped_overlap"] = Field(
+        description="'running' = the call is out; 'skipped_overlap' = the previous run still is"
+    )
+
+
+class ScheduleRunListView(BaseModel):
+    """A schedule's runs, newest first (50 are kept)."""
+
+    runs: list[ScheduleRunView] = Field(default_factory=list, description="Newest first")
+
+
+class NextScheduleView(BaseModel):
+    """The earliest next occurrence of any schedule on this machine."""
+
+    next_run_at: datetime | None = Field(description="UTC; null when nothing is due within 8 days")

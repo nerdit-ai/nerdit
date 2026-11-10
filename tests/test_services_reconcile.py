@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -68,6 +69,8 @@ class FakeRuntime:
         # coarse "kill" marker existing ordering pins rely on).
         self.labeled_containers: dict[tuple[str, str], list[str]] = {}
         self.killed: list[str] = []
+        # Host IPs each launched container's ports were published on.
+        self.binds: dict[str, set[str]] = {}
 
     async def run(self, config) -> str:
         if self.run_error is not None:
@@ -76,7 +79,11 @@ class FakeRuntime:
         cid = f"c{self.counter}"
         self.live[cid] = datetime.now(UTC)
         self.run_configs.append(config)
+        self.binds[cid] = {"127.0.0.1", *(config.extra_port_bind_ips or ())}
         return cid
+
+    async def port_bind_ips(self, container_id: str) -> set[str] | None:
+        return self.binds.get(container_id)
 
     async def stop(self, container_id: str, timeout: int = 10) -> None:
         self.live.pop(container_id, None)
@@ -198,6 +205,7 @@ def _controller(
     model_controller=None,
     secrets=None,
     proxy_mode="path",
+    bridge_bind_ip=None,
     **kw,
 ) -> ServiceController:
     settings = ServicesSettings(service_port_range="9400-9499", **kw)
@@ -209,6 +217,7 @@ def _controller(
         proxy_mode=proxy_mode,
         model_controller=model_controller,
         secrets=secrets,
+        bridge_bind_ip=bridge_bind_ip,
     )
 
 
@@ -576,6 +585,48 @@ async def test_non_admin_script_path_mount_denied(queries):
     assert job.status is JobStatus.failed  # denied, not launched or retry-looped
     assert runtime.counter == 0  # runtime.run never called
     assert await queries.get_service_endpoint("svc") is None
+    await controller.shutdown()
+
+
+# --- F34: another app's build is refused at launch for a non-admin row ---------
+
+
+@pytest.mark.parametrize(
+    ("role", "refused"),
+    [
+        (TokenRole.submitter, True),
+        ("link:node-1", True),  # the tunnel principal has no token row
+        (TokenRole.admin, False),
+        (None, False),
+    ],
+)
+async def test_launch_refuses_another_apps_image_for_a_non_admin_row(queries, role, refused):
+    """A pre-fix row registered on `nerdit-app/victim` fails terminally, no retry
+    loop; a NULL-owner (legacy/local) or admin-token row still launches it."""
+    from nerdit.daemon.auth import generate_token, hash_token
+    from nerdit.db.models import ApiToken
+
+    owner = role
+    if isinstance(role, TokenRole):
+        token = ApiToken(name="t", role=role, token_hash=hash_token(generate_token()))
+        owner = (await queries.create_api_token(token)).id
+    runtime = FakeRuntime()
+    controller = _controller(queries, runtime)
+    svc = _svc("svc", submitted_by_token=owner)
+    svc.config = '{"image": "nerdit-app/victim:3", "port": 8000}'
+    await queries.create_job(svc)
+
+    await controller.reconcile()
+    job = await queries.get_service_by_name("svc")
+    if refused:
+        assert job.status is JobStatus.failed
+        assert job.error_class is ErrorClass.user_error
+        assert "another app's build" in (job.error_message or "")
+        assert runtime.counter == 0
+        assert await queries.get_service_endpoint("svc") is None
+    else:
+        assert runtime.counter == 1
+        assert runtime.run_configs[-1].image == "nerdit-app/victim:3"
     await controller.shutdown()
 
 
@@ -1169,16 +1220,47 @@ class FakeSecrets:
 
     def __init__(self, values: dict[str, str] | None = None) -> None:
         self.values = dict(values or {})
+        self._reserved: dict[tuple[str, str], str] = {}
 
     def load(self, service: str) -> dict[str, str]:
         return dict(self.values)
+
+    def setdefault(self, service: str, key: str, value: str) -> str:
+        """The schedule token's atomic mint; kept apart from the app's values."""
+        return self._reserved.setdefault((service, key), value)
 
 
 # --- edge-case #5b: FORWARDED_ALLOW_IPS injection in path mode ---------------
 
 
 async def test_launch_env_injects_forwarded_allow_ips_in_path_mode(queries):
+    # No known bridge gateway (Docker Desktop): the wildcard.
     controller = _controller(queries, FakeRuntime(), proxy=FakeProxy(), proxy_mode="path")
+    resolved = await controller._resolve_launch_env(_svc("svc"), {"port": 8000}, 8000, None, None)
+    assert resolved.env["FORWARDED_ALLOW_IPS"] == "*"
+
+
+async def test_launch_env_trusts_only_the_bridge_gateway(queries):
+    """(F26) A known bridge gateway is the only trusted hop; an app value still wins."""
+    controller = _controller(
+        queries, FakeRuntime(), proxy=FakeProxy(), proxy_mode="path", bridge_bind_ip="172.17.0.1"
+    )
+    resolved = await controller._resolve_launch_env(_svc("svc"), {"port": 8000}, 8000, None, None)
+    assert resolved.env["FORWARDED_ALLOW_IPS"] == "172.17.0.1"
+    cfg = {"port": 8000, "env": {"FORWARDED_ALLOW_IPS": "10.0.0.0/8"}}
+    resolved = await controller._resolve_launch_env(_svc("svc"), cfg, 8000, None, None)
+    assert resolved.env["FORWARDED_ALLOW_IPS"] == "10.0.0.0/8"
+
+
+async def test_launch_env_hostname_bridge_keeps_the_wildcard(queries):
+    """uvicorn never matches a hostname entry, which would silently drop https links."""
+    controller = _controller(
+        queries,
+        FakeRuntime(),
+        proxy=FakeProxy(),
+        proxy_mode="path",
+        bridge_bind_ip="host.docker.internal",
+    )
     resolved = await controller._resolve_launch_env(_svc("svc"), {"port": 8000}, 8000, None, None)
     assert resolved.env["FORWARDED_ALLOW_IPS"] == "*"
 
@@ -1273,6 +1355,7 @@ def _mc(queries, runtime, tmp_path, *, backend=None) -> tuple[ModelController, R
             # ("auto" resolves differently on macOS).
             models_settings=ModelsSettings(bridge_host="172.17.0.1"),
             data_dir=str(tmp_path),
+            publish_on_bridge=True,  # the direct posture these assertions pin
         ),
         backend,
     )
@@ -1353,6 +1436,63 @@ async def test_model_crash_restart_relaunches_and_rearms_ensure(queries, tmp_pat
     assert len(backend.ensured) == 2
     job = await queries.get_service_by_name(MODEL_NAME)
     assert json.loads(job.config)["model_pulled"] is True
+    await controller.shutdown()
+
+
+async def test_an_unreadable_bind_inspection_is_retried_next_pass(queries, tmp_path):
+    """A docker hiccup during the one-shot check must not leave a stale bridge bind for good."""
+    runtime = FakeRuntime()
+    old_mc, _ = _mc(queries, runtime, tmp_path)
+    old_mc.publish_on_bridge = True
+    old = _controller(queries, runtime, model_controller=old_mc)
+    await queries.create_job(_model_job(pulled=True))
+    await old.reconcile()
+    first = (await queries.get_service_by_name(MODEL_NAME)).container_id
+    await old.shutdown()
+
+    mc, _ = _mc(queries, runtime, tmp_path)
+    mc.publish_on_bridge = False
+    controller = _controller(queries, runtime, model_controller=mc)
+    binds = runtime.binds.pop(first)  # inspection fails (None) on this pass
+    await controller.reconcile()
+    assert (await queries.get_service_by_name(MODEL_NAME)).container_id == first
+    runtime.binds[first] = binds  # docker recovered
+    await controller.reconcile()
+
+    job = await queries.get_service_by_name(MODEL_NAME)
+    assert first not in runtime.live and job.container_id != first
+    assert runtime.binds[job.container_id] == {"127.0.0.1"}
+    await controller.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("was_published", "published", "binds"),
+    [(True, False, {"127.0.0.1"}), (False, True, {"127.0.0.1", "172.17.0.1"})],
+    ids=["upgrade-unpublishes", "knob-republishes"],
+)
+async def test_adopted_model_with_stale_bridge_bind_is_replaced(
+    queries, tmp_path, was_published, published, binds
+):
+    """F37/F53: a model created under the other bridge posture is recreated under this one."""
+    runtime = FakeRuntime()
+    old_mc, _ = _mc(queries, runtime, tmp_path)
+    old_mc.publish_on_bridge = was_published
+    old = _controller(queries, runtime, model_controller=old_mc)
+    await queries.create_job(_model_job(pulled=True))
+    await old.reconcile()
+    first = (await queries.get_service_by_name(MODEL_NAME)).container_id
+    await old.shutdown()  # the container survives the daemon restart
+
+    mc, _ = _mc(queries, runtime, tmp_path)
+    mc.publish_on_bridge = published
+    controller = _controller(queries, runtime, model_controller=mc)
+    await controller.reconcile()
+
+    job = await queries.get_service_by_name(MODEL_NAME)
+    assert first not in runtime.live
+    assert job.container_id != first and runtime.binds[job.container_id] == binds
+    await controller.reconcile()  # the replacement matches: it stays
+    assert (await queries.get_service_by_name(MODEL_NAME)).container_id == job.container_id
     await controller.shutdown()
 
 
@@ -1874,15 +2014,17 @@ class _CompletingBuildRuntime(FakeRuntime):
 
 
 class _BuildArgsRuntime(FakeRuntime):
-    """A successful build that records whatever ``build_args`` it was handed."""
+    """A successful build that records its ``build_args`` and other kwargs."""
 
     def __init__(self) -> None:
         super().__init__()
         self.build_args: list[dict | None] = []
+        self.kwargs: list[dict] = []
 
-    async def build_image(self, context_dir, image, dockerfile=None, build_args=None):
+    async def build_image(self, context_dir, image, dockerfile=None, build_args=None, **kwargs):
         self.calls.append("build_image")
         self.build_args.append(dict(build_args) if build_args is not None else None)
+        self.kwargs.append(kwargs)
         self.missing_images.discard(image)
         yield f"Built {image}"
 
@@ -1993,6 +2135,78 @@ async def test_a_build_cancelled_by_shutdown_keeps_its_context(queries, tmp_path
     assert ctx.is_dir()
 
 
+class _RunStepHangsRuntime(FakeRuntime):
+    """Streams one line, then hangs like a RUN step that never ends (unless `completes`)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.completes = False
+        self.closed = 0
+
+    async def build_image(self, context_dir, image, dockerfile=None):
+        try:
+            yield "step 1"
+            if not self.completes:
+                await asyncio.Event().wait()
+            self.missing_images.discard(image)
+        finally:
+            # DockerRuntime kills the build process tree here.
+            self.closed += 1
+
+
+async def test_a_build_past_build_timeout_s_is_killed_and_frees_its_slot(
+    queries, tmp_path, monkeypatch
+):
+    """(F29) The timeout settles `build_failed`, closes the stream, releases the slot."""
+    runtime = _RunStepHangsRuntime()
+    runtime.missing_images.update({"nerdit-app/app:1", "nerdit-app/other:1"})
+    controller = _controller(queries, runtime, max_concurrent_builds=1)
+    controller._services_settings.build_timeout_s = 0.2  # below the ge=60 floor on purpose
+    controller._prune_old_images = _anoop  # type: ignore[assignment]
+    first_ctx, second_ctx = tmp_path / "ctx1", tmp_path / "ctx2"
+    first_ctx.mkdir()
+    second_ctx.mkdir()
+    first = _deploy_svc("app", ctx=first_ctx)
+    second = _deploy_svc("other", ctx=second_ctx)
+    await queries.create_job(first)
+    await queries.create_job(second)
+    # The timeout fires while the CONSUMER awaits a log write, with the stream
+    # parked at `yield`: only an explicit close reaches its `finally` in time.
+    append = controller._append_log_tolerant
+
+    async def stalled_log(job_id, line, stream):
+        if job_id == first.id and stream is LogStream.build:
+            await asyncio.Event().wait()
+        await append(job_id, line, stream)
+
+    monkeypatch.setattr(controller, "_append_log_tolerant", stalled_log)
+
+    await asyncio.wait_for(
+        controller._build_app_image(
+            first, str(first_ctx), "nerdit-app/app:1", None, str(first_ctx)
+        ),
+        5,
+    )
+    assert runtime.closed == 1
+    row = await queries.get_service_by_name("app")
+    assert row.status is JobStatus.failed
+    ld = json.loads(row.config)["last_deploy"]
+    assert (ld["phase"], ld["reason"]) == ("failed", "build_failed")
+    assert ld["error_class"] == ErrorClass.user_error.value
+    assert "timed out" in ld["error_message"]
+    assert not first_ctx.exists()  # a failed build, not a shutdown: context dropped
+
+    runtime.completes = True
+    await asyncio.wait_for(
+        controller._build_app_image(
+            second, str(second_ctx), "nerdit-app/other:1", None, str(second_ctx)
+        ),
+        5,
+    )
+    assert "nerdit-app/other:1" not in runtime.missing_images
+    await controller.shutdown()
+
+
 async def _drain_builds(controller) -> None:
     for task in list(controller._build_tasks.values()):
         await task
@@ -2002,7 +2216,7 @@ def _phase(job) -> str:
     return json.loads(job.config)["last_deploy"]["phase"]
 
 
-async def _build_once(queries, tmp_path, **cfg_extra) -> _BuildArgsRuntime:
+async def _build_once(queries, tmp_path, owner=None, **cfg_extra) -> _BuildArgsRuntime:
     """Run one deploy through AppBuilder.build and return the recording runtime."""
     runtime = _BuildArgsRuntime()
     runtime.missing_images.add("nerdit-app/app:1")
@@ -2010,7 +2224,9 @@ async def _build_once(queries, tmp_path, **cfg_extra) -> _BuildArgsRuntime:
     controller._prune_old_images = _anoop  # type: ignore[assignment]
     ctx = tmp_path / "ctx"
     ctx.mkdir()
-    await queries.create_job(_deploy_svc("app", ctx=ctx, **cfg_extra))
+    job = _deploy_svc("app", ctx=ctx, **cfg_extra)
+    job.submitted_by_token = owner
+    await queries.create_job(job)
     await controller.reconcile()
     await _drain_builds(controller)
     return runtime
@@ -2026,6 +2242,39 @@ async def test_build_args_is_not_passed_when_public_env_is_empty(queries, tmp_pa
     """The kwarg is omitted entirely, so 3-argument runtimes keep working."""
     runtime = await _build_once(queries, tmp_path, **cfg_extra)
     assert runtime.build_args == [None]
+
+
+_PAST = datetime(2020, 1, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("role", "token_kw", "kwargs"),
+    [
+        (None, {}, {}),
+        (TokenRole.admin, {}, {}),
+        (TokenRole.admin, {"expires_at": datetime(2999, 1, 1)}, {}),  # tz-naive, live
+        (TokenRole.admin, {"revoked": True}, {"registry_auth": False}),
+        (TokenRole.admin, {"expires_at": _PAST}, {"registry_auth": False}),
+        (TokenRole.submitter, {}, {"registry_auth": False}),
+        ("link:node-1", {}, {"registry_auth": False}),
+    ],
+    ids=["null", "admin", "admin-live", "revoked", "expired", "submitter", "link"],
+)
+async def test_only_an_admin_era_row_builds_with_registry_auth(
+    queries, tmp_path, role, token_kw, kwargs
+):
+    """F40: a non-admin owner's build drops the operator's registry logins, and
+    a revoked or expired admin counts as non-admin (as GitWatch admission, F27);
+    an admin or NULL-owner row passes no kwarg, so 3-argument runtimes work."""
+    from nerdit.daemon.auth import generate_token, hash_token
+    from nerdit.db.models import ApiToken
+
+    owner = role
+    if isinstance(role, TokenRole):
+        token = ApiToken(name="t", role=role, token_hash=hash_token(generate_token()), **token_kw)
+        owner = (await queries.create_api_token(token)).id
+    runtime = await _build_once(queries, tmp_path, owner=owner)
+    assert runtime.kwargs == [kwargs]
 
 
 async def test_deploy_phase_machine_full_happy_path(queries, tmp_path):
@@ -3939,7 +4188,7 @@ async def test_cancelled_log_collector_flushes_its_pending_batch(queries):
         await asyncio.Event().wait()
 
     runtime.logs = _logs
-    task = asyncio.create_task(controller._collect_logs(job.id, "c1"))
+    task = asyncio.create_task(controller._collect_logs(job, "c1"))
     await streamed.wait()
     await asyncio.sleep(0)
     task.cancel()
@@ -3958,18 +4207,112 @@ async def test_collect_logs_writes_one_batch(queries, monkeypatch):
     batches: list[list[str]] = []
     real = queries.append_logs
 
-    async def _spy(job_id, messages, stream=LogStream.stdout):  # noqa: ANN001, ANN202
+    async def _spy(job_id, messages, stream=LogStream.stdout, **kw):  # noqa: ANN001, ANN003, ANN202
         batches.append(list(messages))
-        await real(job_id, messages, stream)
+        await real(job_id, messages, stream, **kw)
 
     async def _no_single(*a, **k):  # noqa: ANN002, ANN003, ANN202
         raise AssertionError("per-line append_log used")
 
     monkeypatch.setattr(queries, "append_logs", _spy)
     monkeypatch.setattr(queries, "append_log", _no_single)
-    await controller._collect_logs(job.id, "c1")
+    await controller._collect_logs(job, "c1")
     assert batches == [runtime.log_lines]
     assert [e.message for e in await queries.get_logs(job.id)] == runtime.log_lines
+
+
+# --- (security lot 8) live log scrub, clamp, fail-closed and cap -------------
+
+
+async def test_live_log_lines_are_scrubbed_then_clamped(queries):
+    """F38/F110: a declared secret never reaches job_logs; F114: long lines are clamped."""
+    runtime = FakeRuntime()
+    runtime.log_lines = ["dsn is zq9 ok", "x" * (_RUN_LINE_MAX_BYTES + 500)]
+    controller = _controller(queries, runtime, secrets=FakeSecrets({"PLAIN": "zq9"}))
+    job = _svc("svc", status=JobStatus.running, container_id="c1")
+    await queries.create_job(job)
+    await controller._collect_logs(job, "c1")
+    stored = [e.message for e in await queries.get_logs(job.id)]
+    assert stored[0] == "dsn is *** ok"
+    assert stored[1].endswith("…[truncated]")
+    assert len(stored[1].encode()) < _RUN_LINE_MAX_BYTES + 100
+
+
+async def test_live_log_secret_straddling_the_clamp_is_scrubbed_first(queries):
+    """Scrub THEN clamp: a secret cut by the 2 KiB clamp leaves no fragment behind."""
+    secret = "S3cr3tV4lue" * 4
+    runtime = FakeRuntime()
+    runtime.log_lines = ["x" * (_RUN_LINE_MAX_BYTES - 10) + secret + "tail"]
+    controller = _controller(queries, runtime, secrets=FakeSecrets({"PLAIN": secret}))
+    job = _svc("svc", status=JobStatus.running, container_id="c1")
+    await queries.create_job(job)
+    await controller._collect_logs(job, "c1")
+    [stored] = [e.message for e in await queries.get_logs(job.id)]
+    assert secret[:8] not in stored
+    assert "***" in stored
+
+
+async def test_readopted_log_stream_skips_replayed_line_that_held_a_secret(queries):
+    """The replay is matched on the scrubbed line, so a masked stored row stays single."""
+    runtime = FakeRuntime()
+    runtime.live["c1"] = datetime.now(UTC)
+    controller = _controller(queries, runtime, secrets=FakeSecrets({"PLAIN": "zq9"}))
+    job = _svc("svc", status=JobStatus.running, container_id="c1")
+    await queries.create_job(job)
+    await queries.append_logs(job.id, ["boot", "key=***"], LogStream.stdout)
+    runtime.log_lines = ["key=zq9", "next"]
+    await controller._reconcile_live(job, [])
+    await asyncio.gather(*controller._log_tasks.values(), return_exceptions=True)
+    await controller.shutdown()
+    assert [e.message for e in await queries.get_logs(job.id)] == ["boot", "key=***", "next"]
+
+
+async def test_live_log_stream_fails_closed_without_a_scrub_set(queries):
+    """An unresolvable launch env stores nothing and ends the task for the next tick."""
+    runtime = FakeRuntime()
+    runtime.live["c1"] = datetime.now(UTC)
+    runtime.log_lines = ["raw line"]
+    controller = _controller(queries, runtime)
+    job = _svc("svc", status=JobStatus.running, container_id="c1")
+    job.config = '{"image": "demo:latest", "port": 8000, "env": {"K": "${secrets.GONE}"}}'
+    await queries.create_job(job)
+    await controller._reconcile_live(job, [])
+    await asyncio.gather(*controller._log_tasks.values(), return_exceptions=True)
+    assert controller._log_tasks == {}
+    assert runtime.follow_since == []
+    assert await queries.get_logs(job.id) == []
+    await controller.shutdown()
+
+
+async def test_live_log_fail_closed_warning_fires_once_per_job(queries, caplog, monkeypatch):
+    """A collector re-spawned every tick warns once, and again after it recovered."""
+    runtime = FakeRuntime()
+    controller = _controller(queries, runtime)
+    job = _svc("svc", status=JobStatus.running, container_id="c1")
+    await queries.create_job(job)
+    scrub: list[set[str] | None] = [None, None, set(), None]
+
+    async def _scrub_values_for(_job):  # noqa: ANN001, ANN202
+        return scrub.pop(0)
+
+    monkeypatch.setattr(controller, "_scrub_values_for", _scrub_values_for)
+    with caplog.at_level(logging.WARNING, logger="nerdit.core.services"):
+        for _ in range(4):
+            await controller._collect_logs(job, "c1")
+    assert sum("not collected" in r.getMessage() for r in caplog.records) == 2
+
+
+async def test_live_log_flush_applies_the_retention_line_cap(queries):
+    from nerdit.config.settings import RetentionSettings
+
+    runtime = FakeRuntime()
+    runtime.log_lines = [f"l{i}" for i in range(5)]
+    controller = _controller(queries, runtime)
+    controller._retention_settings = RetentionSettings(job_log_max_lines=2)
+    job = _svc("svc", status=JobStatus.running, container_id="c1")
+    await queries.create_job(job)
+    await controller._collect_logs(job, "c1")
+    assert [e.message for e in await queries.get_logs(job.id)] == ["l3", "l4"]
 
 
 async def test_a_restart_that_brings_a_failed_generation_back_marks_it_healthy(queries):

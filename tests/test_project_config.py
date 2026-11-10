@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from nerdit.config.project import (
     describe_project_config_error,
     find_project_config,
     load_project_config,
+    parse_ai_bindings,
     parse_hooks,
     parse_project_declaration,
 )
@@ -206,7 +208,7 @@ def test_deploy_config_memory_limit_valid(good):
     assert cfg.memory_limit == good
 
 
-@pytest.mark.parametrize("bad", ["lots", "-1g", "512mb", "g", "", "1gb", "512 m"])
+@pytest.mark.parametrize("bad", ["lots", "-1g", "512mb", "g", "", "1gb", "512 m", "512m\n"])
 def test_deploy_config_memory_limit_invalid(bad):
     from pydantic import ValidationError
 
@@ -214,6 +216,38 @@ def test_deploy_config_memory_limit_invalid(bad):
 
     with pytest.raises(ValidationError, match="memory_limit"):
         DeployConfig(name="my-app", memory_limit=bad)
+
+
+@pytest.mark.parametrize(
+    ("text", "size"),
+    [
+        ("10b", 10),
+        ("1073741824", 1073741824),
+        ("512k", 512 * 1024),
+        ("512M", 512 * 1024**2),
+        ("2g", 2 * 1024**3),
+        ("1.5g", 3 * 1024**3 // 2),
+        ("16gb", 16 * 1024**3),
+        ("512MB", 512 * 1024**2),
+    ],
+)
+def test_parse_memory_bytes_follows_dockers_units(text, size):
+    """F39: the ceiling compares limits the way docker sizes them (binary units).
+
+    docker-py's trailing ``b`` (``16gb``) is accepted, or a ``[containers]``
+    value that booted before the check was added would stop the daemon booting.
+    """
+    from nerdit.config.project import parse_memory_bytes
+
+    assert parse_memory_bytes(text) == size
+
+
+@pytest.mark.parametrize("bad", ["lots", "2 gigs", "gb", "512m\n", ""])
+def test_parse_memory_bytes_refuses_other_grammar(bad):
+    from nerdit.config.project import parse_memory_bytes
+
+    with pytest.raises(ValueError, match="byte count"):
+        parse_memory_bytes(bad)
 
 
 def test_deploy_config_memory_limit_optional():
@@ -295,8 +329,8 @@ def test_load_project_config_deploy_invalid_name(tmp_path):
 
 # --- P20: [deploy].release ----------------------------------------------------
 #
-# ``release`` is the one deploy command that is VALIDATED (``start`` is
-# deliberately left freeform): it GATES a deploy — a nonzero exit reverts the
+# ``release`` is the most VALIDATED deploy command (``start`` only gets the
+# credential check below): it GATES a deploy — a nonzero exit reverts the
 # image — and it is shell-wrapped as ``/bin/sh -c``, so an embedded newline
 # would hide a second statement from anyone reviewing the TOML.
 
@@ -409,6 +443,61 @@ def test_load_project_config_rejects_multiline_release(tmp_path):
     toml_file.write_text('[deploy]\nname = "my-app"\nrelease = """\nmigrate\nseed\n"""\n')
     with pytest.raises(ValidationError, match="control characters"):
         load_project_config(path=toml_file)
+
+
+# --- F56: credential literals in [deploy] start/release and [ai].base_url -------
+
+
+@pytest.mark.parametrize("field", ["start", "release"])
+@pytest.mark.parametrize(
+    "command",
+    ["psql postgresql://app:hunter2-sentinel@db/app", "./worker --token=hunter2-sentinel"],
+)
+def test_deploy_command_with_credential_is_rejected_without_echo(field, command):
+    with pytest.raises(ValidationError) as exc:
+        DeployConfig(name="my-app", **{field: command})
+    assert exc.value.errors()[0]["msg"].startswith(
+        f"Value error, Invalid [deploy] {field}: it looks like it embeds a credential"
+    )
+    assert "hunter2-sentinel" not in str(exc.value)
+
+
+@pytest.mark.parametrize("field", ["start", "release"])
+def test_plain_deploy_command_still_passes(field):
+    assert getattr(DeployConfig(name="my-app", **{field: "uvicorn app:app"}), field) == (
+        "uvicorn app:app"
+    )
+
+
+def test_long_start_is_checked_in_linear_time():
+    # An unbounded scheme in the `scheme://user@` alternative made this ~7 s.
+    began = time.perf_counter()
+    DeployConfig(name="my-app", start="uvicorn " + "a" * 32_768)
+    assert time.perf_counter() - began < 1.0
+
+
+def _api_binding(base_url: str) -> dict:
+    return {"provider": "api", "model": "m", "base_url": base_url, "api_key": "${secrets.KEY}"}
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://svc:hunter2-sentinel@api.example.com/v1",
+        "https://hunter2-sentinel@api.example.com/v1",
+        "https://api.example.com/v1?key=hunter2-sentinel",
+    ],
+)
+def test_ai_base_url_with_credential_is_rejected_without_echo(base_url):
+    with pytest.raises(ValueError) as exc:
+        parse_ai_bindings({"default": _api_binding(base_url)})
+    assert "hunter2-sentinel" not in str(exc.value)
+    assert "'https://api.example.com'" in str(exc.value)
+
+
+def test_ai_base_url_without_credential_still_passes():
+    bindings = parse_ai_bindings({"default": _api_binding("https://api.example.com/v1")})
+    assert bindings["default"].base_url == "https://api.example.com/v1"
 
 
 def test_load_project_config_rejects_non_table_deploy(tmp_path):

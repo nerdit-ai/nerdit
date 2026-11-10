@@ -35,6 +35,13 @@ PROTOCOL_VERSION = "node-link/v1"
 ERROR_CODE_AUTH = "node_authentication_failed"
 ERROR_CODE_INTERNAL = "internal_error"
 
+#: Shape of a peer-supplied error code before it is stored, logged or
+#: reflected: every code in the frozen vocabularies is a lowercase machine
+#: token. A relay `error` frame (parsed tolerantly, see `ErrorFrame`) or an
+#: operator-supplied cloud endpoint can send anything else, so callers degrade
+#: a non-matching code instead of keeping attacker-chosen text.
+ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
 #: Envelope constants — outside `StreamLimits` and therefore never negotiated
 #: in `hello_ack` (spec §8, "Envelope constants").
 MAX_HEADER_COUNT = 100
@@ -215,12 +222,15 @@ def _headers_field(payload: Mapping[str, Any], what: str) -> Headers:
 #:
 #: The relay is trusted to *narrow* a limit, never to widen one past what this
 #: daemon can safely do. `mux.py` accumulates a whole request body in memory
-#: per stream, so `max_body_bytes` is a memory budget multiplied by
-#: `max_concurrent_streams_per_node` — a relay (or a relay-shaped attacker on
-#: a hijacked `[link].relay_url`) advertising `2**60` must not be able to
-#: turn that into an OOM. Every value is therefore `min`-ed against these.
-MAX_CONCURRENT_STREAMS_CEILING = 64
-MAX_BODY_BYTES_CEILING = 64 * 1024 * 1024
+#: per stream and joins it into a second copy, so `max_body_bytes` is a memory
+#: budget multiplied by `max_concurrent_streams_per_node`: 16 x 16 MiB x 2 =
+#: 512 MiB at worst. A relay (or a relay-shaped attacker on a hijacked
+#: `[link].relay_url`) must not be able to turn that into an OOM, so every
+#: value is `min`-ed against these. The relay advertises 8 streams and 10 MiB
+#: today. Responses are streamed, never buffered: their ceiling bounds the
+#: bytes sent, not memory, and stays above the relay's 50 MiB.
+MAX_CONCURRENT_STREAMS_CEILING = 16
+MAX_BODY_BYTES_CEILING = 16 * 1024 * 1024
 MAX_RESPONSE_BODY_BYTES_CEILING = 64 * 1024 * 1024
 MAX_BANDWIDTH_BYTES_PER_SECOND_CEILING = 100 * 1024 * 1024
 MAX_PENDING_FRAMES_CEILING = 1024
@@ -704,6 +714,7 @@ def stream_error_frame(
 __all__ = [
     "ERROR_CODE_AUTH",
     "ERROR_CODE_INTERNAL",
+    "ERROR_CODE_RE",
     "MAX_BANDWIDTH_BYTES_PER_SECOND_CEILING",
     "MAX_BODY_BYTES_CEILING",
     "MAX_CONCURRENT_STREAMS_CEILING",

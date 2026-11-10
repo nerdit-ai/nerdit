@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import AsyncIterator, Protocol
+from typing import AsyncGenerator, AsyncIterator, Protocol
 
 from nerdit.core.runtime.container import ContainerConfig
 
@@ -81,6 +81,11 @@ class BuildPlatformError(BuildError):
     The exception type selects remediation without matching localized build text.
     Other platform faults need distinct guidance before using this classification.
     """
+
+
+#: Marks the `BuildPlatformError` of a non-admin build whose credential-free
+#: docker config could not be prepared (F40); remediation branches on it.
+CLEAN_BUILD_CONFIG = "credential-free docker config"
 
 
 class SandboxViolationError(ContainerStartError):
@@ -187,6 +192,14 @@ class ContainerRuntime(Protocol):
         """
         ...
 
+    async def port_bind_ips(self, container_id: str) -> set[str] | None:
+        """Host IPs the container's ports are published on, or `None` if gone or unreadable.
+
+        Read from the container's creation config, so a launch-time bind that a
+        later daemon would no longer make (the models bridge) can be spotted.
+        """
+        ...
+
     async def stats(self, container_id: str) -> ContainerStats | None:
         """Return a one-shot resource sample for *container_id*, or `None`.
 
@@ -250,14 +263,16 @@ class ContainerRuntime(Protocol):
         tag: str,
         dockerfile: str | None = None,
         build_args: Mapping[str, str] | None = None,
-    ) -> AsyncIterator[str]:
+        registry_auth: bool = True,
+    ) -> AsyncGenerator[str, None]:
         """Build an image from *context_dir*, tagging it *tag*.
 
         Yields decoded build-log lines in real time. *dockerfile* is the name
         of the Dockerfile relative to *context_dir* (defaults to `Dockerfile`).
         *build_args* are passed to the build as `--build-arg KEY=VALUE` pairs;
         the Dockerfile must declare each `ARG KEY` for the value to be used.
-        Raises `BuildError` if the build fails.
+        *registry_auth* False builds without the operator's registry logins
+        (a non-admin owner's build, F40). Raises `BuildError` if the build fails.
 
         An implementation MUST stamp the building daemon's ownership labels on
         the resulting image (`managed-by` + `nerdit-instance`), so that
@@ -265,8 +280,8 @@ class ContainerRuntime(Protocol):
         never reclaims a co-located sibling daemon's images.
 
         Declared `def` for the same reason as `logs`: implementations
-        are async generators, so the call returns an `AsyncIterator` and is
-        never awaited.
+        are async generators, so the call returns an `AsyncGenerator` and is
+        never awaited. The consumer closes it to stop (and kill) a build.
         """
         ...
 

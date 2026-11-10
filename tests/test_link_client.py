@@ -20,6 +20,9 @@ from cryptography.hazmat.primitives.serialization import (
     NoEncryption,
     PrivateFormat,
 )
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
 
 from nerdit.core.link import client as client_module
 from nerdit.core.link.capability import MintedCapability, mint_capability
@@ -328,6 +331,72 @@ async def test_dial_rejected_on_a_pre_accept_403(identity: NodeIdentity) -> None
     assert relay.sessions[0].refused_upgrade is True
     # The refusal never reached the frame layer: no hello was ever sent.
     assert relay.sessions[0].hello is None
+
+
+def test_the_dial_hook_never_follows_a_redirect() -> None:
+    """Returning the exception itself is websockets' "do not follow" contract."""
+    redirect = Response(302, "Found", Headers({"Location": "wss://elsewhere.example/v1/connect"}))
+    exc = InvalidStatus(redirect)
+    assert client_module._NoRedirect("wss://relay.example/v1/connect").process_redirect(exc) is exc
+
+
+async def test_a_redirect_is_a_dial_rejection_not_a_second_dial(identity: NodeIdentity) -> None:
+    """F16/F97: TLS to the configured host is the relay's only authentication.
+
+    The ``Location`` points back at this relay, whose next scenario accepts,
+    so a client that followed it would dial twice and succeed.
+    """
+    async with FakeRelay(verifier=identity.verifier) as relay:
+        relay.script(Scenario(refuse_upgrade=302, location=CONNECT_PATH))
+        with pytest.raises(DialRejected) as excinfo:
+            await dial_relay(relay.url)
+    assert excinfo.value.status == 302
+    assert len(relay.sessions) == 1
+
+
+@pytest.mark.parametrize("code", ["X" * 200, "bad code!"])
+async def test_a_malformed_handshake_error_code_is_stored_as_unrecognized(
+    identity: NodeIdentity, code: str
+) -> None:
+    """F15: the code reaches status and the durable event, so it is clamped at entry."""
+    async with FakeRelay(verifier=identity.verifier) as relay:
+        relay.script(Scenario(refuse_hello=(code, "refused", CLOSE_UNAUTHORIZED)))
+        socket = await dial_relay(relay.url)
+        connection = _connection(socket, identity)
+        with pytest.raises(LinkHandshakeError) as excinfo:
+            await connection.handshake(mint_capability(600))
+
+    error = excinfo.value
+    assert error.error_code == "unrecognized"
+    assert error.close is not None
+    assert error.close.error_code == "unrecognized"
+    assert code not in str(error)
+
+
+async def test_a_malformed_mid_session_error_code_is_stored_as_unrecognized(
+    identity: NodeIdentity, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with FakeRelay(verifier=identity.verifier) as relay:
+        relay.script(
+            Scenario(
+                inject=[error_frame("Entitlement_Required\n", "line\n" + "x" * 1000)],
+                close_with=(CLOSE_UNAUTHORIZED, "unauthorized"),
+            )
+        )
+        socket = await dial_relay(relay.url)
+        connection = _connection(socket, identity)
+        await connection.handshake(mint_capability(600))
+        with caplog.at_level("WARNING", logger="nerdit.link.client"):
+            close = await connection.run(_NullHandler())
+
+    assert close.error_code == "unrecognized"
+    assert classify_close(close) is CloseClass.AUTH_RETRY
+    # The log line carries the clamped code and an escaped, truncated message.
+    (reported,) = [r.getMessage() for r in caplog.records if "Relay reported" in r.getMessage()]
+    assert reported.startswith("Relay reported unrecognized: ")
+    assert "Entitlement_Required" not in reported
+    assert "\n" not in reported
+    assert "x" * 300 not in reported
 
 
 async def test_protocol_refusal_surfaces_the_4400_close(identity: NodeIdentity) -> None:

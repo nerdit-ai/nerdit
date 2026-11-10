@@ -8,6 +8,7 @@ gate lives in ``tests/test_deploy_build_smoke.py``.
 """
 
 import asyncio
+import json
 import os
 import shlex
 import sys
@@ -75,7 +76,7 @@ def docker_on_path(monkeypatch):
 def _patch_probe(monkeypatch, verdict: str, counter: list | None = None):
     """Pin the (BUG-1) buildx probe to *verdict*, counting calls into *counter*."""
 
-    async def _fake_probe(_docker_bin: str) -> str:
+    async def _fake_probe(_docker_bin: str, env=None) -> str:
         if counter is not None:
             counter.append(_docker_bin)
         return verdict
@@ -272,6 +273,170 @@ async def test_build_image_omits_build_arg_when_unset(mock_docker, monkeypatch, 
     _ = [line async for line in runtime.build_image("/ctx", "t:1")]
 
     assert "--build-arg" not in captured["argv"]
+
+
+def _operator_docker_config(
+    tmp_path, monkeypatch, *, config=None, dirs=("cli-plugins", "contexts")
+):
+    """A fake operator `DOCKER_CONFIG` holding a registry login (F40 tests)."""
+    real = tmp_path / "operator-docker"
+    real.mkdir()
+    for name in dirs:
+        (real / name).mkdir()
+    if config is not None:
+        (real / "config.json").write_text(config)
+    monkeypatch.setenv("DOCKER_CONFIG", str(real))
+    return real
+
+
+_LOGIN = (
+    '{"auths": {"r.example": {"auth": "dTpw"}}, "credsStore": "pass", "currentContext": "ctx1"}'
+)
+
+
+@pytest.mark.asyncio
+async def test_non_admin_build_runs_with_a_credential_free_docker_config(
+    mock_docker, monkeypatch, docker_on_path, tmp_path
+):
+    """F40: the child gets a 0700 `DOCKER_CONFIG` holding only `currentContext`,
+    beside links to the operator's plugin and context dirs; idempotent."""
+    from nerdit.core.runtime.docker import DockerRuntime
+
+    real = _operator_docker_config(tmp_path, monkeypatch, config=_LOGIN)
+    monkeypatch.setenv("DOCKER_AUTH_CONFIG", '{"auths": {"r.example": {"auth": "dTpw"}}}')
+    monkeypatch.setenv("REGISTRY_AUTH_FILE", str(real / "auth.json"))
+    dest = tmp_path / "data" / "build-docker-config"
+    runtime = DockerRuntime(client=mock_docker, build_config_dir=dest)
+    for _ in range(2):  # the second build rewrites the same dir
+        captured: dict = {}
+        _patch_exec(monkeypatch, _FakeProc([b"ok\n"]), captured)
+        _ = [line async for line in runtime.build_image("/ctx", "t:1", registry_auth=False)]
+
+        assert captured["kwargs"]["env"]["DOCKER_CONFIG"] == str(dest)
+        assert captured["kwargs"]["env"]["DOCKER_BUILDKIT"] == "1"
+        # The CLI reads these logins on top of config.json.
+        assert "DOCKER_AUTH_CONFIG" not in captured["kwargs"]["env"]
+        assert "REGISTRY_AUTH_FILE" not in captured["kwargs"]["env"]
+        assert dest.stat().st_mode & 0o777 == 0o700
+        assert json.loads((dest / "config.json").read_text()) == {"currentContext": "ctx1"}
+        assert os.readlink(dest / "cli-plugins") == str(real / "cli-plugins")
+        assert os.readlink(dest / "contexts") == str(real / "contexts")
+    assert sorted(p.name for p in dest.iterdir()) == ["cli-plugins", "config.json", "contexts"]
+    assert os.environ["DOCKER_CONFIG"] == str(real)  # the daemon's own env is untouched
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config", [None, "not json", "[]", _LOGIN])
+async def test_credential_free_config_without_operator_dirs_is_empty(
+    mock_docker, monkeypatch, docker_on_path, tmp_path, config
+):
+    """No real `contexts` dir ⇒ no `currentContext` (a dangling name breaks every
+    CLI call), no links, and a missing or broken config.json never crashes."""
+    from nerdit.core.runtime.docker import DockerRuntime
+
+    _operator_docker_config(tmp_path, monkeypatch, config=config, dirs=())
+    dest = tmp_path / "build-docker-config"
+    dest.mkdir()
+    (dest / "contexts").symlink_to(tmp_path)  # stale link from an earlier build
+    _patch_exec(monkeypatch, _FakeProc([b"ok\n"]))
+    runtime = DockerRuntime(client=mock_docker, build_config_dir=dest)
+    _ = [line async for line in runtime.build_image("/ctx", "t:1", registry_auth=False)]
+
+    assert json.loads((dest / "config.json").read_text()) == {}
+    assert [p.name for p in dest.iterdir()] == ["config.json"]
+
+
+@pytest.mark.asyncio
+async def test_relative_operator_docker_config_links_absolutely(
+    mock_docker, monkeypatch, docker_on_path, tmp_path
+):
+    """A relative `$DOCKER_CONFIG` resolves against the daemon's CWD, never
+    against the clean dir (the links would dangle and the context be lost)."""
+    from nerdit.core.runtime.docker import DockerRuntime
+
+    real = _operator_docker_config(tmp_path, monkeypatch, config=_LOGIN)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DOCKER_CONFIG", real.name)
+    dest = tmp_path / "build-docker-config"
+    _patch_exec(monkeypatch, _FakeProc([b"ok\n"]))
+    runtime = DockerRuntime(client=mock_docker, build_config_dir=dest)
+    _ = [line async for line in runtime.build_image("/ctx", "t:1", registry_auth=False)]
+
+    assert (dest / "contexts").resolve() == real / "contexts"
+    assert (dest / "cli-plugins").resolve() == real / "cli-plugins"
+    assert json.loads((dest / "config.json").read_text()) == {"currentContext": "ctx1"}
+
+
+@pytest.mark.asyncio
+async def test_non_admin_failed_build_probes_buildx_under_its_own_config(
+    mock_docker, monkeypatch, docker_on_path, tmp_path
+):
+    """The failure-path probe sees the clean `DOCKER_CONFIG` the build ran with,
+    so buildx reachable only through `cliPluginsExtraDirs` reads as missing."""
+    from nerdit.core.runtime.docker import DockerRuntime
+
+    _operator_docker_config(tmp_path, monkeypatch, config=_LOGIN)
+    dest = tmp_path / "build-docker-config"
+    seen: list = []
+
+    async def _probe(_docker_bin, env=None):
+        seen.append(env)
+        return "missing"
+
+    monkeypatch.setattr(docker_mod, "_probe_buildx", _probe)
+    _patch_exec(monkeypatch, _FakeProc([b"unknown flag: --progress\n"], rc=1))
+    runtime = DockerRuntime(client=mock_docker, build_config_dir=dest)
+    with pytest.raises(BuildPlatformError):
+        _ = [line async for line in runtime.build_image("/ctx", "t:1", registry_auth=False)]
+
+    assert [env["DOCKER_CONFIG"] for env in seen] == [str(dest)]
+
+
+@pytest.mark.asyncio
+async def test_admin_build_inherits_docker_config(
+    mock_docker, monkeypatch, docker_on_path, tmp_path
+):
+    from nerdit.core.runtime.docker import DockerRuntime
+
+    real = _operator_docker_config(tmp_path, monkeypatch, config=_LOGIN)
+    dest = tmp_path / "build-docker-config"
+    captured: dict = {}
+    _patch_exec(monkeypatch, _FakeProc([b"ok\n"]), captured)
+    runtime = DockerRuntime(client=mock_docker, build_config_dir=dest)
+    _ = [line async for line in runtime.build_image("/ctx", "t:1")]
+
+    assert captured["kwargs"]["env"]["DOCKER_CONFIG"] == str(real)
+    assert not dest.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planted", [False, True])
+async def test_non_admin_build_fails_closed_without_a_clean_config_dir(
+    mock_docker, monkeypatch, docker_on_path, tmp_path, planted
+):
+    """No configured dir, or a symlink planted in its place: a platform error
+    before any spawn, never a build with the operator's logins, and nothing
+    written through the link."""
+    from nerdit.core.runtime.docker import DockerRuntime
+    from nerdit.core.runtime.protocol import CLEAN_BUILD_CONFIG
+
+    _operator_docker_config(tmp_path, monkeypatch, config=_LOGIN)
+    dest = None
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    if planted:
+        dest = tmp_path / "build-docker-config"
+        dest.symlink_to(target)
+    captured: dict = {}
+    _patch_exec(monkeypatch, _FakeProc([b"ok\n"]), captured)
+    runtime = DockerRuntime(client=mock_docker, build_config_dir=dest)
+    with pytest.raises(BuildPlatformError) as exc:
+        _ = [line async for line in runtime.build_image("/ctx", "t:1", registry_auth=False)]
+
+    assert captured == {}
+    assert list(target.iterdir()) == []
+    assert str(tmp_path) not in str(exc.value)  # persisted message stays path-free
+    assert CLEAN_BUILD_CONFIG in str(exc.value)  # selects its own remediation
 
 
 @pytest.mark.asyncio

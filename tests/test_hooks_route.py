@@ -245,3 +245,42 @@ async def test_deploy_with_invalid_hooks_section_is_422_deploy_invalid_hooks_wit
     assert resp.json()["code"] == "deploy.invalid_hooks"
     assert literal not in resp.text
     assert await _hook_ids(env) == []
+
+
+async def test_the_seventeenth_hook_is_409_on_the_route_and_in_nerdit_toml(rig):
+    """F118: 16 live hooks per service, added by the route or declared at deploy;
+    a declaration over the cap is refused before any write, dry run included."""
+    for i in range(16):
+        resp = await _add(rig, key=f"k{i}", **{**STRIPE, "name": f"h{i}"})
+        assert resp.status_code == 200, resp.text
+    over = await _add(rig, key="k16", **{**STRIPE, "name": "h16"})
+    assert over.status_code == 409, over.text
+    assert over.json()["code"] == "hook.limit_reached"
+    assert "nerdit hooks rm shop" in over.json()["hint"]
+
+    extra = TOML.replace("[hooks.stripe]", "[hooks.extra]")
+    for dry_run in (True, False):
+        resp = await _deploy(rig, extra, dry_run=dry_run)
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "hook.limit_reached"
+    assert len(await _hook_ids(rig)) == 16
+    # Re-declaring a live name adds no row, so it still deploys at the cap.
+    assert (await _deploy(rig, TOML.replace("[hooks.stripe]", "[hooks.h0]"))).status_code == 201
+
+
+async def test_a_deploy_racing_the_route_past_the_cap_is_409_after_the_row_write(rig, monkeypatch):
+    """F118: with the pre-check blinded (the race), the declaration write refuses under the lock."""
+    from nerdit.daemon import deploy_pipeline
+
+    for i in range(16):
+        assert (await _add(rig, key=f"k{i}", **{**STRIPE, "name": f"h{i}"})).status_code == 200
+
+    async def blind(*args, **kwargs):  # noqa: ANN002, ANN003
+        return None
+
+    monkeypatch.setattr(deploy_pipeline, "_refuse_hook_overflow", blind)
+    resp = await _deploy(rig, TOML.replace("[hooks.stripe]", "[hooks.extra]"))
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["code"] == "hook.limit_reached"
+    assert "no webhook declaration was applied" in resp.json()["message"]
+    assert len(await _hook_ids(rig)) == 16

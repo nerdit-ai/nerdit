@@ -10,9 +10,10 @@ round-trip (incl. the D9 renamed-tar-does-not-retarget guarantee).
 
 from __future__ import annotations
 
-import io
+import errno
 import os
 import re
+import signal
 import stat
 import tarfile
 
@@ -23,7 +24,7 @@ import nerdit.core.backup as core_backup
 from nerdit.cli.commands import backup as backup_mod
 from nerdit.cli.commands.backup import _run_volume_restore
 from nerdit.config.settings import NerditSettings
-from nerdit.core.backup import BackupError, _collect_volume_entries, create_volume_backup
+from nerdit.core.backup import BackupError, _snapshot_regular, create_volume_backup
 from nerdit.daemon.routes.system import (
     _build_disk_report,
     _walk_tars,
@@ -51,6 +52,23 @@ def _seed_db_tree(data_dir, service="pg", *, files=(("data/pgdata/PG_VERSION", b
 def _tar_names(tar_path):
     with tarfile.open(tar_path, "r:*") as tar:
         return sorted(tar.getnames())
+
+
+def _tar_payloads(tar_path):
+    with tarfile.open(tar_path, "r:*") as tar:
+        return [tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()]
+
+
+def _hook_open(monkeypatch, name, before):
+    """Run *before* right before the capture opens *name* by directory fd."""
+    real_open = os.open
+
+    def hooked(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None and path == name:
+            before()
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", hooked)
 
 
 # --------------------------------------------------------------------------- #
@@ -90,19 +108,23 @@ def test_naming_and_manifest(tmp_path):
     assert not list(backups.glob(".tmp-*"))
 
 
-def test_unreadable_volume_dir_fails_loudly(tmp_path):
-    """An unreadable volume subtree must raise, never ship a silent-empty tar.
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads through mode 0o000")
+@pytest.mark.parametrize("locked_rel", ["data/pgdata", "data/pgdata/PG_VERSION"])
+def test_unreadable_volume_dir_fails_loudly(tmp_path, locked_rel):
+    """An unreadable folder or file must raise, never ship a tar missing it.
 
     A database container runs as its own non-root user (D-P15-6), so PGDATA
     lands 0o700 owned by the in-image uid; a daemon on a different uid cannot
-    descend into it. os.walk() would swallow the EACCES and produce a tar that
-    falsely claims to hold the data — the capture must fail loudly instead.
+    descend into it. Swallowing the EACCES would ship a tar that holds the
+    readable sibling only and falsely claims to hold the data (ddeea7a).
     """
-    root = _seed_db_tree(tmp_path, "pg", files=(("data/pgdata/PG_VERSION", b"16"),))
-    locked = root / "data" / "pgdata"
-    os.chmod(locked, 0o000)  # owner without r+x cannot traverse
+    root = _seed_db_tree(
+        tmp_path, "pg", files=(("data/keep", b"k"), ("data/pgdata/PG_VERSION", b"16"))
+    )
+    locked = root / locked_rel
+    os.chmod(locked, 0o000)  # owner without r+x cannot open or traverse
     try:
-        with pytest.raises(BackupError):
+        with pytest.raises(BackupError, match="cannot read"):
             create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
         # No lying tar left behind.
         assert not list((tmp_path / "backups").glob("nerdit-volumes-*.tar.gz"))
@@ -131,17 +153,142 @@ def test_capture_skips_symlink_and_reports(tmp_path):
     assert "services/pg/data/pgdata/PG_VERSION" in _tar_names(result.path)
 
 
-def test_symlinked_service_root_captures_nothing(tmp_path):
-    # A symlinked service root is reported and never followed off-box.
-    (tmp_path / "elsewhere").mkdir()
-    (tmp_path / "elsewhere" / "loot").write_bytes(b"x")
-    (tmp_path / "services").mkdir(parents=True, exist_ok=True)
-    os.symlink(tmp_path / "elsewhere", tmp_path / "services" / "pg")
+def test_directory_swapped_for_link_mid_capture_leaks_nothing(tmp_path, monkeypatch):
+    """F59/F93: a directory the container swaps for a link is never followed."""
+    sentinel = b"MASTER-KEY-SENTINEL"
+    (tmp_path / "secrets.key").write_bytes(sentinel)
+    root = _seed_db_tree(
+        tmp_path, "pg", files=(("data/aaa", b"a"), ("data/zzz/secrets.key", b"dummy"))
+    )
+    data = root / "data"
+    os.symlink(tmp_path, data / "link")  # a planted link to the data_dir
+    real_addfile = tarfile.TarFile.addfile
 
-    skipped: list[str] = []
-    entries = _collect_volume_entries(tmp_path / "services" / "pg", skipped)
-    assert entries == []
-    assert "pg" in skipped
+    def swap_after_aaa(self, tarinfo, fileobj=None):
+        # Fires after `zzz` was listed as a real directory, before it is read.
+        real_addfile(self, tarinfo, fileobj)
+        if tarinfo.name == "services/pg/data/aaa":
+            os.rename(data / "zzz", tmp_path / "zzz.moved")
+            os.symlink(tmp_path, data / "zzz")
+
+    monkeypatch.setattr(tarfile.TarFile, "addfile", swap_after_aaa)
+    result = create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
+
+    assert {"link", "zzz"} <= set(result.manifest["skipped"])
+    names = _tar_names(result.path)
+    assert all(
+        n in {"services/pg", "volume-manifest.json"} or n.startswith("services/pg/") for n in names
+    )
+    assert "services/pg/data/aaa" in names
+    assert not any(sentinel in payload for payload in _tar_payloads(result.path))
+
+
+def test_fifo_is_skipped_without_hanging(tmp_path, monkeypatch):
+    """F93: a planted FIFO, even one swapped in after the lstat, never blocks."""
+    root = _seed_db_tree(tmp_path, "pg", files=(("data/keep", b"k"), ("data/stall", b"s")))
+    os.mkfifo(root / "data" / "fifo")
+
+    def swap_to_fifo():
+        (root / "data" / "stall").unlink()
+        os.mkfifo(root / "data" / "stall")
+
+    _hook_open(monkeypatch, "stall", swap_to_fifo)
+    previous = signal.signal(signal.SIGALRM, lambda *_: pytest.fail("capture hung on a FIFO"))
+    signal.alarm(10)
+    try:
+        result = create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+    assert {"fifo", "stall"} <= set(result.manifest["skipped"])
+    names = _tar_names(result.path)
+    assert "services/pg/data/keep" in names
+    assert "services/pg/data/fifo" not in names
+    assert "services/pg/data/stall" not in names
+
+
+def test_file_swapped_for_link_before_open_is_skipped(tmp_path, monkeypatch):
+    """F59: a file replaced by a link between the lstat and the open is never read."""
+    sentinel = b"MASTER-KEY-SENTINEL"
+    (tmp_path / "secrets.key").write_bytes(sentinel)
+    root = _seed_db_tree(tmp_path, "pg", files=(("data/keep", b"k"), ("data/zzz", b"dummy")))
+
+    def swap_to_link():
+        (root / "data" / "zzz").unlink()
+        os.symlink(tmp_path / "secrets.key", root / "data" / "zzz")
+
+    _hook_open(monkeypatch, "zzz", swap_to_link)
+    result = create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
+
+    assert "zzz" in result.manifest["skipped"]
+    assert "services/pg/data/zzz" not in _tar_names(result.path)
+    assert not any(sentinel in payload for payload in _tar_payloads(result.path))
+
+
+def test_file_swapped_for_another_file_before_open_is_skipped(tmp_path, monkeypatch):
+    """The fstat identity check: another inode at the name after the lstat is never read."""
+    root = _seed_db_tree(tmp_path, "pg", files=(("data/keep", b"k"), ("data/zzz", b"dummy")))
+    data = root / "data"
+
+    def swap_inode():
+        # Written before the old inode is freed, so its number cannot be reused.
+        (data / "new").write_bytes(b"SWAPPED-SENTINEL")
+        os.replace(data / "new", data / "zzz")
+
+    _hook_open(monkeypatch, "zzz", swap_inode)
+    result = create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
+
+    assert "zzz" in result.manifest["skipped"]
+    assert not any(b"SWAPPED-SENTINEL" in payload for payload in _tar_payloads(result.path))
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd")
+def test_failed_capture_closes_every_fd(tmp_path, monkeypatch):
+    """A capture that fails deep in the tree leaves no directory or file fd open."""
+    _seed_db_tree(tmp_path, "pg", files=(("data/a/b/deep", b"d"),))
+
+    def deny():
+        raise PermissionError(errno.EACCES, "denied")
+
+    _hook_open(monkeypatch, "deep", deny)
+    before = len(os.listdir("/proc/self/fd"))
+    # `excinfo` keeps the traceback and every frame in it alive.
+    with pytest.raises(BackupError, match="cannot read") as excinfo:
+        create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
+    assert len(os.listdir("/proc/self/fd")) == before, excinfo
+
+
+def test_snapshot_closes_fd_when_spool_fails(tmp_path, monkeypatch):
+    """`_snapshot_regular` owns its fd even when the spool cannot be created."""
+    src = tmp_path / "f"
+    src.write_bytes(b"x")
+    fd = os.open(src, os.O_RDONLY)
+
+    def no_spool(*_a, **_k):
+        raise OSError(errno.ENOSPC, "no space")
+
+    monkeypatch.setattr(core_backup.tempfile, "SpooledTemporaryFile", no_spool)
+    with pytest.raises(OSError, match="no space"):
+        _snapshot_regular(fd, spool_dir=tmp_path)
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
+
+
+def test_snapshot_spills_into_spool_dir(tmp_path, monkeypatch):
+    """A snapshot past the in-RAM bound spills into the backups dir, never the system tmp."""
+    monkeypatch.setattr(core_backup, "_SNAPSHOT_SPOOL_MAX", 1024)
+    monkeypatch.setattr(core_backup.tempfile, "tempdir", str(tmp_path / "no-system-tmp"))
+    src = tmp_path / "big"
+    src.write_bytes(b"x" * 4096)
+    spool, size = _snapshot_regular(os.open(src, os.O_RDONLY), spool_dir=tmp_path)
+    try:
+        assert spool._rolled
+        assert size == 4096
+        assert spool.read() == b"x" * 4096
+    finally:
+        spool.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -158,16 +305,9 @@ def test_shrink_during_pack_stays_valid(tmp_path, monkeypatch):
     success. The snapshot-first path records the ACTUAL byte count, so the tar
     always opens cleanly and the member is intact.
     """
-    _seed_db_tree(tmp_path, "pg", files=(("data/big", b"X" * 100),))
-    real_open = open
-
-    def fake_open(file, *args, **kwargs):
-        if os.fspath(file).endswith("/data/big"):
-            return io.BytesIO(b"X" * 10)  # lstat said 100, only 10 bytes here now
-        return real_open(file, *args, **kwargs)
-
-    # Shadow the builtin `open` used inside core.backup's snapshot read only.
-    monkeypatch.setattr(core_backup, "open", fake_open, raising=False)
+    root = _seed_db_tree(tmp_path, "pg", files=(("data/big", b"X" * 100),))
+    # lstat said 100 bytes; only 10 are left by the time the file is read.
+    _hook_open(monkeypatch, "big", lambda: os.truncate(root / "data" / "big", 10))
     result = create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
 
     with tarfile.open(result.path, "r:*") as tar:  # clean open == not corrupt
@@ -178,15 +318,8 @@ def test_shrink_during_pack_stays_valid(tmp_path, monkeypatch):
 
 def test_vanished_file_during_pack_is_skipped_and_reported(tmp_path, monkeypatch):
     """#2/#8: a file removed between capture and pack → skipped + manifest-reported."""
-    _seed_db_tree(tmp_path, "pg", files=(("data/keep", b"k"), ("data/gone", b"g")))
-    real_open = open
-
-    def fake_open(file, *args, **kwargs):
-        if os.fspath(file).endswith("/data/gone"):
-            raise FileNotFoundError(2, "No such file or directory", os.fspath(file))
-        return real_open(file, *args, **kwargs)
-
-    monkeypatch.setattr(core_backup, "open", fake_open, raising=False)
+    root = _seed_db_tree(tmp_path, "pg", files=(("data/keep", b"k"), ("data/gone", b"g")))
+    _hook_open(monkeypatch, "gone", (root / "data" / "gone").unlink)
     result = create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
 
     assert "gone" in result.manifest["skipped"]
@@ -214,9 +347,29 @@ def test_never_launched_row_rejected(tmp_path):
     assert not list((tmp_path / "backups").glob(".tmp-*"))
 
 
+def test_tree_without_packed_files_rejected(tmp_path, monkeypatch):
+    """#4: decided on the files actually packed, not on what the walk listed."""
+    data = tmp_path / "services" / "pg" / "data"
+    (data / "pgdata").mkdir(parents=True)  # directories only
+    with pytest.raises(BackupError, match="no on-disk data yet"):
+        create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
+    # The only file vanishes while the tar is being packed.
+    (data / "gone").write_bytes(b"g")
+    _hook_open(monkeypatch, "gone", (data / "gone").unlink)
+    with pytest.raises(BackupError, match="no on-disk data yet"):
+        create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
+    assert not list((tmp_path / "backups").glob("nerdit-volumes-*.tar.gz"))
+    assert not list((tmp_path / "backups").glob(".tmp-*"))
+
+
 def test_missing_service_root_rejected(tmp_path):
     """#4: a service whose data dir does not exist yet is rejected loudly."""
-    with pytest.raises(BackupError):
+    with pytest.raises(BackupError, match="no on-disk data yet"):
+        create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
+    # A regular file there is no data either, not a symlink (both give ENOTDIR).
+    (tmp_path / "services").mkdir()
+    (tmp_path / "services" / "pg").write_bytes(b"x")
+    with pytest.raises(BackupError, match="no on-disk data yet"):
         create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
     assert not list((tmp_path / "backups").glob("nerdit-volumes-*.tar.gz"))
 
@@ -227,7 +380,7 @@ def test_symlink_service_root_rejected(tmp_path):
     (tmp_path / "elsewhere" / "loot").write_bytes(b"x")
     (tmp_path / "services").mkdir(parents=True)
     os.symlink(tmp_path / "elsewhere", tmp_path / "services" / "pg")
-    with pytest.raises(BackupError):
+    with pytest.raises(BackupError, match="data path is a symlink"):
         create_volume_backup(data_dir=tmp_path, service="pg", backend="postgres")
     assert not list((tmp_path / "backups").glob("nerdit-volumes-*.tar.gz"))
 

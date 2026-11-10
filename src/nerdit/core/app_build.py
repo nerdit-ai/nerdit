@@ -20,6 +20,7 @@ and never runs a release command.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -42,12 +43,13 @@ from nerdit.core.runtime.protocol import (
     ContainerRuntimeError,
 )
 from nerdit.core.volumes import VolumeSpecError, service_volumes
-from nerdit.db.enums import ErrorClass, JobKind, JobStatus, LogStream
+from nerdit.db.enums import ErrorClass, JobKind, JobStatus, LogStream, TokenRole
 from nerdit.db.rows import Job
 from nerdit.utils.ids import generate_id
 
 if TYPE_CHECKING:
     from nerdit.core.services import ResolvedLaunchEnv, RunResult, ServiceController
+    from nerdit.db.queries import Queries
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +124,22 @@ def _version_of_tag(image: str) -> int | None:
     """
     suffix = str(image).rsplit(":", 1)[-1]
     return int(suffix) if suffix.isdigit() else None
+
+
+async def _builds_with_registry_logins(queries: Queries, job: Job) -> bool:
+    """Whether *job*'s build may pull with the operator's registry logins (F40).
+
+    Only a NULL-owner (admin-era) row or a live admin token's row may. A
+    revoked or expired admin counts as non-admin, as GitWatch admission does
+    (F27), so a push never builds with more than the owner has by hand.
+    """
+    if job.submitted_by_token is None:
+        return True
+    token = await queries.get_api_token_by_id(job.submitted_by_token)
+    if token is None or token.role is not TokenRole.admin or token.revoked:
+        return False
+    expires = token.expires_at
+    return expires is None or expires.replace(tzinfo=expires.tzinfo or UTC) > datetime.now(UTC)
 
 
 def _scrub_text(text: str, values: set[str]) -> str:
@@ -452,18 +470,30 @@ class AppImageBuilder:
                     await stamp_last_deploy(
                         self._c._queries, job.id, only_from=("queued",), phase="building"
                     )
-                    # Only passed when non-empty: every runtime fake in the
+                    # Only passed when non-default: every runtime fake in the
                     # test suite implements the 3-argument signature.
                     public_env = parse_job_config(job).get("public_env") or {}
-                    extra = {"build_args": public_env} if public_env else {}
-                    async for line in self._c._runtime.build_image(
-                        context_dir, image, dockerfile=dockerfile, **extra
+                    extra: dict = {"build_args": public_env} if public_env else {}
+                    if not await _builds_with_registry_logins(self._c._queries, job):
+                        extra["registry_auth"] = False
+                    # Wall-clock bound on the build alone, not the slot wait (F29).
+                    # `aclosing` closes the stream before the slot frees even when
+                    # the timeout fires in the log write below, so the runtime's
+                    # `finally` has killed the build process tree by then.
+                    async with (
+                        asyncio.timeout(self._build_timeout_s),
+                        contextlib.aclosing(
+                            self._c._runtime.build_image(
+                                context_dir, image, dockerfile=dockerfile, **extra
+                            )
+                        ) as stream,
                     ):
-                        # `build`, not `stdout`: BuildKit's layer
-                        # chatter and the app's own output are different
-                        # streams, and an agent grepping a deployed app's logs
-                        # must be able to exclude one. See `LogStream.build`.
-                        await self._c._append_log_tolerant(job.id, line, LogStream.build)
+                        async for line in stream:
+                            # `build`, not `stdout`: BuildKit's layer
+                            # chatter and the app's own output are different
+                            # streams, and an agent grepping a deployed app's logs
+                            # must be able to exclude one. See `LogStream.build`.
+                            await self._c._append_log_tolerant(job.id, line, LogStream.build)
             # (BUG-1) Most specific first: a build that failed because THIS NODE
             # has no BuildKit builder is a host fault, not the app's source.
             # `reason` stays `build_failed` on both branches — that
@@ -495,6 +525,18 @@ class AppImageBuilder:
                     message=f"Build failed: {exc}",
                     error_class=ErrorClass.user_error,
                     target_version=target_version,
+                )
+                return
+            except TimeoutError:
+                # A RUN step that never ends is the app's fault, like a failed one.
+                message = f"Build timed out after {self._build_timeout_s}s"
+                await self._c._append_log_tolerant(job.id, message, LogStream.system)
+                await self._settle_failed_generation(
+                    job,
+                    reason="build_failed",
+                    message=f"{message} ([services].build_timeout_s).",
+                    error_class=ErrorClass.user_error,
+                    target_version=_version_of_tag(image),
                 )
                 return
             await self._c._append_log_tolerant(
@@ -689,6 +731,11 @@ class AppImageBuilder:
             # A leaked slot wedges DELETE for this service until the daemon
             # restarts, so the discard is unconditional (S1).
             self._c._discard_run(job.id, run_id)
+
+    @property
+    def _build_timeout_s(self) -> int:
+        """Wall-clock cap on one image build (`[services].build_timeout_s`)."""
+        return self._c._services_settings.build_timeout_s
 
     @property
     def _release_timeout_s(self) -> int:

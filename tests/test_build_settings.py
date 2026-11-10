@@ -266,6 +266,7 @@ def test_node_fallback_preview_matches_actual_command(tmp_path):
         "tool --api-key=private-sentinel",
         "npm config set //registry.example.com/:_authToken private-sentinel",
         "curl https://user:private-sentinel@example.com/file",
+        "psql postgresql://app:private-sentinel@db/app",
         'curl "https://example.com/file?access_token=private-sentinel"',
     ],
 )

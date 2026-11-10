@@ -94,6 +94,7 @@ def _make_app(
     settings = MagicMock()
     settings.daemon.max_upload_bytes = 10 * 1024 * 1024
     settings.daemon.upload_dir = str(tmp_path / "uploads")
+    settings.daemon.max_concurrent_ingress = 4
     settings.git.enabled = git_enabled
     settings.git.allowed_hosts = ["github.com"]
     settings.git.github_host = "github.com"
@@ -364,6 +365,42 @@ def test_r3a_shared_token_ref_resolves_and_stays_secret(tmp_path, monkeypatch):
     assert "tok-value" not in row_cfg
     assert "tok-value" not in json.dumps([c.kwargs for c in q.insert_audit_log.await_args_list])
     assert "tok-value" not in resp.text
+
+
+def test_r3_shared_token_ref_an_app_reads_is_409_before_the_clone(tmp_path, monkeypatch):
+    """F48 mirror: names only the apps the caller manages, counts the rest."""
+    ref = "${secrets.shared.GITHUB_TOKEN}"
+    q = _queries()
+    q.list_jobs = AsyncMock(
+        return_value=[
+            Job(
+                kind=JobKind.service,
+                name="web",
+                service_name="web",
+                submitted_by_token="tok-sub",
+                config=json.dumps({"env": {"GH": "${vars.shared.GITHUB_TOKEN}"}}),
+            ),
+            Job(
+                kind=JobKind.service,
+                name="foreign",
+                service_name="foreign",
+                submitted_by_token="tok-x",
+                config=json.dumps({"ai": {"x": {"provider": "api", "api_key": ref}}}),
+            ),
+        ]
+    )
+    mgr = _secret_manager({"_shared": {"GITHUB_TOKEN": "tok-value"}})
+    clone = _fake_clone()
+    client = _client(q, tmp_path, with_audit=True, secret_manager=mgr)
+    resp = _post(client, monkeypatch, clone, token_ref=ref)
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["code"] == "secret.in_use_by_app"
+    assert body["apps"] == ["web"] and body["app_count"] == 2
+    assert "foreign" not in resp.text and "tok-value" not in resp.text
+    clone.assert_not_awaited()
+    q.reserve_service_for_token.assert_not_called()
+    assert _shared_referenced(q) == []
 
 
 def test_r3a_per_service_scope_takes_precedence(tmp_path, monkeypatch):
@@ -714,6 +751,47 @@ def test_git_dry_run_writes_nothing_and_cleans_clone(tmp_path, monkeypatch):
     upload_dir = Path(tmp_path) / "uploads"
     leftover = [p for p in upload_dir.iterdir()] if upload_dir.exists() else []
     assert leftover == []
+
+
+async def test_git_dry_run_takes_the_ingress_slot_and_the_disk_floor(tmp_path, monkeypatch):
+    """(F91) A dry-run clone is not free: it waits for a slot and needs free disk."""
+    import asyncio
+
+    import httpx
+
+    from nerdit.daemon import uploads
+
+    clone = _fake_clone()
+    monkeypatch.setattr(pipeline, "clone_source", clone)
+    app = _make_app(_queries(), tmp_path)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+
+        def dry_run():
+            return client.post(
+                "/deploy/git",
+                params={"dry_run": "true"},
+                json={"repo_url": REPO, "name": "demo"},
+                headers=_auth(SUB_RAW),
+            )
+
+        # This loop's first caller sizes the semaphore: one slot, held here.
+        async with uploads.ingress_slot(1):
+            pending = asyncio.ensure_future(dry_run())
+            await asyncio.sleep(0.2)
+            assert not pending.done()
+            clone.assert_not_awaited()
+        assert (await asyncio.wait_for(pending, 5)).status_code == 200
+        clone.assert_awaited_once()
+
+        monkeypatch.setattr(uploads, "free_bytes_for", lambda _root: 0)
+        resp = await dry_run()
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["code"] == "deploy.insufficient_disk"
+    assert body["required_bytes"] == 10 * 1024 * 1024 + uploads.INGRESS_DISK_MARGIN_BYTES
+    clone.assert_awaited_once()  # refused before the clone
 
 
 def test_git_dry_run_audited_as_deploy_git_plan(tmp_path, monkeypatch):
@@ -1149,6 +1227,24 @@ def _fake_clone_with_link(link_name: str, target: Path) -> AsyncMock:
         return GitSourceInfo(commit_sha="a" * 40, resolved_ref=ref or "main", context_dir=ctx)
 
     return AsyncMock(side_effect=_run)
+
+
+def test_git_dockerfile_with_a_cache_mount_is_422(tmp_path, monkeypatch):
+    """F41: a git deploy reaches the same admission scan as a ZIP deploy."""
+
+    async def _run(repo_url, *, dest_dir, ref=None, **_kw) -> GitSourceInfo:
+        ctx = Path(dest_dir)
+        ctx.mkdir(parents=True, exist_ok=True)
+        (ctx / "Dockerfile").write_text(
+            "FROM python:3.12\nRUN --mount=type=cache,target=/root/.cache/pip true\n"
+        )
+        return GitSourceInfo(commit_sha="a" * 40, resolved_ref=ref or "main", context_dir=ctx)
+
+    q = _queries()
+    resp = _post(_client(q, tmp_path), monkeypatch, AsyncMock(side_effect=_run))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "deploy.cache_mount_forbidden"
+    q.reserve_service_for_token.assert_not_awaited()
 
 
 def test_symlinked_generated_dockerfile_refused(tmp_path, monkeypatch):
@@ -1770,6 +1866,32 @@ def test_env_shared_ref_deploys_with_reference_stored(tmp_path, monkeypatch):
     assert "sk-value" not in resp.text
     calls = _shared_referenced(q)
     assert json.loads(calls[0]["params_redacted"])["keys"] == ["OPENAI_API_KEY"]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_env_daemon_reserved_shared_ref_is_refused(tmp_path, monkeypatch, dry_run):
+    """F48: an env ref to a gateway provider key is refused before the plan and the row."""
+    q = _queries()
+    q.list_ai_routes = AsyncMock(
+        return_value=[SimpleNamespace(api_key_ref="${secrets.shared.OPENAI_API_KEY}")]
+    )
+    mgr = _secret_manager({"_shared": {"OPENAI_API_KEY": "sk-value"}})
+    monkeypatch.setattr(pipeline, "clone_source", _fake_clone())
+    resp = _client(q, tmp_path, with_audit=True, secret_manager=mgr).post(
+        "/deploy/git",
+        params={"dry_run": str(dry_run).lower()},
+        json={
+            "repo_url": REPO,
+            "name": "demo",
+            "env": {"OPENAI_API_KEY": "${vars.shared.OPENAI_API_KEY}"},
+        },
+        headers=_auth(SUB_RAW),
+    )
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "secret.reserved_for_daemon"
+    assert "sk-value" not in resp.text
+    q.reserve_service_for_token.assert_not_called()
+    assert _shared_referenced(q) == []
 
 
 @pytest.mark.parametrize("dry_run", [False, True])

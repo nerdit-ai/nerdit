@@ -13,8 +13,11 @@ from nerdit.db.queries import (
     ProjectExists,
     ProjectOwned,
     ServiceNameClaimed,
+    ServiceNameComposed,
     ServiceNameTaken,
 )
+
+pytestmark = pytest.mark.usefixtures("live_tokens")
 
 
 def _job(name: str, kind: JobKind = JobKind.service, *, token: str | None) -> Job:
@@ -186,6 +189,37 @@ async def test_create_project_existing_row_raises_project_exists(queries):
 async def test_create_project_refuses_a_label_too_long_for_a_dns_label(queries):
     with pytest.raises(ValueError):
         await queries.create_project("a" * 64, "tok-a")
+
+
+# --- F75: a NEW non-admin legacy name may not hold the label separator ----------
+
+
+async def test_the_three_points_refuse_a_composed_non_admin_name_and_write_nothing(queries):
+    await queries.mint_secret_claim("blog", "tok-a")  # a claim the reserve must not consume
+    with pytest.raises(ServiceNameComposed) as exc:
+        await queries.mint_secret_claim("api--blog", "tok-b")
+    assert "tok-b" not in str(exc.value)
+    with pytest.raises(ServiceNameComposed):
+        await queries.reserve_service_for_token(_job("api--blog", token="tok-b"))
+    with pytest.raises(ServiceNameComposed):
+        await queries.create_project("api--blog", "tok-b")
+    assert await _rows(queries, "secret_claims", "service_name") == ["blog"]
+    assert await _rows(queries, "jobs", "service_name") == []
+    assert await _rows(queries, "projects", "name") == []
+    # The write lock was released: the connection still serves a writer.
+    assert await queries.mint_secret_claim("api", "tok-b") is True
+
+
+async def test_admin_and_declared_labels_keep_the_separator(queries):
+    assert await queries.mint_secret_claim("api--blog", "tok-admin", admin=True) is True
+    assert await queries.mint_secret_claim("web--blog", "tok-a", declared=True) is True
+    assert (await queries.create_project("x--y", None, admin=True)).name == "x--y"
+    blog = await queries.create_project("blog", "tok-a")
+    seat = _job("db--blog", token="tok-a")  # declared: project_id preset by apply / a join
+    seat.project_id, seat.environment, seat.service = blog.id, "production", "db"
+    await queries.reserve_service_for_token(seat)
+    await queries.reserve_service_for_token(_job("x--y", token="tok-b"), admin=True)
+    assert await _rows(queries, "jobs", "service_name") == ["db--blog", "x--y"]
 
 
 # --- delete_project_checked (D-P40-17) ------------------------------------------

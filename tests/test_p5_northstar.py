@@ -217,7 +217,12 @@ async def scenario(queries, sample_gpus, tmp_path) -> Scenario:
     runtime.missing_images.add("ollama/ollama")  # forces the off-tick pull
     backend = RecordingBackend()
     mc = ModelController(
-        backend, runtime, queries, models_settings=_MODELS_SETTINGS, data_dir=str(tmp_path)
+        backend,
+        runtime,
+        queries,
+        models_settings=_MODELS_SETTINGS,
+        data_dir=str(tmp_path),
+        publish_on_bridge=True,  # the direct posture (no AI gateway wired here)
     )
     secrets = SecretManager(tmp_path / "secrets")
     controller = _controller(queries, runtime, mc, secrets)
@@ -349,6 +354,7 @@ async def test_reboot_readopts_both_and_reresolves_identical_env(scenario: Scena
         queries,
         models_settings=_MODELS_SETTINGS,
         data_dir=str(scenario.tmp_path),
+        publish_on_bridge=True,
     )
     controller2 = _controller(queries, runtime, mc2, scenario.secrets)
 

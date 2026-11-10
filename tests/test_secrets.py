@@ -8,8 +8,10 @@ behavior (wrong key / AAD / malformed / message hygiene), and key rotation
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
+import signal
 import stat
 from datetime import UTC, datetime
 
@@ -303,6 +305,83 @@ def test_explicit_key_path_override(tmp_path):
     mgr.set("demo", {"A": "1"})
     assert key_path.is_file()
     assert mgr.load("demo") == {"A": "1"}
+
+
+def test_loose_key_is_tightened_with_a_warning_and_still_decrypts(tmp_path, caplog):
+    """F57: a 0644 key this user owns is fixed at load, never echoed."""
+    mgr = SecretManager(tmp_path / "secrets")
+    mgr.set("demo", {"A": "1"})
+    mgr.key_path.chmod(0o644)
+    key_hex = mgr.key_path.read_text(encoding="utf-8").strip()
+    with caplog.at_level("WARNING", logger="nerdit.secrets"):
+        assert mgr.load("demo") == {"A": "1"}
+    assert _mode(mgr.key_path) == "600"
+    assert "mode was 0644, tightened to 0600" in caplog.text
+    assert key_hex not in caplog.text
+
+
+def test_foreign_owned_key_warns_once_and_still_decrypts(tmp_path, caplog, monkeypatch):
+    """Fail-open: the daemon must still decrypt; the doctor surfaces the owner."""
+    mgr = SecretManager(tmp_path / "secrets")
+    mgr.set("demo", {"A": "1"})
+    mgr.key_path.chmod(0o644)
+    monkeypatch.setattr(os, "geteuid", lambda: mgr.key_path.stat().st_uid + 1)
+    with caplog.at_level("WARNING", logger="nerdit.secrets"):
+        assert mgr.load("demo") == {"A": "1"}
+        assert mgr.load("demo") == {"A": "1"}
+    assert caplog.text.count("is owned by uid") == 1
+    assert _mode(mgr.key_path) == "644"  # never chmods a file it does not own
+
+
+def test_symlinked_or_directory_key_path_is_refused(tmp_path):
+    mgr = SecretManager(tmp_path / "secrets")
+    mgr.set("demo", {"A": "1"})
+    real = tmp_path / "real.key"
+    mgr.key_path.rename(real)
+    mgr.key_path.symlink_to(real)
+    with pytest.raises(SecretDecryptError, match="a symlinked key file is refused"):
+        mgr.load("demo")
+    mgr.key_path.unlink()
+    mgr.key_path.mkdir()
+    with pytest.raises(SecretDecryptError, match="not a regular file"):
+        mgr.load("demo")
+
+
+def test_key_that_cannot_be_tightened_warns_once_and_still_decrypts(tmp_path, caplog, monkeypatch):
+    """A read-only filesystem refuses the fchmod: fail-open, one warning."""
+    mgr = SecretManager(tmp_path / "secrets")
+    mgr.set("demo", {"A": "1"})
+    mgr.key_path.chmod(0o644)
+
+    def _erofs(*_a):
+        raise OSError(errno.EROFS, os.strerror(errno.EROFS))
+
+    monkeypatch.setattr(os, "fchmod", _erofs)
+    with caplog.at_level("WARNING", logger="nerdit.secrets"):
+        assert mgr.load("demo") == {"A": "1"}
+        assert mgr.load("demo") == {"A": "1"}
+    assert caplog.text.count("cannot be tightened") == 1
+    assert _mode(mgr.key_path) == "644"
+
+
+def test_fifo_at_the_key_path_is_refused_without_blocking(tmp_path):
+    """`O_NONBLOCK`: a FIFO must not wedge the reader (the doctor's thread included)."""
+    mgr = SecretManager(tmp_path / "secrets")
+    mgr.set("demo", {"A": "1"})
+    mgr.key_path.unlink()
+    os.mkfifo(mgr.key_path)
+
+    def _wedged(*_a):
+        raise AssertionError("a FIFO at the key path blocked the reader")
+
+    previous = signal.signal(signal.SIGALRM, _wedged)
+    signal.alarm(5)
+    try:
+        with pytest.raises(SecretDecryptError, match="not a regular file"):
+            mgr.load("demo")
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def test_wrong_key_raises_with_kids_and_hygiene(tmp_path):

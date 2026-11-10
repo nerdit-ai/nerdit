@@ -192,7 +192,8 @@ async def test_store_deploy_forwards_env_and_secret_pairs(fake_client):
 
 
 @pytest.mark.asyncio
-async def test_store_deploy_rejects_malformed_pair(fake_client):
+async def test_store_deploy_rejects_malformed_pair(fake_client, monkeypatch):
+    monkeypatch.delenv("NOEQ", raising=False)
     with pytest.raises(typer.Exit):
         await _deploy_async("node-starter", "demo", ["NOEQ"], [], None, None, None, None, None)
     assert fake_client.deploy_template_calls == []

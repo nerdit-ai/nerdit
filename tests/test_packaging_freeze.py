@@ -6,8 +6,10 @@ These guards do not run PyInstaller. Validate the actual bundle with
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -64,10 +66,12 @@ def test_spec_data_sources_exist() -> None:
     """
     dashboard_index = REPO_ROOT / "src" / "nerdit" / "daemon" / "web" / "dist" / "index.html"
     templates = REPO_ROOT / "src" / "nerdit" / "config" / "app_templates" / "builtin.json"
+    seccomp = REPO_ROOT / "src" / "nerdit" / "core" / "runtime" / "seccomp" / "rocm.json"
     workflow_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
-    # builtin.json rides ``src/`` and so ships in both trees. Pin it before any
-    # tree-shape branch below, or the public tree's skip would take it with it.
+    # Both JSON files ride ``src/`` and so ship in both trees. Pin them before any
+    # tree-shape branch below, or the public tree's skip would take them with it.
     assert templates.is_file(), f"{templates.relative_to(REPO_ROOT)} is missing"
+    assert seccomp.is_file(), f"{seccomp.relative_to(REPO_ROOT)} is missing"
     if dashboard_index.is_file():
         return
     # The dashboard bundle is not committed; the release workflow builds it
@@ -90,8 +94,8 @@ def test_spec_data_sources_exist() -> None:
     assert "npm run build" in workflow, (
         "dashboard dist is absent and release.yml carries no npm build step"
     )
-    # Anchor on the invocation itself: comments name "nerdit.spec" and the pip
-    # step installs "pyinstaller==…" earlier in the file.
+    # Anchor on the invocation itself: comments name "nerdit.spec" and
+    # "PyInstaller" earlier in the file.
     invocation = "pyinstaller --noconfirm"
     assert invocation in workflow
     assert workflow.index("npm run build") < workflow.index(invocation), (
@@ -122,10 +126,12 @@ def test_spec_declares_uvicorn_hidden_import(module: str) -> None:
     )
 
 
-def test_spec_carries_both_runtime_data_trees() -> None:
+def test_spec_carries_the_runtime_data_files() -> None:
     text = SPEC.read_text(encoding="utf-8")
     assert "nerdit/daemon/web/dist" in text
     assert "nerdit/config/app_templates" in text
+    assert "nerdit/core/runtime/seccomp" in text
+    assert "nerdit/mcp/guides" in text
 
 
 def test_assemble_owns_the_tarball_layout() -> None:
@@ -143,6 +149,40 @@ def test_assemble_owns_the_tarball_layout() -> None:
         assert member in text, f"assemble.sh no longer stages {member}"
     # Artifact name grammar: nerdit-<version>-<os>-<arch>.tar.gz
     assert 'ARTIFACT="nerdit-$VERSION-$OS-$ARCH.tar.gz"' in text
+
+
+@pytest.mark.parametrize("tar", ["tar", "bsdtar"], ids=["default-tar", "bsdtar"])
+def test_assemble_stores_root_owners(tmp_path: Path, tar: str) -> None:
+    """C1: tar extracting as root restores archived owners, so the build
+    runner's uid must not ride the tarball. bsdtar is the macOS release tar."""
+    impl = shutil.which(tar)
+    if impl is None:
+        pytest.skip(f"{tar} is not installed")
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "tar").symlink_to(impl)
+    dist = tmp_path / "dist"
+    (dist / "_internal").mkdir(parents=True)
+    caddy = tmp_path / "caddy"
+    caddy.write_text("")
+    for path in (dist / "nerdit", dist / "nerditd", caddy):
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+        if os.geteuid() == 0:  # `cp -p` keeps this owner, like a runner's own files
+            os.chown(path, 1001, 1001)
+    proc = subprocess.run(
+        ["sh", str(ASSEMBLE), "--version", "1.0.0", "--os", "linux", "--arch", "x86_64"]
+        + ["--dist", str(dist), "--caddy", str(caddy), "--out", str(tmp_path / "out")],
+        env={**os.environ, "PATH": f"{shim}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    with tarfile.open(proc.stdout.splitlines()[-1]) as tf:
+        members = tf.getmembers()
+    assert members
+    assert [m.name for m in members if (m.uid, m.gid) != (0, 0)] == []
 
 
 def test_smoke_never_uses_the_forbidden_teardowns() -> None:

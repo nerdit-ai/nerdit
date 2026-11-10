@@ -10,9 +10,18 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
-from nerdit.config.build import BuildSettings
+from nerdit.config.build import _CREDENTIAL, BuildSettings
 from nerdit.config.redaction import redact_url_userinfo
 from nerdit.core.project_identity import (
     PRODUCTION,
@@ -20,6 +29,7 @@ from nerdit.core.project_identity import (
     SERVICE_NAME_RE,
     service_label,
 )
+from nerdit.core.schedules import parse_cron, parse_timezone
 from nerdit.utils.names import DNS_LABEL_RE, VOLUME_NAME_RE
 
 PROJECT_CONFIG_NAME = "nerdit.toml"
@@ -27,6 +37,27 @@ PROJECT_CONFIG_NAME = "nerdit.toml"
 # [deploy].memory_limit grammar — docker ``mem_limit``: a bare byte
 # count or a number with an optional b/k/m/g suffix (case-insensitive).
 _MEMORY_LIMIT_RE = re.compile(r"^\d+(\.\d+)?[bkmg]?$", re.IGNORECASE)
+_MEMORY_UNITS = {"b": 1, "k": 1024, "m": 1024**2, "g": 1024**3}
+
+
+def parse_memory_bytes(text: str) -> int:
+    """Return the byte count docker derives from a ``memory_limit`` value.
+
+    Like docker-py, a ``b`` after the unit is ignored (``16gb`` = ``16g``), so a
+    ``[containers]`` value docker accepted before it was validated still boots.
+
+    Raises:
+        ValueError: ``text`` is not a byte count with an optional b/k/m/g suffix.
+    """
+    if text[-2:-1].isalpha() and text[-1:] in ("b", "B"):
+        text = text[:-1]
+    if not _MEMORY_LIMIT_RE.fullmatch(text):
+        raise ValueError(
+            "expected a byte count with an optional b/k/m/g suffix (e.g. '512m', '2g')."
+        )
+    number, unit = (text[:-1], text[-1].lower()) if text[-1].isalpha() else (text, "b")
+    return int(float(number) * _MEMORY_UNITS[unit])
+
 
 # Reject release control characters to prevent hidden statements and log forging.
 # Keep this grammar separate from the broader advisory-display sanitization.
@@ -350,6 +381,58 @@ class HookConfig(BaseModel):
         return self
 
 
+SCHEDULE_PATH_ERROR = (
+    "Invalid [schedules] path: must start with '/', at most 512 printable ASCII "
+    "characters, no spaces, no '?' or '#'."
+)
+
+
+def schedule_path_ok(value: object) -> bool:
+    """The `[hooks]` path grammar, shared by schedules."""
+    return isinstance(value, str) and _HOOK_PATH_RE.fullmatch(value) is not None
+
+
+class ScheduleConfig(BaseModel):
+    """One `[schedules.<name>]` table: a timed `POST` from the daemon to the running app.
+
+    Value-free validation messages and hidden inputs (the `HookConfig` posture).
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    cron: str
+    path: str
+    timezone: str = "UTC"
+    timeout_s: int = Field(default=300, ge=5, le=900)
+
+    @field_validator("cron")
+    @classmethod
+    def _check_cron(cls, value: str) -> str:
+        parse_cron(value)
+        return value
+
+    @field_validator("path")
+    @classmethod
+    def _check_path(cls, value: str) -> str:
+        if not schedule_path_ok(value):
+            raise ValueError(SCHEDULE_PATH_ERROR)
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def _check_timezone(cls, value: str) -> str:
+        parse_timezone(value)
+        return value
+
+
+class LimitsConfig(BaseModel):
+    """The `[limits]` table: `ai_tokens_month` is the app's monthly AI gateway token limit."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ai_tokens_month: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
+
+
 class DeployConfig(BaseModel):
     """Deployment defaults from the deploy section.
 
@@ -434,7 +517,7 @@ class DeployConfig(BaseModel):
     @field_validator("memory_limit")
     @classmethod
     def _check_memory_limit_format(cls, value: str | None) -> str | None:
-        if value is not None and not _MEMORY_LIMIT_RE.match(value):
+        if value is not None and not _MEMORY_LIMIT_RE.fullmatch(value):
             raise ValueError(
                 "Invalid [deploy] memory_limit: expected a byte count "
                 "with an optional b/k/m/g suffix (e.g. '512m', '2g', '1073741824')."
@@ -470,12 +553,25 @@ class DeployConfig(BaseModel):
             )
         return value
 
+    @field_validator("start", "release")
+    @classmethod
+    def _check_no_credential(cls, value: str | None, info: ValidationInfo) -> str | None:
+        """Refuse credential syntax a viewer of the stored config would read back."""
+        if value is not None and _CREDENTIAL.search(value):
+            raise ValueError(
+                f"Invalid [deploy] {info.field_name}: it looks like it embeds a credential "
+                "(token, password or scheme://user:pass@) — pass secrets through env "
+                "with ${secrets.*} refs."
+            )
+        return value
+
 
 class AiBindingConfig(BaseModel):
     """An AI binding resolved into OpenAI-compatible environment variables at launch.
 
     Ollama bindings name a served model and forbid base_url/api_key; the daemon
-    composes the endpoint and placeholder key. Gateway bindings name a machine
+    composes the endpoint (the AI gateway, or the model's port in the direct
+    posture) and the key. Gateway bindings name a machine
     alias of the AI gateway and forbid base_url/api_key; the daemon composes the
     gateway endpoint and mints a per-service virtual key. API bindings require base_url and
     a service/shared secret reference for api_key, never a literal credential.
@@ -525,8 +621,7 @@ class AiBindingConfig(BaseModel):
                 )
             if self.api_key is not None:
                 raise ValueError(
-                    "[ai] provider 'ollama' forbids 'api_key': "
-                    "the daemon injects a placeholder key."
+                    "[ai] provider 'ollama' forbids 'api_key': the daemon injects the app's key."
                 )
         else:  # provider == "gateway"
             if not AI_GATEWAY_ALIAS_RE.fullmatch(self.model):
@@ -559,6 +654,12 @@ class DbBindingConfig(BaseModel):
 
     Inject NERDIT_DB_<NAME>_URL and DATABASE_URL/REDIS_URL for the default binding.
     Reject unknown fields and hide validation inputs to prevent credential leaks.
+
+    Attributes:
+        database_id: Server-written pin to the managed database row the binding
+            was authorized against; launch refuses any other row. Ingress
+            (`nerdit.toml`, the config API body) refuses a caller-chosen one;
+            the body may only echo the stored pin.
     """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
@@ -567,6 +668,7 @@ class DbBindingConfig(BaseModel):
     database: str | None = None
     url: str | None = None
     password: str | None = None
+    database_id: str | None = None
 
     @field_validator("url")
     @classmethod
@@ -702,11 +804,34 @@ def find_project_config(start: Path | None = None) -> Path | None:
         current = parent
 
 
+def _check_ai_base_url(name: str, value: str | None) -> None:
+    """Refuse userinfo or a query in an `[ai]` base_url; the message names only scheme://host."""
+    if value is None:
+        return
+    try:
+        parts = urlsplit(value)
+    except ValueError as exc:
+        raise ValueError(f"Invalid [ai.{name}] base_url: could not be parsed.") from exc
+    origin = f"{parts.scheme}://{parts.hostname or ''}"
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(
+            f"Invalid [ai.{name}] base_url '{origin}': it must not embed a username or "
+            "password — set api_key = '${secrets.KEY}' instead."
+        )
+    if parts.query:
+        raise ValueError(
+            f"Invalid [ai.{name}] base_url '{origin}': a query string is not allowed "
+            "(a '?key=' credential would persist as a literal) — set "
+            "api_key = '${secrets.KEY}' instead."
+        )
+
+
 def parse_ai_bindings(raw: object) -> dict[str, AiBindingConfig]:
     """Parse AI binding tables through the shared schema.
 
     Raises:
-        ValueError: A binding has an invalid shape or fails schema validation.
+        ValueError: A binding has an invalid shape, fails schema validation or
+            embeds a credential in `base_url`.
     """
     if not isinstance(raw, dict):
         raise ValueError(
@@ -720,7 +845,11 @@ def parse_ai_bindings(raw: object) -> dict[str, AiBindingConfig]:
                 f"[ai.{name}] must be a table with 'provider' and 'model' keys, "
                 f"got {type(table).__name__}."
             )
-        bindings[name] = AiBindingConfig(**table)
+        binding = AiBindingConfig(**table)
+        # Ingress only, not a model validator: launch rebuilds AiBindingConfig
+        # from the stored spec, and an app stored before this check must still start.
+        _check_ai_base_url(name, binding.base_url)
+        bindings[name] = binding
     return bindings
 
 
@@ -764,6 +893,33 @@ def parse_hooks(raw: object) -> dict[str, HookConfig]:
             raise ValueError(f"[hooks.{name}] must be a table with 'sender' and 'path' keys.")
         hooks[name] = HookConfig(**table)
     return hooks
+
+
+def parse_schedules(raw: object) -> dict[str, ScheduleConfig]:
+    """Parse `[schedules.<name>]` tables (the hook-name grammar); messages never echo a value.
+
+    Raises:
+        ValueError: A name or table is invalid.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError(
+            "[schedules] must be a table of [schedules.<name>] tables, e.g. "
+            "[schedules.daily] with 'cron' and 'path' keys."
+        )
+    schedules: dict[str, ScheduleConfig] = {}
+    for name, table in raw.items():
+        if not isinstance(name, str) or not HOOK_NAME_RE.fullmatch(name):
+            raise ValueError(SCHEDULE_NAME_ERROR)
+        if not isinstance(table, dict):
+            raise ValueError(f"[schedules.{name}] must be a table with 'cron' and 'path' keys.")
+        schedules[name] = ScheduleConfig(**table)
+    return schedules
+
+
+SCHEDULE_NAME_ERROR = (
+    'Invalid [schedules] name: lowercase letters, digits and "-", 1-32 characters, '
+    "starting with a letter."
+)
 
 
 def load_project_config(path: Path | None = None) -> ProjectConfig | None:
@@ -881,6 +1037,16 @@ def parse_project_declaration(
         raise DeclarationError(
             "[hooks] is for a single-app nerdit.toml; add a project service's webhooks "
             "with `nerdit hooks add`."
+        )
+    if "schedules" in data:
+        raise DeclarationError(
+            "[schedules] is for a single-app nerdit.toml; add a project service's "
+            "schedules with `nerdit schedules add`."
+        )
+    if "limits" in data:
+        raise DeclarationError(
+            "[limits] is for a single-app nerdit.toml; set a project service's monthly AI "
+            "token limit with `nerdit ai budget set`."
         )
     _check_bindings(data)
     return name, services, _required_vars(data.get("vars"))

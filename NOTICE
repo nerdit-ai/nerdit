@@ -5,6 +5,14 @@ This product includes software developed by Louis Doidy and contributors,
 licensed under the Apache License, Version 2.0. See the LICENSE file for
 the full license text.
 
+This product includes src/nerdit/core/runtime/seccomp/rocm.json, derived from
+the default seccomp profile of the Moby project (https://github.com/moby/moby),
+file vendor/github.com/moby/profiles/seccomp/default.json at tag
+docker-v29.9.2 (commit 0367cbeb49b9d98cb0b4f51e95f7b54b4803e76c; module
+github.com/moby/profiles/seccomp v0.2.4), Copyright Docker, Inc. and the Moby
+authors, licensed under the Apache License, Version 2.0. Modified to allow
+kcmp, process_vm_readv and process_vm_writev unconditionally.
+
 "Nerdit" and the Nerdit logo are trademarks of Louis Doidy and are not
 covered by the Apache License, Version 2.0. The license granted in this
 repository is a license to the code, not to the name or the logo. Forks

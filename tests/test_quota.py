@@ -1,10 +1,12 @@
-"""Atomic per-token quota reservation tests (P1 / S4).
+"""Atomic per-token quota reservation tests (P1 / S4, lot 13).
 
 Pure-async over the in-memory DB (no TestClient), exercising
 ``Queries.reserve_service_for_token``. Covers the uncapped legacy/None fast
 path, per-workload / cumulative-GPU / concurrency caps, the service transients
 holding their slot (no re-reservation), terminal workloads dropping out of the
-active set, and that concurrent reservations cannot race past a cap.
+active set, and that concurrent reservations cannot race past a cap. Lot 13
+adds the restart/redeploy re-check (F5), the dead-token cap of 0 (F77) and
+the `[link]` caps of the tunnel principal (F12).
 """
 
 from __future__ import annotations
@@ -252,7 +254,7 @@ async def test_count_active_jobs_public_reports_count_and_cap(queries):
     await queries.reserve_service_for_token(_svc("p-2", token.id, gpus=0))
     assert await queries.count_active_jobs_public(token.id) == (2, 3)
 
-    # A terminal workload frees the slot, exactly as ``_check_quota_locked`` sees it.
+    # A terminal workload frees the slot, exactly as ``_quota_check_locked`` sees it.
     await queries.update_job_status("p-1", JobStatus.stopped)
     assert await queries.count_active_jobs_public(token.id) == (1, 3)
 
@@ -297,10 +299,9 @@ async def test_count_active_jobs_public_revoked_token_reads_as_capped_out(querie
     The caps read filters ``revoked = 0``, so a revoked token matches no row —
     and the missing-row mapping is fail-closed ``0``, not ``None``. With the
     caller's ``active + pending > cap`` test and a pending count of at least 1,
-    a cap of 0 always denies. Mapping a missing row to ``None`` (what the
-    transaction-internal ``_check_quota_locked`` does, because its caller has
-    already authenticated the token in the same txn) would hand a revoked
-    token unlimited run capacity.
+    a cap of 0 always denies. Mapping a missing row to ``None`` would hand a
+    revoked token unlimited run capacity; the transactional
+    ``_quota_check_locked`` maps it to 0 as well (F77).
     """
     token = await _make_token(queries, max_concurrent_jobs=5)
     assert await queries.count_active_jobs_public(token.id) == (0, 5)
@@ -315,3 +316,158 @@ async def test_count_active_jobs_public_revoked_token_reads_as_capped_out(querie
 async def test_count_active_jobs_public_unknown_token_reads_as_capped_out(queries):
     """Same fail-closed mapping for a token id that never existed."""
     assert await queries.count_active_jobs_public("tok-does-not-exist") == (0, 0)
+
+
+# --- lot 13: one predicate for reserve, restart and redeploy (F5/F77/F12) -----
+
+
+async def _redeploy(queries, job_id: str, token_id: str | None, gpus: int = 0) -> bool:
+    """The redeploy write as `deploy_pipeline` issues it, charged to the owner."""
+    return await queries.update_service_config_guarded(
+        job_id,
+        "{}",
+        expect_max_version=0,
+        status=JobStatus.restarting,
+        desired_state="running",
+        gpu_count=gpus,
+        token_id=token_id,
+    )
+
+
+async def test_restart_of_a_stopped_row_rechecks_concurrency(queries):
+    """F5: stop A, fill the slot with C, restart A: refused until a slot frees."""
+    token = await _make_token(queries, max_concurrent_jobs=2)
+    for name in ("a", "b"):
+        await queries.reserve_service_for_token(_svc(name, token.id, gpus=0))
+    await queries.update_job_status("a", JobStatus.stopped, desired_state="stopped")
+    await queries.reserve_service_for_token(_svc("c", token.id, gpus=0))
+
+    with pytest.raises(QuotaExceeded) as exc:
+        await queries.reactivate_service_guarded("a", token_id=token.id, gpu_count=0)
+    assert (exc.value.reason, exc.value.limit, exc.value.current) == ("max_concurrent_jobs", 2, 2)
+    row = await queries.get_job("a")
+    assert (row.status, row.desired_state) == (JobStatus.stopped, "stopped")  # rolled back
+
+    await queries.update_job_status("c", JobStatus.stopped)
+    await queries.bump_restart_count("a", 3, None)
+    await queries.reactivate_service_guarded("a", token_id=token.id, gpu_count=0)
+    row = await queries.get_job("a")
+    assert (row.status, row.desired_state, row.restart_count, row.restart_window_start) == (
+        JobStatus.restarting,
+        "running",
+        0,
+        None,
+    )
+
+
+async def test_restart_of_an_active_row_counts_itself_once(queries):
+    token = await _make_token(queries, max_concurrent_jobs=2, max_gpus=2)
+    await queries.reserve_service_for_token(_svc("a", token.id, gpus=1))
+    await queries.reserve_service_for_token(_svc("b", token.id, gpus=1))
+    await queries.reactivate_service_guarded("a", token_id=token.id, gpu_count=1)
+    assert (await queries.get_job("a")).status is JobStatus.restarting
+
+
+async def test_restart_of_a_stopped_row_rechecks_gpus(queries):
+    token = await _make_token(queries, max_gpus=2)
+    await queries.reserve_service_for_token(_svc("a", token.id, gpus=2))
+    await queries.update_job_status("a", JobStatus.failed)
+    await queries.reserve_service_for_token(_svc("b", token.id, gpus=2))
+    with pytest.raises(QuotaExceeded) as exc:
+        await queries.reactivate_service_guarded("a", token_id=token.id, gpu_count=2)
+    assert (exc.value.reason, exc.value.limit, exc.value.current) == ("max_gpus", 2, 2)
+
+
+async def test_redeploy_of_a_stopped_row_rechecks_concurrency(queries):
+    """F5: the redeploy write checked GPUs only; a stopped row came back past the cap."""
+    token = await _make_token(queries, max_concurrent_jobs=1)
+    await queries.reserve_service_for_token(_svc("a", token.id, gpus=0))
+    await queries.update_job_status("a", JobStatus.stopped)
+    await queries.reserve_service_for_token(_svc("b", token.id, gpus=0))
+    with pytest.raises(QuotaExceeded) as exc:
+        await _redeploy(queries, "a", token.id)
+    assert (exc.value.reason, exc.value.limit, exc.value.current) == ("max_concurrent_jobs", 1, 1)
+    assert (await queries.get_job("a")).status is JobStatus.stopped
+
+    await queries.update_job_status("b", JobStatus.stopped)
+    assert await _redeploy(queries, "a", token.id) is True
+    assert await _redeploy(queries, "a", token.id) is True  # active: counted once
+
+
+async def test_app_config_gpu_edit_on_a_stopped_row_skips_the_concurrency_term(queries):
+    """A config edit activates nothing: only the GPU cap applies (the restart charges the slot)."""
+    token = await _make_token(queries, max_concurrent_jobs=1, max_gpus=4)
+    await queries.reserve_service_for_token(_svc("a", token.id, gpus=0))
+    await queries.update_job_status("a", JobStatus.stopped)
+    await queries.reserve_service_for_token(_svc("b", token.id, gpus=0))
+    await queries.update_app_config("a", "{}", gpu_count=4, token_id=token.id)
+    with pytest.raises(QuotaExceeded) as exc:
+        await queries.update_app_config("a", "{}", gpu_count=5, token_id=token.id)
+    assert exc.value.reason == "max_gpus"
+
+
+async def test_app_config_restart_is_checked_before_the_write_lands(queries):
+    """`PUT /config/apps?restart=true` committed the config, then refused the restart."""
+    token = await _make_token(queries, max_concurrent_jobs=1)
+    await queries.reserve_service_for_token(_svc("a", token.id, gpus=0))
+    await queries.update_job_status("a", JobStatus.stopped, desired_state="stopped")
+    await queries.reserve_service_for_token(_svc("b", token.id, gpus=0))
+    before = (await queries.get_job("a")).config
+    with pytest.raises(QuotaExceeded) as exc:
+        await queries.update_app_config(
+            "a", '{"x": 1}', gpu_count=0, token_id=token.id, restart=True
+        )
+    assert (exc.value.reason, exc.value.limit, exc.value.current) == ("max_concurrent_jobs", 1, 1)
+    row = await queries.get_job("a")
+    assert (row.config, row.status, row.desired_state) == (before, JobStatus.stopped, "stopped")
+
+    await queries.update_job_status("b", JobStatus.stopped)
+    await queries.update_app_config("a", '{"x": 1}', gpu_count=0, token_id=token.id, restart=True)
+    row = await queries.get_job("a")
+    assert (row.config, row.status, row.desired_state) == (
+        '{"x": 1}',
+        JobStatus.restarting,
+        "running",
+    )
+
+
+async def test_revoked_owner_is_capped_at_zero_everywhere(queries):
+    """F77: a revoked (or unknown) token read as uncapped in the locked checks."""
+    token = await _make_token(queries)  # no caps while live
+    await queries.reserve_service_for_token(_svc("a", token.id, gpus=0))
+    assert await queries.revoke_api_token(token.id) is True
+
+    with pytest.raises(QuotaExceeded) as exc:
+        await queries.reserve_service_for_token(_svc("b", token.id, gpus=0))
+    assert (exc.value.reason, exc.value.limit, exc.value.current) == ("max_concurrent_jobs", 0, 1)
+    with pytest.raises(QuotaExceeded):
+        await queries.reactivate_service_guarded("a", token_id=token.id, gpu_count=0)
+    with pytest.raises(QuotaExceeded):
+        await _redeploy(queries, "a", token.id)
+    with pytest.raises(QuotaExceeded):
+        await queries.reserve_service_for_token(_svc("ghost", "tok-does-not-exist", gpus=0))
+
+    # Admin-owned rows (NULL owner) stay uncapped.
+    await queries.reserve_service_for_token(_svc("adm", None, gpus=8))
+    await queries.reactivate_service_guarded("adm", token_id=None, gpu_count=8)
+    assert await _redeploy(queries, "adm", None, gpus=8) is True
+
+
+async def test_link_principal_is_charged_the_link_caps(queries):
+    """F12: `link:<node_id>` has no token row; it takes `[link]`'s caps, unlimited by default."""
+    link = "link:node-1"
+    for i in range(3):
+        await queries.reserve_service_for_token(_svc(f"free-{i}", link, gpus=4))
+    assert await queries.count_active_jobs_public(link) == (3, None)
+
+    queries.link_caps = (None, 4)
+    assert await queries.count_active_jobs_public(link) == (3, 4)
+    await queries.reserve_service_for_token(_svc("fits", link, gpus=0))
+    with pytest.raises(QuotaExceeded) as exc:
+        await queries.reserve_service_for_token(_svc("over", link, gpus=0))
+    assert (exc.value.reason, exc.value.limit, exc.value.current) == ("max_concurrent_jobs", 4, 4)
+
+    queries.link_caps = (12, None)
+    with pytest.raises(QuotaExceeded) as exc:
+        await queries.reserve_service_for_token(_svc("gpu", link, gpus=1))
+    assert (exc.value.reason, exc.value.limit, exc.value.current) == ("max_gpus", 12, 12)

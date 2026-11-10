@@ -18,7 +18,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
 from nerdit.core.secrets import SecretDecryptError, SecretRotationInProgress
-from nerdit.daemon.audit import audit_params
+from nerdit.daemon.audit import audit_params, stamp_names
 from nerdit.daemon.auth import require_role
 from nerdit.daemon.errors import NerditError
 from nerdit.daemon.schemas._base import StrictRequestModel
@@ -30,6 +30,7 @@ from nerdit.daemon.secret_scope import (
     storage_name,
     variable_write_lock,
 )
+from nerdit.daemon.service_purge import data_survives
 from nerdit.db.models import TokenRole
 
 logger = logging.getLogger(__name__)
@@ -117,7 +118,7 @@ async def set_secrets(
     # Audit the *names* only — never the values (defense-in-depth on top of the
     # middleware's env/secret redaction).
     request.state.audit_params = audit_params(
-        {"service": service, "keys": sorted(body.values.keys())}
+        {"service": service, "keys": stamp_names(body.values), "key_count": len(body.values)}
     )
     if not body.values:
         raise NerditError(400, "secret.empty", "No secret values provided.")
@@ -156,7 +157,7 @@ async def delete_secret_key(request: Request, service: str, key: str):
 
 @router.delete("/secrets/{service}", status_code=200, operation_id="delete_service_secrets")
 async def delete_all_secrets(request: Request, service: str):
-    """Delete all secrets for a service (removes the whole file and its claim)."""
+    """Delete all secrets for a service (the whole file, and its claim unless data survives)."""
     require_role(request, TokenRole.submitter, TokenRole.admin)
     request.state.audit_params = audit_params({"service": service})
     # Under the writers' lock: releasing the claim ends an owner epoch, and a
@@ -164,7 +165,8 @@ async def delete_all_secrets(request: Request, service: str):
     async with variable_write_lock(request.app):
         await authorize_secret_scope(request, service, write=True)
         existed = await secret_io(secret_manager(request).delete, storage_name(service))
-        # The claim reserves the name only while secrets exist for it; a
-        # single-key delete keeps both.
-        await request.app.state.queries.delete_secret_claim(service)
+        # The claim reserves the name while its secrets or its data dir survive
+        # (a stranger's deploy would mount the dir); a single-key delete keeps both.
+        if not await asyncio.to_thread(data_survives, request, service):
+            await request.app.state.queries.delete_secret_claim(service)
     return {"service": service, "deleted": existed}

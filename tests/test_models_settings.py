@@ -30,6 +30,7 @@ def test_models_settings_defaults():
     assert settings.models.bridge_host == "auto"
     assert settings.models.pull_timeout_s == 1800
     assert settings.models.start_period_s == 300
+    assert settings.models.direct_bridge_access is False  # models only via the AI gateway
 
 
 def test_models_settings_defaults_when_section_absent(tmp_path):
@@ -217,6 +218,7 @@ def test_models_effective_defaults(tmp_path):
     assert values["bridge_host"] == "auto"
     assert values["pull_timeout_s"] == 1800
     assert values["start_period_s"] == 300
+    assert values["direct_bridge_access"] is False
 
 
 def test_models_config_api_round_trip(tmp_path):
@@ -236,6 +238,9 @@ def test_models_fields_require_restart(tmp_path):
     assert store.stage("models", {"bridge_host": "10.88.0.1"}).requires_restart is True
     assert store.stage("models", {"pull_timeout_s": 3600}).requires_restart is True
     assert store.stage("models", {"start_period_s": 60}).requires_restart is True
+    staged = store.stage("models", {"direct_bridge_access": True})
+    assert staged.requires_restart is True
+    assert staged.restart_keys == ["models.direct_bridge_access"]
 
 
 def test_models_stage_rejects_all_interfaces_bridge_host(tmp_path):

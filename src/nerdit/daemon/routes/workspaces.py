@@ -1,8 +1,10 @@
 """Write, read and deploy text workspaces with sidecar-based ownership.
 
-meta.json owns the workspace independently of service rows. When a row exists,
-its owner must agree; admins bypass both checks. Filesystem operations live in
-core.workspaces; routes own authorization and audit shaping.
+meta.json owns the workspace independently of service rows; its owner's
+rowless write reserves the name as the owner's project (F80). When a row
+exists, its owner must agree; admins bypass both checks, except that row
+parity binds them on deploy. Filesystem operations live in core.workspaces;
+routes own authorization and audit shaping.
 
 Deploy copies the tree under its lock into disposable upload space. Never pass
 the live tree to _finalize_deploy: build cleanup would remove the user's
@@ -42,7 +44,7 @@ from nerdit.daemon.schemas.workspaces import (
     WorkspaceWriteRequest,
     WorkspaceWriteResponse,
 )
-from nerdit.daemon.secret_scope import judge_project
+from nerdit.daemon.secret_scope import judge_project, project_for_write
 from nerdit.db.models import Job, TokenRole
 from nerdit.utils.ids import generate_id
 
@@ -110,23 +112,36 @@ def _require_workspace_owner(request: Request, name: str, meta: dict[str, Any]) 
 
 
 def _check_row_owner(
-    principal: Principal, existing: Job | None, meta: dict[str, Any], name: str
+    principal: Principal,
+    existing: Job | None,
+    meta: dict[str, Any],
+    name: str,
+    *,
+    strict: bool = False,
 ) -> None:
     """Cross-check a service row's owner against the workspace's (D-P29-9).
 
     A workspace and a same-named service are two objects with two owners; if
     they ever disagree, the caller who passed the sidecar gate would otherwise
-    be deploying over someone else's service. Admins bypass (they pass both
-    gates anyway).
+    be deploying over someone else's service. Admins bypass unless `strict`
+    (the deploy, F80): a mismatched pair would ship one token's source into
+    another token's row, so even an admin must reconcile first. A NULL
+    (admin-only) sidecar also matches the acting principal's own row: that is
+    the owner `_finalize_deploy` gives its fresh row.
     """
-    if existing is None or principal.role == TokenRole.admin:
+    if existing is None or (not strict and principal.role == TokenRole.admin):
         return
-    if getattr(existing, "submitted_by_token", None) != meta.get("owner_token_id"):
+    row_owner = getattr(existing, "submitted_by_token", None)
+    owner = meta.get("owner_token_id")
+    if row_owner != owner and not (owner is None and row_owner == principal.token_id):
         raise NerditError(
             403,
             "forbidden",
             f"Service '{name}' is owned by a different token than its workspace.",
-            hint="An admin must reconcile the two owners.",
+            hint=(
+                "An admin must reconcile the two owners (`nerdit services rm` or "
+                "`nerdit projects delete`), or the owner redeploys from an archive."
+            ),
         )
 
 
@@ -180,7 +195,12 @@ async def write_workspace_files(
 
     All-or-nothing (D-P29-1): every entry is validated before the first byte
     lands, so a rejected batch never leaves a half-applied tree behind. The
-    first successful write stamps the caller as the workspace owner.
+    first successful write stamps the caller as the workspace owner, and a
+    rowless write by the owner reserves the name as the caller's project (F80,
+    D-P40-5 rule 3) before the batch lands: a rejected or cancelled batch
+    keeps that project (the caller's own; `nerdit projects delete` releases
+    it until the owner's next write). A tokenless admin's project has a NULL
+    owner, admin-only.
 
     Every meta-based decision — the sidecar read, the service-row read and the
     whole owner tree — happens **inside** the per-workspace lock, so there is no
@@ -220,6 +240,11 @@ async def write_workspace_files(
         if meta is not None:
             principal = _require_workspace_owner(request, name, meta)
             _check_row_owner(principal, existing, meta, name)
+            if existing is None and meta.get("owner_token_id") == principal.token_id:
+                # The owner re-reserves a rowless name (F80): its project was
+                # deleted, or the tree predates the first-write reservation.
+                # Never for an admin acting on someone else's tree.
+                await project_for_write(request, name, await judge_project(request, name))
         else:
             # A FIRST write claims the name. When a service row already carries
             # that name, the row's owner is the only one who may claim it —
@@ -233,14 +258,17 @@ async def write_workspace_files(
                 # A rowless name may still be someone's project (D-P40-5: they
                 # set variables first, or removed the last service): claiming
                 # its workspace would only produce a tree nobody may deploy.
-                await judge_project(request, name)
+                # Absent, it is created for the caller (F80), so a stranger's
+                # deploy of the name meets `project.owned`.
+                await project_for_write(request, name, await judge_project(request, name))
         try:
             # `settled_to_thread`, never a bare `to_thread`: a client
             # disconnect (or the shutdown cancel) must not free the lock with
             # the batch half-written. The cancelled request's batch therefore
-            # LANDS before the lock releases — and since no `@_serialized` DB
-            # writer committed, the idempotency middleware deletes its claim,
-            # so a retry re-runs the same batch onto identical content.
+            # LANDS before the lock releases. With no `@_serialized` DB writer
+            # committed the idempotency middleware deletes its claim, so a
+            # retry re-runs the same batch onto identical content; a write
+            # that created its project pins the key `interrupted`.
             summary = await core_workspaces.settled_to_thread(
                 core_workspaces.write_files,
                 data_dir,
@@ -381,7 +409,8 @@ async def deploy_workspace(
 
     Authorize and copy under one workspace lock into a disposable context so
     cleanup preserves the working tree. Fresh service ownership comes from the
-    sidecar, even when an admin acts; redeploy preserves its existing owner. Audit
+    sidecar, even when an admin acts; redeploy preserves its existing owner,
+    which must match the sidecar's for every caller, admin included (F80). Audit
     attributes the actor separately.
     """
     require_role(request, TokenRole.submitter, TokenRole.admin)
@@ -427,7 +456,7 @@ async def deploy_workspace(
         # pre-ingress, before anything expensive (the snapshot, the extraction).
         if existing is not None:
             require_owner_or_admin(request, existing)
-        _check_row_owner(principal, existing, meta, name)
+        _check_row_owner(principal, existing, meta, name, strict=True)
 
         context_dir = await _copy_snapshot(
             core_workspaces.tree_root(data_dir, name),

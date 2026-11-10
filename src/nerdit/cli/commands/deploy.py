@@ -7,6 +7,7 @@ key to deduplicate retries; rollback skips uploading and building.
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Optional
 from uuid import uuid4
@@ -24,15 +25,24 @@ from nerdit.cli.display import (
     wait_exit_code,
 )
 from nerdit.config.project import _DISPLAY_UNSAFE_RE
+from nerdit.core.secrets import _SECRET_KEY_RE
 
 
 def parse_env_pairs(items: list[str]) -> dict[str, str]:
-    """Parse repeatable `KEY=VAL` items into a dict; reject a pair without '='."""
+    """Parse repeatable `KEY=VAL` items into a dict; a bare `KEY` reads `os.environ`.
+
+    The bare form (docker's `-e KEY`) keeps a secret value off the world-readable
+    argv. Errors name a valid KEY at most, never the item: it may be a value.
+    """
     values: dict[str, str] = {}
     for item in items:
         key, sep, val = item.partition("=")
-        if not sep or not key:
-            raise ValueError(f"Invalid KEY=VAL pair: '{item}'")
+        if not sep and _SECRET_KEY_RE.fullmatch(key):
+            if key not in os.environ:
+                raise ValueError(f"{key} is not set in the environment")
+            val = os.environ[key]
+        elif not sep or not key:
+            raise ValueError("Invalid item: pass KEY=VAL, or KEY to read it from your environment")
         values[key] = val
     return values
 
@@ -48,7 +58,7 @@ def build_env_map(env: list[str], unset_env: list[str]) -> dict[str, str | None]
     values: dict[str, str | None] = dict(parse_env_pairs(env)) if env else {}
     for key in unset_env:
         if not key or "=" in key:
-            raise ValueError(f"Invalid --unset-env key: '{key}' (pass a bare KEY name)")
+            raise ValueError("Invalid --unset-env key (pass a bare KEY name)")
         values[key] = None
     return values or None
 
@@ -206,7 +216,10 @@ def deploy(
         None, "--health", help="HTTP path to probe for health (e.g. /healthz)"
     ),
     env: list[str] = typer.Option(
-        [], "--env", "-e", help="Environment variable KEY=VAL (repeatable)"
+        [],
+        "--env",
+        "-e",
+        help="Environment variable KEY=VAL, or KEY to read it from your environment (repeatable)",
     ),
     unset_env: list[str] = typer.Option(
         [],

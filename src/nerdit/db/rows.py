@@ -346,6 +346,40 @@ class Hook(BaseModel):
     created_at: str
 
 
+class Schedule(BaseModel):
+    """A live app schedule of one service."""
+
+    schedule_id: str
+    service_name: str
+    name: str
+    cron: str
+    path: str
+    timezone: str
+    timeout_s: int
+    last_fired_minute: str | None = None
+    created_at: str
+
+
+class FireableSchedule(Schedule):
+    """A live schedule of a running service, with the row and port the call needs."""
+
+    job_id: str
+    host_port: int
+    container_id: str | None = None
+    """The row's container: the runner checks it is up before it sends the token."""
+
+
+class ScheduleRun(BaseModel):
+    """One firing of a schedule; the app's response body is never kept."""
+
+    run_id: str
+    trigger: str
+    started_at: str
+    finished_at: str | None = None
+    outcome: str
+    status_code: int | None = None
+
+
 class ActiveServiceRoute(BaseModel):
     """A routable service and its effective loopback upstream for proxy reconciliation.
 
@@ -466,13 +500,17 @@ class AuditLogEntry(BaseModel):
 
     `params_redacted` is the route-attached parameter dict after the secret
     denylist has masked sensitive keys; `result` is one of `ok`/`error`/
-    `denied`/`replay`. Rows are immutable.
+    `denied`/`replay`. Rows are immutable. `actor_id`/`actor_role` name the
+    person signed in to the cloud, recorded only for a link principal; audit
+    metadata, never an authorization input.
     """
 
     id: int
     ts: datetime | None = None
     principal_id: str | None = None
     principal_role: str | None = None
+    actor_id: str | None = None
+    actor_role: str | None = None
     action: str
     target_type: str | None = None
     target_id: str | None = None
@@ -552,6 +590,8 @@ class AiGatewayRoute(BaseModel):
 
     ``api_key_ref`` is a ``${secrets[.shared].KEY}`` reference (a name), never a
     value; ``base_url`` is ``None`` for an ``ollama`` route (served locally).
+    ``owner_token_id`` is the creating token's id (``None`` on a row written
+    before ownership); never serialized, like a service's ``submitted_by_token``.
     """
 
     alias: str
@@ -562,6 +602,7 @@ class AiGatewayRoute(BaseModel):
     services: list[str] | None = None
     created_at: str
     updated_at: str
+    owner_token_id: str | None = Field(default=None, exclude=True)
 
 
 class AiGatewayKey(BaseModel):

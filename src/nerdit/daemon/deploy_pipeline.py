@@ -15,11 +15,12 @@ import errno
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,18 +31,24 @@ from pydantic import ValidationError
 
 from nerdit.config.app_config import (
     AI_SHAPE_HINT,
+    check_limit_ceilings,
+    refuse_caller_database_id,
     require_provisioned_databases,
     require_served_models,
     validate_ai_section,
     validate_db_section,
     validate_deploy_fields,
     validate_hooks_section,
+    validate_limits_section,
+    validate_schedules_section,
 )
 from nerdit.config.build import BuildSettings
 from nerdit.config.defaults import (
+    APP_IMAGE_REPO_PREFIX,
     ZIP_EXCLUDE_PATTERNS,
     app_image_repo,
     app_image_tag,
+    foreign_app_image,
     matches_exclude_pattern,
 )
 from nerdit.config.project import (
@@ -56,11 +63,13 @@ from nerdit.config.project import (
     shared_secret_keys_for,
 )
 from nerdit.config.redaction import redact_url_userinfo
+from nerdit.config.settings import apex_shadow_active
 from nerdit.core.bindings.secretref import walk_secret_ref
 from nerdit.core.builder import (
     GENERATED_DOCKERFILE_NAME,
     BuildpackNotSupported,
     BuildPlan,
+    _read_regular,
     detect,
 )
 from nerdit.core.eventlog import get_recorder, record_job_event
@@ -80,6 +89,7 @@ from nerdit.core.gitsource import (
 from nerdit.core.hooks import default_secret_ref
 from nerdit.core.jobconfig import parse_job_config
 from nerdit.core.project_identity import PRODUCTION
+from nerdit.core.schedules import MAX_SCHEDULES_PER_SERVICE
 from nerdit.core.secrets import SHARED_SCOPE, SecretDecryptError, project_storage_name
 from nerdit.core.variables import load_scoped
 from nerdit.daemon.audit import audit_params, record_shared_referenced
@@ -87,17 +97,24 @@ from nerdit.daemon.auth import (
     Principal,
     QuotaExceeded,
     current_principal,
+    is_link_token_id,
+    may_raise_ai_budget,
     require_owner_or_admin,
 )
 from nerdit.daemon.errors import NerditError
+from nerdit.daemon.middleware import _expired, principal_from_token
 from nerdit.daemon.secret_scope import (
     claim_owned_by_caller,
+    composed_name_error,
     name_claimed_error,
     name_taken_error,
     project_owned_by_caller,
     project_owned_error,
+    reject_reserved_shared_refs,
     seat_taken_error,
+    shared_ref_key,
 )
+from nerdit.daemon.uploads import ingress_slot, require_free_disk
 from nerdit.daemon.views.hosted import load_hosted_context
 from nerdit.daemon.views.service import (
     _cutover_in_progress_error,
@@ -105,7 +122,15 @@ from nerdit.daemon.views.service import (
     service_view,
 )
 from nerdit.db.models import Job, JobKind, JobStatus, Project, TokenRole
-from nerdit.db.queries import ProjectOwned, Queries, ServiceNameClaimed, ServiceNameTaken
+from nerdit.db.queries import (
+    ProjectOwned,
+    Queries,
+    ServiceNameClaimed,
+    ServiceNameComposed,
+    ServiceNameTaken,
+)
+from nerdit.db.queries.hooks import MAX_HOOKS_PER_SERVICE, HookLimitReached
+from nerdit.db.queries.schedules import ScheduleLimitReached
 from nerdit.utils.ids import generate_id
 from nerdit.utils.names import DNS_LABEL_RE
 
@@ -238,6 +263,10 @@ def _unknown_keys_message(unknown_deploy_keys: list[str]) -> str:
     return _UNKNOWN_KEYS_HINT.format(keys=", ".join(unknown_deploy_keys))
 
 
+# A context may expand to 4x the upload cap; `nerdit.toml` is read whole (F30).
+_PROJECT_TOML_MAX_BYTES = 1_048_576
+
+
 def _read_project_toml(
     context_dir: Path,
 ) -> tuple[dict, tomllib.TOMLDecodeError | UnicodeDecodeError | None]:
@@ -249,10 +278,12 @@ def _read_project_toml(
     and then render its decode failure into a `422 deploy.invalid_ai` message
     carrying one byte of the target and its offset. `lstat`, so a symlink is
     refused by name instead. Anything else non-regular (a directory, a fifo)
-    stays "absent", exactly as `is_file()` reported it.
+    stays "absent", exactly as `is_file()` reported it. The read is bounded;
+    callers on the event loop run this in a worker thread.
 
     Raises:
-        NerditError: 422 when the entry exists and is a symlink.
+        NerditError: 422 when the entry exists and is a symlink, or when it is
+            larger than `_PROJECT_TOML_MAX_BYTES`.
     """
     path = context_dir / PROJECT_CONFIG_NAME
     try:
@@ -264,7 +295,14 @@ def _read_project_toml(
     if not stat.S_ISREG(mode):
         return {}, None
     try:
-        return tomllib.loads(path.read_text(encoding="utf-8")), None
+        text = _read_regular(path, cap=_PROJECT_TOML_MAX_BYTES, errors="strict")
+        if text is None:
+            raise NerditError(
+                422,
+                "deploy.config_too_large",
+                f"{PROJECT_CONFIG_NAME} is larger than {_PROJECT_TOML_MAX_BYTES} bytes.",
+            )
+        return tomllib.loads(text), None
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         return {}, exc
 
@@ -407,6 +445,118 @@ def _declared_hooks(request: Request, project: dict) -> dict[str, dict[str, Any]
     }
 
 
+async def _refuse_hook_overflow(queries: Queries, name: str, hook_rows: dict) -> None:
+    """Refuse, before any write, declarations that would pass the per-service hook cap (F118).
+
+    Declared hooks are upserted after the row write and never revoked, so renaming
+    them across deploys would otherwise grow the table without bound.
+    """
+    if not hook_rows:
+        return
+    live = {hook.name for hook in await queries.list_hooks(name)}
+    new = hook_rows.keys() - live
+    if new and len(live) + len(new) > MAX_HOOKS_PER_SERVICE:
+        raise NerditError(
+            409,
+            "hook.limit_reached",
+            f"{PROJECT_CONFIG_NAME} would leave service '{name}' with more than "
+            f"{MAX_HOOKS_PER_SERVICE} webhooks.",
+            hint="Remove unused webhooks with `nerdit hooks rm`, then deploy again.",
+        )
+
+
+async def _apply_declared_hooks(queries: Queries, name: str, job: Job, hook_rows: dict) -> None:
+    """Upsert the declarations after the row write; the cap is re-judged under the lock.
+
+    `_refuse_hook_overflow` ran before any write; a `POST .../hooks` racing it
+    is caught here instead, so the service never passes the cap. The deploy row
+    is already recorded by then, the declarations are not: the 409 says so.
+    """
+    try:
+        await queries.apply_declared_hooks(job.service_name or name, job.id, hook_rows)
+    except HookLimitReached:
+        raise NerditError(
+            409,
+            "hook.limit_reached",
+            f"service '{name}' reached {MAX_HOOKS_PER_SERVICE} webhooks while this deploy "
+            "was recorded; the deploy stands, no webhook declaration was applied.",
+            hint="Remove unused webhooks with `nerdit hooks rm`, then deploy again.",
+        ) from None
+
+
+def _declared_schedules(request: Request, project: dict) -> dict[str, dict[str, Any]]:
+    """Validate `[schedules.*]` into row fields, stamping the names on the audit row.
+
+    The schedules table is the truth: upserted at deploy, never revoked for
+    an undeclared name.
+    """
+    if "schedules" not in project:
+        return {}
+    specs = validate_schedules_section(project["schedules"], source=PROJECT_CONFIG_NAME)
+    if specs:
+        request.state.audit_params["schedules"] = sorted(specs)
+    return {name: cfg.model_dump() for name, cfg in specs.items()}
+
+
+def _schedule_limit_error(message: str) -> NerditError:
+    return NerditError(
+        409,
+        "schedule.limit_reached",
+        message,
+        hint="Remove unused schedules with `nerdit schedules rm`, then deploy again.",
+    )
+
+
+async def _refuse_schedule_overflow(queries: Queries, name: str, rows: dict) -> None:
+    """Refuse, before any write, declarations that would pass the per-service cap (D-SCH-3)."""
+    if not rows:
+        return
+    live = {row.name for row in await queries.list_schedules(name)}
+    if len(live | rows.keys()) > MAX_SCHEDULES_PER_SERVICE:
+        raise _schedule_limit_error(
+            f"{PROJECT_CONFIG_NAME} would leave service '{name}' with more than "
+            f"{MAX_SCHEDULES_PER_SERVICE} schedules."
+        )
+
+
+async def _apply_declared_schedules(queries: Queries, name: str, job: Job, rows: dict) -> None:
+    """Upsert the declarations after the row write; the cap is re-judged under the lock."""
+    try:
+        await queries.apply_declared_schedules(job.service_name or name, job.id, rows)
+    except ScheduleLimitReached:
+        raise _schedule_limit_error(
+            f"service '{name}' reached {MAX_SCHEDULES_PER_SERVICE} schedules while this "
+            "deploy was recorded; the deploy stands, no schedule declaration was applied."
+        ) from None
+
+
+def _declared_limit(project: dict) -> int | None:
+    """Validate `[limits]`; the declared monthly AI token limit, or `None`."""
+    if "limits" not in project:
+        return None
+    return validate_limits_section(project["limits"], source=PROJECT_CONFIG_NAME).ai_tokens_month
+
+
+async def _apply_declared_limit(
+    request: Request, queries: Queries, name: str, job: Job, tokens: int | None
+) -> None:
+    """Apply `[limits] ai_tokens_month` after the row write, under D-BUD-3's rule.
+
+    A value the deploying principal may not apply (a raise) is skipped, never
+    an error: a redeploy must not fail on a limit someone raised in the
+    console. The table is the truth: dropping `[limits]` removes nothing.
+    """
+    if tokens is None:
+        return
+    applied, _ = await queries.set_ai_budget(
+        job.service_name or name,
+        tokens,
+        may_raise=may_raise_ai_budget(request),
+        default=request.app.state.settings.ai_gateway.default_tokens_month,
+    )
+    request.state.audit_params["ai_tokens_month"] = {"declared": tokens, "applied": applied}
+
+
 def _deploy_section_source(project: dict, table: dict | None) -> dict:
     """The parsed `nerdit.toml` a deploy reads its `[deploy]` defaults from (D-P40-12).
 
@@ -476,16 +626,6 @@ def reject_non_service_row(existing: Job | None, name: str) -> None:
 # a service with one of these names would capture the dashboard's bearer
 # requests or replace its bundle.
 APEX_RESERVED_NAMES = frozenset({"api", "assets"})
-
-
-def apex_shadow_active(settings: Any) -> bool:
-    """Whether the dashboard is served at the proxy apex (path mode only)."""
-    proxy = getattr(settings, "proxy", None)
-    return bool(
-        getattr(proxy, "enabled", False)
-        and getattr(proxy, "dashboard_apex", False)
-        and getattr(proxy, "mode", "path") == "path"
-    )
 
 
 def reject_apex_shadow(request: Request, name: str, *, fresh: bool = True) -> None:
@@ -723,6 +863,115 @@ def _unsafe_source_file(filename: str) -> NerditError:
         "file and refuses to follow a link out of the tree.",
         hint=f"Commit '{filename}' as an ordinary file.",
     )
+
+
+# Any `nerdit-app/` occurrence, whatever precedes it: `${REG}/nerdit-app/x` may
+# resolve to `docker.io/`, and `${X:-nerdit-app/x}` or `${X#zz}` on
+# `zznerdit-app/x` to the bare name. Over-matching fails closed. Bounded, so an
+# echoed reference stays short.
+_APP_IMAGE_REF = re.compile(rf"{APP_IMAGE_REPO_PREFIX}/[A-Za-z0-9_.:@$/-]{{0,255}}")
+# BuildKit joins an escaped line end with the next line (skipping comment and
+# blank lines), then drops quotes and the escape character (`\`, or `` ` `` under
+# `# escape=`) before it resolves a name; the scan also reads a copy lexed so.
+_CONTINUATION = re.compile(r"[\\`][ \t]*\r?\n(?:[ \t]*(?:#.*)?\r?\n)*[ \t]*")
+_QUOTE_OR_ESCAPE = re.compile(r"[\"'\\`]")
+# A `--mount` option `type=` whose value is `cache` or holds a variable: BuildKit
+# expands each field value, and the key and type are case-insensitive. A
+# variable can only follow a prefix of `cache`, hence the bound, which keeps the
+# scan linear. Not anchored on `--mount` (a quoted option list may hold
+# spaces), so an unrelated `,type=cache` is refused too: fails closed.
+_CACHE_MOUNT = re.compile(r"[=,][ \t]*type[ \t]*=[ \t]*(?:cache|[^,\s]{0,16}\$)", re.I)
+# Whole-line comments, which BuildKit drops (inside a continuation too), so a
+# commented-out cache mount is not refused.
+_COMMENT_LINE = re.compile(r"^[ \t]*#.*$", re.M)
+# A frontend directive. BuildKit reads `# syntax=`, then `// syntax=`, then a
+# whole-file JSON object (after a BOM and a `#!` line); the scan reads any line
+# and refuses any JSON object, so over-matching fails closed.
+_SYNTAX = re.compile(r"(?:#|//)[^\S\n]*syntax[^\S\n]*=(.*)", re.I)
+_JSON_DOCKERFILE = re.compile(r"\A\ufeff?(?:#!.*\n)?\s*\{")
+_OFFICIAL_FRONTEND = re.compile(
+    r"(?:docker\.io/)?docker/dockerfile(?::\w[\w.-]{0,127})?(?:@sha256:[0-9a-f]{64})?", re.A
+)
+
+
+def _lexed(text: str) -> str:
+    """*text* plus a copy with continuations joined and quotes/escapes dropped."""
+    return text + "\n" + _QUOTE_OR_ESCAPE.sub("", _CONTINUATION.sub("", text))
+
+
+def _reject_foreign_base_image(
+    principal: Principal,
+    owner: str | None,
+    plan: BuildPlan,
+    context_dir: Path,
+    name: str,
+    build_args: Mapping[str, str],
+) -> None:
+    """Refuse a user Dockerfile that builds on another app's image or a cache mount.
+
+    Generated Dockerfiles have fixed bases and are not scanned. The admin bypass
+    covers the admin's own row only (`owner` is the row's), like `_fresh_deploy`,
+    so an admin deploying a submitter's workspace or row cannot launder a base.
+
+    A token scan, not a parser: every `nerdit-app/` path in the file (`FROM`,
+    `COPY --from`, `RUN --mount=...,from=`, an `ARG` default, a `# syntax=`
+    frontend) or in the public build args must be the app's own repository,
+    even under a registry host (a variable host may resolve to `docker.io`).
+    Stage names cannot hold a `/`, so `AS` aliases never match. Quotes, escapes
+    and line continuations inside a name are matched on a lexed copy. A file
+    that cannot be read safely (symlink, non-regular, over 1 MiB) is refused.
+    A `RUN --mount=type=cache` outside a comment is refused too (F41):
+    dockerd's one BuildKit cache is shared by every build on the node. So is a
+    frontend other than `docker/dockerfile`, which could emit any cache mount.
+    Limit: best-effort. Variables are not expanded, so a name split across a
+    variable (its value, a `${X:-…}` default, an empty `${X}`) passes, and an
+    `ONBUILD` trigger in a base image is not seen (D-F41).
+
+    Raises:
+        NerditError: 422 `deploy.foreign_base_image` naming the references,
+            `deploy.cache_mount_forbidden`, `deploy.custom_frontend_forbidden`,
+            or `deploy.unsafe_source_file` for an unreadable Dockerfile.
+    """
+    if plan.dockerfile_text is not None or (
+        principal.role is TokenRole.admin and owner in (None, principal.token_id)
+    ):
+        return
+    text = _read_regular(context_dir / plan.dockerfile_name)
+    if text is None:
+        raise _unsafe_source_file(plan.dockerfile_name)
+    args = list(build_args.values())
+    scanned = _lexed("\n".join([text, *args]))
+    refs = sorted({r for r in _APP_IMAGE_REF.findall(scanned) if foreign_app_image(r, name)})
+    if refs:
+        raise NerditError(
+            422,
+            "deploy.foreign_base_image",
+            f"The Dockerfile builds on another app's image: {', '.join(refs[:5])}.",
+            hint="Build from your own source or a public base image; an admin can deploy it.",
+        )
+    frontends = [m.group(1).strip() for m in _SYNTAX.finditer(scanned)]
+    if _JSON_DOCKERFILE.match(text) or not all(map(_OFFICIAL_FRONTEND.fullmatch, frontends)):
+        raise NerditError(
+            422,
+            "deploy.custom_frontend_forbidden",
+            "The Dockerfile selects a BuildKit frontend other than docker/dockerfile.",
+            hint=(
+                "A custom frontend can reach the build cache shared by every build on "
+                "this node; use '# syntax=docker/dockerfile:1', drop the line, or ask "
+                "an admin to deploy this app."
+            ),
+        )
+    if _CACHE_MOUNT.search(_lexed("\n".join([_COMMENT_LINE.sub("", text), *args]))):
+        raise NerditError(
+            422,
+            "deploy.cache_mount_forbidden",
+            "The Dockerfile uses a BuildKit cache mount (RUN --mount=type=cache).",
+            hint=(
+                "BuildKit cache mounts are shared by every build on this node; drop the "
+                "--mount=type=cache flag (pip/npm caches are node-wide) or ask an admin "
+                "to deploy this app."
+            ),
+        )
 
 
 def _existing_regular_file(target: Path) -> bool:
@@ -1381,8 +1630,8 @@ async def write_redeploy(
     )
     # Redeploy: reuse the row (stable id + endpoint). `restarting` keeps
     # the old container serving until the controller builds + swaps. The
-    # GPU quota is charged to the service OWNER (not the actor), so an
-    # admin redeploying does not launder another token's quota.
+    # quota (concurrency + GPUs, F5) is charged to the service OWNER (not the
+    # actor), so an admin redeploying does not launder another token's quota.
     try:
         committed = await queries.update_service_config_guarded(
             existing.id,
@@ -1509,6 +1758,8 @@ async def write_fresh(
         ) from exc
     except ServiceNameClaimed as exc:
         raise name_claimed_error(name) from exc
+    except ServiceNameComposed as exc:
+        raise composed_name_error(name) from exc
     except ProjectOwned as exc:
         raise project_owned_error(name) from exc
     except QuotaExceeded as exc:
@@ -1811,7 +2062,7 @@ async def _finalize_deploy(
         # is gone. `None` on a fresh deploy — there is no history to report.
         prev_failure = _failure_detail(existing) if existing is not None else None
 
-        project, project_error = _read_project_toml(context_dir)
+        project, project_error = await asyncio.to_thread(_read_project_toml, context_dir)
         # A join (`None` table) reads the repo like a legacy ingress: its own
         # `[deploy]`, nested-wins, auto_deploy allowed (its redeploy re-clones).
         table = declared[2] if declared is not None else None
@@ -1828,7 +2079,7 @@ async def _finalize_deploy(
         if selected != context_dir:
             root_settings = zip_deploy.get("build_settings") or {}
             context_dir = selected
-            nested, nested_error = _nested_project_toml(context_dir, table)
+            nested, nested_error = await asyncio.to_thread(_nested_project_toml, context_dir, table)
             project_error = project_error or nested_error
             # Preserve root auth, bindings and deployment defaults. The selected
             # app may explicitly replace sections or override deploy keys.
@@ -1855,6 +2106,7 @@ async def _finalize_deploy(
             prev_cfg=prev_cfg,
         )
         deploy_cfg = effective.deploy_cfg
+        check_limit_ceilings(request, deploy_cfg, prev_cfg)
         deploy_cfg.build_settings = settings
 
         # Detect a buildpack and materialize the generated Dockerfile (if any).
@@ -1874,6 +2126,14 @@ async def _finalize_deploy(
                     "requirements.txt / pyproject.toml (Python)."
                 ),
             ) from exc
+        _reject_foreign_base_image(
+            principal,
+            existing.submitted_by_token if existing is not None else owner_token_id,
+            plan,
+            context_dir,
+            name,
+            settings.public_env or {},
+        )
 
         # Parse+gate [ai.*] server-side on a served-model row; only
         # the SPEC persists (config['ai']) — resolved to OPENAI_* at launch.
@@ -1898,14 +2158,14 @@ async def _finalize_deploy(
         )
         if ai_spec:
             # audit_params masks api_key leaves — even secret refs, verbatim —
-            # but leaf-name masking cannot see a credential embedded IN a value,
-            # and `validate_ai_section` runs no userinfo check on `base_url`.
-            # A `https://user:pw@host/v1` therefore reached the audit row and
-            # the admin `audit.*` frame: the M7 hazard, on the other binding.
+            # but leaf-name masking cannot see a credential embedded IN a value.
+            # `validate_ai_section` now refuses userinfo in `base_url`; this strip
+            # stays as defence in depth for the audit row and `audit.*` frame.
             request.state.audit_params["ai"] = audit_params(_audit_safe_ai(ai_spec))
 
         # identical [db.*] gate (D-A mirror) on a provisioned database
         # row; only the SPEC persists — the credential DSN resolves at launch.
+        refuse_caller_database_id(project.get("db"))
         db_bindings = (
             validate_db_section(project["db"], source=PROJECT_CONFIG_NAME)
             if "db" in project
@@ -1925,6 +2185,20 @@ async def _finalize_deploy(
             request.state.audit_params["db"] = audit_params(db_spec)
         # Validated before the dry-run return, upserted after the row write.
         hook_rows = _declared_hooks(request, project)
+        await _refuse_hook_overflow(queries, name, hook_rows)
+        schedule_rows = _declared_schedules(request, project)
+        await _refuse_schedule_overflow(queries, name, schedule_rows)
+        declared_limit = _declared_limit(project)
+        # The env refs were judged in `require_env_refs`; the bindings and the
+        # edge password are judged here, before the dry-run return too.
+        await reject_reserved_shared_refs(
+            request,
+            [
+                *shared_secret_keys(ai_spec),
+                *shared_secret_keys_for(db_spec, ("password",)),
+                shared_ref_key(deploy_cfg.edge_auth.password) if deploy_cfg.edge_auth else None,
+            ],
+        )
 
         build_fields, container_port = assemble_build_fields(
             name=name,
@@ -2064,7 +2338,9 @@ async def _finalize_deploy(
             )
 
         # upsert [hooks.*] after the row write; dry run returned above
-        await queries.apply_declared_hooks(job.service_name or name, job.id, hook_rows)
+        await _apply_declared_hooks(queries, name, job, hook_rows)
+        await _apply_declared_schedules(queries, name, job, schedule_rows)
+        await _apply_declared_limit(request, queries, name, job, declared_limit)
 
         # One `service.deploy_started` per generation, at the only
         # seam every ingress (ZIP / git / template store) shares — after the row
@@ -2409,7 +2685,8 @@ async def require_env_refs(
 
     Raises:
         NerditError: 422 `deploy.invalid` (malformed), 422
-            `deploy.env_ref_unresolved` (not set), 500 `secret.decrypt_failed`.
+            `deploy.env_ref_unresolved` (not set), 422 `secret.reserved_for_daemon`
+            (a shared key the daemon uses), 500 `secret.decrypt_failed`.
     """
     reject_malformed_env_refs(env)
     refs = {
@@ -2455,7 +2732,9 @@ async def require_env_refs(
             f"env {env_key} references {match[0]}, which is not set.",
             hint=f"Set it first with `{command}`, then redeploy.",
         )
-    return sorted({m[2] for m in refs.values() if m[1] and m[2] not in scoped})
+    shared_keys = sorted({m[2] for m in refs.values() if m[1] and m[2] not in scoped})
+    await reject_reserved_shared_refs(request, shared_keys)
+    return shared_keys
 
 
 async def _resolve_source_token(
@@ -2528,24 +2807,32 @@ async def clone_into_uploads(
 ) -> tuple[GitSourceInfo, Path]:
     """Shallow-clone into a fresh upload dir under the `[git]` limits.
 
+    The clone holds an ingress slot and needs `max_clone_bytes` above the
+    free-disk margin; a dry run pays both, like any other clone.
+
     Returns:
         The clone info and the clone ROOT (the cleanup target; `info.context_dir`
         may be a subdir of it).
 
     Raises:
         GitSourceError: Propagated; each caller owns its error mapping.
+        NerditError: 409 `deploy.insufficient_disk`.
     """
-    dest_dir = Path(settings.daemon.upload_dir).expanduser() / generate_id()
-    info = await clone_source(
-        repo_url,
-        ref=ref,
-        subdir=subdir,
-        dest_dir=dest_dir,
-        token=token,
-        timeout_s=settings.git.clone_timeout_s,
-        max_bytes=settings.git.max_clone_bytes,
-        allowed_hosts=settings.git.allowed_hosts,
-    )
+    upload_root = Path(settings.daemon.upload_dir).expanduser()
+    dest_dir = upload_root / generate_id()
+    async with ingress_slot(settings.daemon.max_concurrent_ingress):
+        upload_root.mkdir(mode=0o700, parents=True, exist_ok=True)  # as `extract_upload`
+        await asyncio.to_thread(require_free_disk, upload_root, settings.git.max_clone_bytes)
+        info = await clone_source(
+            repo_url,
+            ref=ref,
+            subdir=subdir,
+            dest_dir=dest_dir,
+            token=token,
+            timeout_s=settings.git.clone_timeout_s,
+            max_bytes=settings.git.max_clone_bytes,
+            allowed_hosts=settings.git.allowed_hosts,
+        )
     return info, dest_dir
 
 
@@ -2597,26 +2884,42 @@ def _read_git_source(job: Job, name: str) -> dict:
     return source
 
 
-#: The identity an unattended GitWatch redeploy runs as. Admin so
-#: `require_owner_or_admin` passes on any owner's row — the poller acts for the
-#: daemon, not for whoever last deployed the service — and `token_id="system"`
-#: so every row it writes is attributable, matching `principal='system'` on the
+#: The identity an unattended GitWatch redeploy of a NULL-owner row (legacy
+#: global token or local mode: the single operator) runs as. `token_id="system"`
+#: keeps every row it writes attributable, matching `principal='system'` on the
 #: controller-authored audit rows.
 _GITWATCH_PRINCIPAL = Principal(token_id="system", name="gitwatch", role=TokenRole.admin)
 
 
+async def _gitwatch_principal(queries: Queries, owner: str | None) -> Principal:
+    """Build the principal an unattended redeploy runs as: the row's owner (F27).
+
+    A push must not reach further than the owner could by hand, so the owner's
+    token row supplies role, scope and quotas. A missing, revoked or expired
+    row, or a `link:` tunnel id (no row by design), falls back to `submitter`
+    with the row's scope, if any. A NULL owner keeps `_GITWATCH_PRINCIPAL`.
+    """
+    if owner is None:
+        return _GITWATCH_PRINCIPAL
+    row = None if is_link_token_id(owner) else await queries.get_api_token_by_id(owner)
+    if row is None:
+        return Principal(token_id=owner, name="gitwatch", role=TokenRole.submitter)
+    as_owner = replace(principal_from_token(row), name="gitwatch")
+    if row.revoked or (row.expires_at is not None and _expired(row.expires_at)):
+        return replace(as_owner, role=TokenRole.submitter)
+    return as_owner
+
+
 class _SystemRequest:
-    """Supply GitWatch's system principal, app state and empty headers to redeploy.
+    """Supply GitWatch's principal, app state and empty headers to redeploy.
 
     Discard request audit_params; the poller writes its own deploy.auto_redeploy row.
     No HTTP request means no Idempotency-Key or request ID.
     """
 
-    def __init__(self, app: Any) -> None:
+    def __init__(self, app: Any, principal: Principal) -> None:
         self.app = app
-        self.state = SimpleNamespace(
-            principal=_GITWATCH_PRINCIPAL, audit_params={}, request_id=None
-        )
+        self.state = SimpleNamespace(principal=principal, audit_params={}, request_id=None)
         self.headers: dict[str, str] = {}
 
 
@@ -2645,6 +2948,8 @@ async def redeploy_from_source(
 
     `ref` is the recorded *branch or tag* (D-P24-9): re-cloning it is what
     picks up the new HEAD. Pinned-SHA redeploy is deliberately out of v1.
+    Without a request (GitWatch, the git nudge) it runs as the row's owner
+    (`_gitwatch_principal`).
     """
     if request_or_none is None:
         if app is None:
@@ -2652,7 +2957,8 @@ async def redeploy_from_source(
                 "redeploy_from_source needs a Request, or an app to build the "
                 "system-principal shim from."
             )
-        request: Request = cast(Request, _SystemRequest(app))
+        as_owner = await _gitwatch_principal(queries, job.submitted_by_token)
+        request: Request = cast(Request, _SystemRequest(app, as_owner))
     else:
         request = request_or_none
     name = job.service_name or job.name or ""

@@ -32,6 +32,7 @@ from nerdit.cli.commands.link import (
     _link_async,
     _unlink_async,
 )
+from nerdit.config.settings import ClientSettings
 
 CODE = "ZZTOPSECRET42"
 
@@ -42,7 +43,8 @@ def _no_daemon_restart(monkeypatch):
     restart = AsyncMock(return_value=0)
     monkeypatch.setattr(link_mod, "_restart_daemon", restart)
     monkeypatch.setattr(
-        "nerdit.config.settings.get_client_config", lambda: ("127.0.0.1", 9321, None)
+        "nerdit.config.settings.get_client_settings",
+        lambda: ClientSettings(remote_host="127.0.0.1"),
     )
     return restart
 
@@ -473,7 +475,8 @@ async def test_remote_target_does_not_restart_automatically(
     fake_client, monkeypatch, capsys, _no_daemon_restart
 ):
     monkeypatch.setattr(
-        "nerdit.config.settings.get_client_config", lambda: ("gpu-box", 9321, "tok")
+        "nerdit.config.settings.get_client_settings",
+        lambda: ClientSettings(remote_host="gpu-box", auth_token="tok"),
     )
     await _link_async(CODE, "https://app.localhost", None, True)
     _no_daemon_restart.assert_not_awaited()
@@ -986,13 +989,14 @@ def test_cli_link_argv_parses_every_option(monkeypatch):
         app,
         [
             "link",
-            CODE,
+            "--code",
             "--api-url",
             "https://app.localhost",
             "--relay-url",
             "wss://r/link",
             "--no-enable",
         ],
+        input=f"{CODE}\n",
     )
     assert result.exit_code == 0, result.output
     kwargs = client.claim_link.await_args.kwargs
@@ -1014,18 +1018,73 @@ def test_cli_link_argv_without_code_takes_the_status_path(monkeypatch):
     client.claim_link.assert_not_awaited()
 
 
-def test_cli_link_argv_with_only_a_code_claims_against_production(monkeypatch):
-    """(P30 D-P30-10) ``nerdit link <code>`` — the whole second onboarding step."""
+def test_cli_link_refuses_a_positional_code_before_any_network_hop(monkeypatch):
+    """(C10) ``nerdit link <code>`` exits 2 before any client exists, never echoing the code.
+
+    argv is world-readable in ``/proc/<pid>/cmdline``; the refusal names ``--code``.
+    """
+    from nerdit.cli.app import app
+
+    built = []
+    monkeypatch.setattr(
+        "nerdit.cli.client.get_configured_client", lambda: built.append(1) or _fake_client()
+    )
+
+    result = _runner.invoke(app, ["link", CODE])
+
+    assert result.exit_code == 2, result.output
+    assert not built
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert CODE not in plain
+    assert "--code" in plain
+
+
+def test_cli_link_usage_names_refresh_not_a_code_positional():
+    """(C10) The usage line must not invite ``nerdit link <code>`` on argv."""
+    from nerdit.cli.app import app
+
+    result = _runner.invoke(app, ["link", "--help"])
+
+    assert result.exit_code == 0, result.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "[OPTIONS] [refresh]" in plain
+    assert "[code]" not in plain
+
+
+def test_cli_link_code_reads_stdin_and_claims_against_production(monkeypatch):
+    """(P30 D-P30-10, C10) ``echo CODE | nerdit link --code`` — the second onboarding step."""
     from nerdit.cli.app import app
 
     client = _fake_client()
     monkeypatch.setattr("nerdit.cli.client.get_configured_client", lambda: client)
 
-    result = _runner.invoke(app, ["link", CODE])
+    # A pipe is read directly: Click's hidden prompt would read /dev/tty instead.
+    monkeypatch.setattr(typer, "prompt", lambda *a, **kw: pytest.fail("a pipe must not prompt"))
+
+    result = _runner.invoke(app, ["link", "--code"], input=f"  {CODE}  \n")
     assert result.exit_code == 0, result.output
     kwargs = client.claim_link.await_args.kwargs
+    assert kwargs["code"] == CODE
     assert kwargs["api_url"] == DEFAULT_LINK_API_URL
     assert kwargs["relay_url"] == DEFAULT_LINK_RELAY_URL
+    assert CODE not in result.output
+
+
+@pytest.mark.parametrize(
+    "argv", [["--code", "--device"], ["--code", "--key-stdin"], ["refresh", "--code"]]
+)
+def test_cli_link_code_conflicts_are_usage_errors_before_any_network_hop(monkeypatch, argv):
+    from nerdit.cli.app import app
+
+    built = []
+    monkeypatch.setattr(
+        "nerdit.cli.client.get_configured_client", lambda: built.append(1) or _fake_client()
+    )
+
+    result = _runner.invoke(app, ["link", *argv], input=f"{CODE}\n")
+
+    assert result.exit_code == 2, result.output
+    assert not built
     assert CODE not in result.output
 
 
@@ -1054,6 +1113,8 @@ async def test_claim_options_without_a_code_prompt_for_it_hidden(fake_client, mo
         prompts.append(kwargs)
         return CODE
 
+    # A terminal gets the hidden prompt; a pipe is read directly (_read_link_key).
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(typer, "prompt", fake_prompt)
 
     await _link_async(None, "https://app.localhost", None, True)

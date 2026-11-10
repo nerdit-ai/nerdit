@@ -181,6 +181,10 @@ def test_all_keys_restart_required(tmp_path):
         # frozenset: the app-stream resolver captures it when the tunnel
         # manager is built, so writing it is honestly restart-required.
         "nodes_base_domain": "nodes.example",
+        # (lot 13, F12) The tunnel principal's quotas, copied onto
+        # `Queries.link_caps` once at boot.
+        "max_gpus": 1,
+        "max_concurrent_jobs": 2,
     }
     staged = store.stage("link", body)
 

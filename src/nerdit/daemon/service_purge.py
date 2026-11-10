@@ -21,22 +21,30 @@ from nerdit.config.defaults import app_image_repo
 from nerdit.core.eventlog import get_recorder
 from nerdit.core.jobconfig import parse_job_config
 from nerdit.core.runtime.protocol import ContainerNotFoundError, ContainerRuntimeError
+from nerdit.core.schedules import drop_schedule_token
 from nerdit.core.volumes import (
     VolumeSpecError,
+    is_recovery_tombstone,
     make_tombstone_name,
     service_data_root,
     tombstone_service_name,
 )
 from nerdit.core.workspaces import (
     WorkspaceError,
+    read_meta,
     settled_to_thread,
     workspace_lock,
     workspace_root,
 )
 from nerdit.daemon.audit import audit_params, record_out_of_band
-from nerdit.daemon.auth import current_principal, require_owner_or_admin
+from nerdit.daemon.auth import current_principal, may_raise_ai_budget, require_owner_or_admin
 from nerdit.daemon.errors import NerditError
-from nerdit.daemon.imagegc import _protected_image_refs, _repo_tags
+from nerdit.daemon.imagegc import (
+    _entry_instance,
+    _instance_id,
+    _protected_image_refs,
+    _repo_tags,
+)
 from nerdit.daemon.secret_scope import variable_write_lock
 from nerdit.daemon.views.service import (
     _cutover_in_progress_error,
@@ -63,11 +71,14 @@ router = APIRouter()
 
 
 async def _sweep_data_tombstones(queries: Queries, data_dir: Path) -> None:
-    """Restore interrupted-delete tombstones only to stopped rows with no data root.
+    """Restore interrupted-delete tombstones only to stopped database rows with no data root.
 
     Never graft old data onto a running/new database row: its newly minted password
-    would not match. Missing rows leave ordinary orphans for opt-in GC. Live base
-    rows protect their tombstones; failures log and leave the tree intact.
+    would not match. Only a database delete tombstones before its commit; a
+    partial-purge remainder (`.purged-…`, `_purge_data`) is never restored, whatever
+    row now holds the name.
+    Missing rows leave ordinary orphans for opt-in GC. Live base rows protect their
+    tombstones; failures log and leave the tree intact.
     """
     services_root = data_dir / "services"
     try:
@@ -76,7 +87,11 @@ async def _sweep_data_tombstones(queries: Queries, data_dir: Path) -> None:
         )
     except OSError:
         return
-    tombstones = [(n, base) for n in names if (base := tombstone_service_name(n)) is not None]
+    tombstones = [
+        (n, base)
+        for n in names
+        if is_recovery_tombstone(n) and (base := tombstone_service_name(n)) is not None
+    ]
     if not tombstones:
         return
     try:
@@ -87,11 +102,13 @@ async def _sweep_data_tombstones(queries: Queries, data_dir: Path) -> None:
     live = {
         name: row.get("desired_state")
         for row in rows
-        if isinstance((name := row.get("service_name")), str) and name
+        if row.get("kind") == "database"
+        and isinstance((name := row.get("service_name")), str)
+        and name
     }
     for name, base in tombstones:
         if base not in live:
-            continue  # base row gone → committed delete; the GC orphan pass reclaims it
+            continue  # no database row: GC reclaims it once the name has no row
         if live[base] != "stopped":
             # A fresh same-name row (e.g. a recreate) is `running` with no data
             # dir yet: restoring an old tombstone onto it would graft stale weights.
@@ -378,6 +395,48 @@ def _secret_file_kept(request: Request, name: str) -> bool:
         return True
 
 
+def data_survives(request: Request, name: str) -> bool:
+    """Whether `services/<name>` or one of its tombstones still exists (blocking).
+
+    A symlinked root, an invalid name or an unreadable `services/` dir count as
+    surviving: a stranger's same-name deploy would mount the root (F33).
+    """
+    data_dir = getattr(getattr(request.app.state, "settings", None), "data_dir", None)
+    if data_dir is None:
+        return False
+    try:
+        root = service_data_root(Path(data_dir).expanduser(), name)
+        if root.exists():
+            return True
+        with os.scandir(root.parent) as entries:
+            return any(tombstone_service_name(e.name) == name for e in entries)
+    except FileNotFoundError:
+        return False
+    except (VolumeSpecError, OSError):
+        logger.warning("Could not probe the data dir for '%s'; reserving its name", name)
+        return True
+
+
+def _name_must_stay_reserved(request: Request, name: str) -> bool:
+    """Whether a secret file or data tree outlives the row, so its claim must hold (blocking)."""
+    return _secret_file_kept(request, name) or data_survives(request, name)
+
+
+async def release_name_if_clean(request: Request, name: str, owner: str | None) -> bool:
+    """Drop `owner`'s claim on `name` once no secret file or data tree survives; `True` if dropped.
+
+    Under the writers' lock, and never once the name has a row or another
+    token's claim (one snapshot), so a legitimate new holder keeps it.
+    """
+    queries = request.app.state.queries
+    async with variable_write_lock(request.app):
+        if await asyncio.to_thread(_name_must_stay_reserved, request, name):
+            return False
+        if await queries.name_retaken(name, owner):
+            return False
+        return await queries.delete_secret_claim(name)
+
+
 async def _purge_workspace(request: Request, job: Job, name: str) -> bool:
     """Remove the full workspace root, including metadata, with best-effort auditing.
 
@@ -386,22 +445,39 @@ async def _purge_workspace(request: Request, job: Job, name: str) -> bool:
     reacquiring the nonreentrant lock here would deadlock. Trees are not mounted into
     containers, but daemon writes and deployment snapshots require this lock.
     Workspace-only orphans are handled separately by retention.
+
+    A tree whose sidecar names another owner than the row is kept (F80): the row
+    does not own it, and it may be the only copy of that owner's source. No admin
+    bypass; the match is `_check_row_owner(strict=True)`'s, so the tokenless
+    `None == None` install purges, and so does an admin purging its own row of a
+    NULL (admin-only) sidecar, the owner a deploy of that tree gives the row. A
+    missing or corrupt sidecar is removed as before.
     """
     settings = getattr(request.app.state, "settings", None)
-    ok = False
+    params: dict[str, object] = {"key": f"workspaces/{name}", "purged": False}
     if settings is not None:
+        data_dir = Path(settings.data_dir).expanduser()
         try:
-            root = workspace_root(Path(settings.data_dir).expanduser(), name)
-            # `settled_to_thread`: an abandoned `rmtree` would race a fresh
-            # first write with the lock already free (the uniform lock contract).
-            await settled_to_thread(shutil.rmtree, root)
-            ok = True
-        except (WorkspaceError, OSError):
-            ok = False
-    await _audit_purge(
-        request, job, "service.purge_workspace", {"key": f"workspaces/{name}", "purged": ok}
-    )
-    return ok
+            meta = await settled_to_thread(read_meta, data_dir, name)
+        except WorkspaceError:
+            meta = None  # corrupt: removed, as the `meta_corrupt` hint promises
+        owner = meta.get("owner_token_id") if meta is not None else None
+        row_owner = job.submitted_by_token
+        principal = current_principal(request)
+        own_admin_row = principal.is_admin and row_owner == principal.token_id
+        if meta is not None and owner != row_owner and not (owner is None and own_admin_row):
+            params["reason"] = "owner_mismatch"
+        else:
+            try:
+                root = workspace_root(data_dir, name)
+                # `settled_to_thread`: an abandoned `rmtree` would race a fresh
+                # first write with the lock already free (the uniform lock contract).
+                await settled_to_thread(shutil.rmtree, root)
+                params["purged"] = True
+            except (WorkspaceError, OSError):
+                pass
+    await _audit_purge(request, job, "service.purge_workspace", params)
+    return params["purged"] is True
 
 
 async def _no_live_writer(request: Request, container_id: str) -> bool:
@@ -424,7 +500,9 @@ async def _purge_data(
     """Best-effort `rmtree` of `<data_dir>/services/<name>` (fail-closed seam).
 
     A missing dir counts as success (nothing to purge); a spec/OS failure reports
-    `False` (recovery is the opt-in GC data reclaim).
+    `False`. A partial remainder (e.g. root-owned files a container wrote, F44) is
+    renamed to a `.purged-<name>-<nonce>` tombstone (audited `reason: "tombstoned"`)
+    so a same-name deploy never mounts it; the opt-in GC data reclaim removes it.
 
     `skip_reason` short-circuits **before any filesystem access**: the caller
     could not confirm the container is gone, so the dir is left alone and the audit
@@ -440,19 +518,23 @@ async def _purge_data(
         )
         return False
     settings = getattr(request.app.state, "settings", None)
-    ok = False
+    params: dict[str, object] = {"key": f"services/{name}", "purged": False}
     if settings is not None:
+        root: Path | None = None
         try:
             root = service_data_root(Path(settings.data_dir).expanduser(), name)
             if await asyncio.to_thread(root.exists):
                 await asyncio.to_thread(shutil.rmtree, root)
-            ok = True
+            params["purged"] = True
         except (VolumeSpecError, OSError):
-            ok = False
-    await _audit_purge(
-        request, job, "service.purge_data", {"key": f"services/{name}", "purged": ok}
-    )
-    return ok
+            # Same-filesystem rename only; on failure the root stays and keeps the claim.
+            with contextlib.suppress(OSError):
+                if root is not None and await asyncio.to_thread(root.exists):
+                    tombstone = root.parent / make_tombstone_name(name, purge_remainder=True)
+                    await asyncio.to_thread(os.rename, root, tombstone)
+                    params["reason"] = "tombstoned"
+    await _audit_purge(request, job, "service.purge_data", params)
+    return params["purged"] is True
 
 
 def _has_live_tombstone(services_root: Path, name: str) -> bool:
@@ -463,7 +545,9 @@ def _has_live_tombstone(services_root: Path, name: str) -> bool:
     """
     try:
         with os.scandir(services_root) as it:
-            return any(tombstone_service_name(e.name) == name for e in it)
+            return any(
+                is_recovery_tombstone(e.name) and tombstone_service_name(e.name) == name for e in it
+            )
     except OSError:
         return False
 
@@ -607,7 +691,10 @@ async def _purge_images(
 
     Candidate tags = every existing tag under the row's `config['image_repo']`
     (fallback `app_image_repo`) **minus** the protected set of all *other*
-    live rows — so a tag another live app still needs is spared. Verifies by
+    live rows — so a tag another live app still needs is spared — and only
+    tags labelled with this daemon's `nerdit-instance` (F46). Like the image
+    GC, an unlabelled tag (built before the label) is never ours to delete; the
+    filter is per tag, so a sibling's tag spares only itself. Verifies by
     re-listing (`remove_image` swallows errors): a tag still present is reported
     `skipped` rather than claimed removed.
     """
@@ -623,7 +710,9 @@ async def _purge_images(
         detailed = []
     tags = [e.get("repo_tag") or "" for e in detailed]
     protected = _protected_image_refs(other_rows, tags)
-    candidates = _repo_tags(detailed, repo, protected)
+    instance_id = _instance_id(request.app.state.settings)
+    ours = [e for e in detailed if _entry_instance(e) == instance_id]
+    candidates = _repo_tags(ours, repo, protected)
     for tag in candidates:
         try:
             await runtime.remove_image(tag)
@@ -972,11 +1061,11 @@ async def delete_service(
     def _note_domains_removed(names: list[str]) -> None:
         removed_domains.extend(names)
 
-    # The secret file's claim is re-minted INSIDE the delete
-    # transaction, never after it: post-commit, a stranger's fresh row could
-    # land before the mint and launch with the old owner's values. Minted even
-    # when `secrets` is being purged: the purge is best-effort, and the claim
-    # is dropped only once the file is confirmed gone.
+    # The claim is re-minted INSIDE the delete transaction while a secret file
+    # or data tree survives, never after it: post-commit, a stranger's fresh row
+    # could land before the mint and launch with the old owner's values or mount
+    # its data (F33). Minted even when `secrets`/`data` are being purged: purges
+    # are best-effort, and the tail drops the claim only once both are gone.
     secrets_reclaimed: bool | None = None
 
     def _note_secrets_reclaimed(minted: bool) -> None:
@@ -986,12 +1075,13 @@ async def delete_service(
     async with contextlib.AsyncExitStack() as stack:
         if "workspace" in purge_set and job.service_name:
             await stack.enter_async_context(workspace_lock(job.service_name))
-        # Serialize the file probe and claim mint with first-time secret writes.
+        # Serialize the probe and claim mint with first-time secret writes.
         # Release before the tail, which takes the same lock for secret purge.
         async with variable_write_lock(request.app):
             reclaim = (
                 _note_secrets_reclaimed
-                if job.service_name and _secret_file_kept(request, job.service_name)
+                if job.service_name
+                and await asyncio.to_thread(_name_must_stay_reserved, request, job.service_name)
                 else None
             )
             fresh_deps = await queries.delete_service_checked(
@@ -1000,6 +1090,7 @@ async def delete_service(
                 on_share_removed=_note_share_removed,
                 on_domains_removed=_note_domains_removed,
                 on_secrets_reclaimed=reclaim,
+                drop_ai_budget=may_raise_ai_budget(request),
             )
         if fresh_deps is None:
             # The row was ALREADY GONE: this
@@ -1093,6 +1184,14 @@ async def delete_service(
             # controller's per-job memory here or it outlives the row.
             if controller is not None:
                 controller.forget(job.id)
+            # The schedule token is keyed by row id, so this can never touch a
+            # same-name successor's. Best-effort: an orphan entry is inert.
+            secret_mgr = getattr(request.app.state, "secret_manager", None)
+            if secret_mgr is not None and job.kind is JobKind.service:
+                try:
+                    await asyncio.to_thread(drop_schedule_token, secret_mgr, job.id)
+                except Exception:
+                    logger.warning("Could not forget the schedule token of '%s'", job.service_name)
 
             # --- best-effort purge steps (each its own out-of-band audit row) ----
             purged: PurgeReport | None = None
@@ -1133,14 +1232,6 @@ async def delete_service(
                             )
                         else:
                             purged.secrets = await _purge_secrets(request, job, name)
-                        if purged.secrets and secrets_reclaimed:
-                            # File gone → release the name. A failed purge keeps
-                            # the claim, so the leftover stays the owner's.
-                            await queries.delete_secret_claim(name)
-                elif secrets_reclaimed is not None:
-                    request.state.audit_params = audit_params(
-                        {**request.state.audit_params, "secrets_reclaimed": secrets_reclaimed}
-                    )
                 if "data" in purge_set:
                     if job.kind is JobKind.database:
                         # C2: the data was renamed to a tombstone pre-delete (the delete
@@ -1200,6 +1291,20 @@ async def delete_service(
                         ):
                             skip_reason = "name_retaken"
                         purged.data = await _purge_data(request, job, name, skip_reason=skip_reason)
+                # Release the name only once neither a secret file nor a data
+                # tree survives: a failed or skipped purge keeps the leftover
+                # the owner's, never a stranger's fresh deploy's.
+                released = bool(secrets_reclaimed) and await release_name_if_clean(
+                    request, name, job.submitted_by_token
+                )
+                if "secrets" not in purge_set and secrets_reclaimed is not None:
+                    # Stamped after the release: true only if the name stays reserved.
+                    request.state.audit_params = audit_params(
+                        {
+                            **request.state.audit_params,
+                            "secrets_reclaimed": secrets_reclaimed and not released,
+                        }
+                    )
                 # Only a plain service owns a per-app image worth removing; model
                 # and database rows share an upstream image (ollama/postgres) that other
                 # rows may reuse, so `images` is a no-op for them (positive-form kind

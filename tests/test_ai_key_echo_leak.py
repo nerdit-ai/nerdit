@@ -139,6 +139,7 @@ async def harness(tmp_path):
     settings = MagicMock()
     settings.daemon.max_upload_bytes = 10 * 1024 * 1024
     settings.daemon.upload_dir = str(tmp_path / "uploads")
+    settings.daemon.max_concurrent_ingress = 4
     settings.git.enabled = True
     settings.git.allowed_hosts = ["github.com"]
     settings.git.clone_timeout_s = 120

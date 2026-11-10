@@ -8,6 +8,8 @@ so the suite is deterministic offline. Covers U1-U8 plus the ``[git]`` settings.
 from __future__ import annotations
 
 import asyncio
+import itertools
+import signal
 from pathlib import Path
 
 import pytest
@@ -18,15 +20,19 @@ from nerdit.core import gitsource
 from nerdit.core.gitsource import GitSourceError, clone_source, ls_remote_head
 
 _SHA = "a" * 40
+_PIDS = itertools.count(1_000_000)
 
 
 class FakeProc:
     def __init__(self, *, returncode=0, stdout=b"", stderr=b"", hang=False):
-        self.returncode = returncode
+        # A process that is still running has no returncode yet.
+        self.returncode = None if hang else returncode
         self._stdout = stdout
         self._stderr = stderr
         self._hang = hang
+        self.pid = next(_PIDS)
         self.killed = False
+        self.group_signal: int | None = None  # what `os.killpg` sent its session
 
     async def communicate(self):
         if self._hang:
@@ -35,6 +41,7 @@ class FakeProc:
 
     def kill(self):
         self.killed = True
+        self.returncode = -9
 
     async def wait(self):
         return self.returncode
@@ -45,12 +52,19 @@ def _install(monkeypatch, handler):
     monkeypatch.setattr(gitsource, "git_available", lambda: True)
     calls: list[dict] = []
 
-    async def fake_exec(*args, env=None, stdout=None, stderr=None):
+    async def fake_exec(*args, env=None, stdout=None, stderr=None, **kwargs):
         proc = handler(args, env)
-        calls.append({"args": list(args), "env": env, "proc": proc})
+        calls.append({"args": list(args), "env": env, "proc": proc, "kwargs": kwargs})
         return proc
 
+    def fake_killpg(pid, sig):
+        proc = next(c["proc"] for c in calls if c["proc"].pid == pid)
+        proc.group_signal = sig
+        proc.kill()
+
     monkeypatch.setattr(gitsource.asyncio, "create_subprocess_exec", fake_exec)
+    # Never signal a real group: the fakes' pids are made up.
+    monkeypatch.setattr(gitsource.os, "killpg", fake_killpg)
     return calls
 
 
@@ -173,6 +187,38 @@ async def test_u2_custom_allowed_host_admitted(monkeypatch, tmp_path):
     assert info.commit_sha == _SHA
 
 
+@pytest.mark.parametrize(
+    ("url", "hosts", "code"),
+    [
+        ("https://github.com:6379/o/r.git", ["github.com"], "deploy.git_host_forbidden"),
+        ("https://github.com:0/o/r.git", ["github.com"], "deploy.git_host_forbidden"),
+        ("https://github.com:443/o/r.git", ["github.com"], None),
+        ("https://git.internal:8443/x.git", ["git.internal"], "deploy.git_host_forbidden"),
+        ("https://git.internal:8443/x.git", ["git.internal:8443"], None),
+        ("https://git.internal/x.git", ["git.internal:8443"], "deploy.git_host_forbidden"),
+        ("https://[::1]:8443/x.git", ["::1:8443"], "deploy.git_host_forbidden"),
+        ("https://[::1]:8443/x.git", ["[::1]:8443"], None),
+        ("https://github.com:abc/o/r.git", ["github.com"], "deploy.git_url_invalid"),
+        ("https://github.com:70000/o/r.git", ["github.com"], "deploy.git_url_invalid"),
+    ],
+)
+def test_u2_allowlist_is_host_and_port(url, hosts, code):
+    """(F92) A bare entry allows the default port only; another port needs `host:port`."""
+    if code is None:
+        gitsource.validate_repo_url(url, hosts)
+        return
+    with pytest.raises(GitSourceError) as exc:
+        gitsource.validate_repo_url(url, hosts)
+    assert (exc.value.status_code, exc.value.code) == (422, code)
+
+
+def test_u2_forbidden_port_names_host_and_port_only():
+    with pytest.raises(GitSourceError) as exc:
+        gitsource.validate_repo_url("https://github.com:6379/o/r.git", ["github.com"])
+    assert exc.value.message == "Host 'github.com:6379' is not in the allowed clone hosts."
+    assert "use host:port to allow a non-default port" in (exc.value.hint or "")
+
+
 # --- U3: timeout -------------------------------------------------------------
 
 
@@ -220,6 +266,53 @@ async def test_u4_too_large_rejected_and_cleaned(monkeypatch, tmp_path):
             allowed_hosts=["github.com"],
         )
     assert exc.value.code == "deploy.git_too_large"
+    assert not dest.exists()
+
+
+class _GrowingClone(FakeProc):
+    """A clone that keeps writing files into its destination until it is killed."""
+
+    def __init__(self, dest: Path, size: int) -> None:
+        super().__init__(hang=True)
+        self._dest = dest
+        self._size = size
+
+    async def communicate(self):
+        self._dest.mkdir(parents=True, exist_ok=True)
+        for i in range(100_000):
+            (self._dest / f"f{i}").write_bytes(b"x" * self._size)
+            await asyncio.sleep(0.002)
+        return b"", b""
+
+
+@pytest.mark.parametrize(
+    ("size", "max_bytes", "detail"),
+    [(1024, 8192, "bytes; limit is 8192 bytes."), (0, 10**9, "entries; limit is 20.")],
+)
+async def test_u4_clone_is_killed_while_it_outgrows_a_cap(
+    monkeypatch, tmp_path, size, max_bytes, detail
+):
+    """(F91) Size and entry caps hold while git runs, not only once it returns."""
+    monkeypatch.setattr(gitsource, "_WATCH_INTERVAL_S", 0.02)
+    monkeypatch.setattr(gitsource, "MAX_CLONE_ENTRIES", 20)
+    calls = _install(monkeypatch, lambda args, env: _GrowingClone(Path(args[-1]), size))
+    dest = tmp_path / "d"
+    with pytest.raises(GitSourceError) as exc:
+        await asyncio.wait_for(
+            clone_source(
+                "https://github.com/o/r.git",
+                dest_dir=dest,
+                timeout_s=30,
+                max_bytes=max_bytes,
+                allowed_hosts=["github.com"],
+            ),
+            5,
+        )
+    assert exc.value.status_code == 413 and exc.value.code == "deploy.git_too_large"
+    assert exc.value.message.endswith(detail)
+    assert calls[0]["proc"].group_signal == signal.SIGKILL  # the whole session, helpers too
+    assert calls[0]["kwargs"]["start_new_session"] is True
+    assert len(calls) == 1  # never reached rev-parse
     assert not dest.exists()
 
 
@@ -527,6 +620,17 @@ def test_git_settings_rejects_empty_allowed_host():
         GitSettings(allowed_hosts=["github.com", "  "])
 
 
+def test_git_settings_allowed_hosts_take_a_port():
+    s = GitSettings(allowed_hosts=["Git.Internal:8443", "github.com:443", "[::1]:8443", "::1"])
+    assert s.allowed_hosts == ["git.internal:8443", "github.com", "[::1]:8443", "::1"]
+    for bad in ("host:0", "host:70000", "host:", ":8443", "host:abc"):
+        with pytest.raises(ValidationError):
+            GitSettings(allowed_hosts=[bad])
+    # Stored and harmless before lot 19; now refused, so the message names the cause.
+    with pytest.raises(ValidationError, match="no scheme or path"):
+        GitSettings(allowed_hosts=["https://github.com"])
+
+
 def test_git_settings_github_clone_base_url(monkeypatch):
     monkeypatch.delenv("NERDIT_DEV_GITHUB_CLONE_BASE", raising=False)
     s = GitSettings()
@@ -660,6 +764,8 @@ _OPS = ["clone", "ls_remote"]
         ("ssh://git@github.com/o/r.git", "deploy.git_url_invalid"),
         ("-oProxyCommand=evil", "deploy.git_url_invalid"),
         ("https://gitlab.com/o/r.git", "deploy.git_host_forbidden"),
+        ("https://github.com:6379/o/r.git", "deploy.git_host_forbidden"),
+        ("https://github.com:70000/o/r.git", "deploy.git_url_invalid"),
         ("https://user:tok@github.com/o/r.git", "deploy.git_url_credentials"),
     ],
 )

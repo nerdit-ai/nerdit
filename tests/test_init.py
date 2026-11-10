@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 import nerdit
-from nerdit.config.settings import get_client_config, load_settings
+from nerdit.config.settings import get_client_settings, load_settings
 from nerdit.daemon.lifecycle import DaemonLifecycle
 
 
@@ -148,7 +148,7 @@ class TestDaemonLifecycle:
         self.lc.start()
         self.lc.wait_for_ready(timeout=10.0)
 
-        _, _, token = get_client_config()
+        token = get_client_settings().auth_token
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         resp = httpx.get("http://127.0.0.1:9321/gpus", timeout=5.0, headers=headers)
         assert resp.status_code == 200
@@ -247,6 +247,9 @@ class TestInitScaffoldsNoDeadConfig:
         assert token
         parsed = tomllib.loads(config_text)
         assert parsed["proxy"] == {"enabled": True, "mdns": True, "https_port": 8443}
+        # F54/F86: loopback like the installer; LAN access goes through the HTTPS proxy.
+        assert parsed["daemon"]["host"] == "127.0.0.1"
+        assert "0.0.0.0" not in config_text
 
         assert "scheduler" not in parsed
         assert "mount_workdir" not in parsed["containers"]
@@ -281,10 +284,9 @@ class TestInitOnAnInstallerMadeInstall:
     """(P30) `nerdit init` is the SOURCE-CHECKOUT bootstrap.
 
     On an installer-made install the daemon is already running under a service
-    unit, and the default config it would write sets `host = "0.0.0.0"` and a
-    fresh `auth_token` — both restart-keyed, so the node would sit in
-    `config_restart_pending` and, once restarted, bind every interface: the
-    opposite of what `docs/guide/install.md` promises.
+    unit with the defaults `docs/guide/install.md` promises; the config `init`
+    would write carries a fresh, restart-keyed `auth_token`, so the node would
+    sit in `config_restart_pending`.
     """
 
     @staticmethod
@@ -329,6 +331,21 @@ class TestInitOnAnInstallerMadeInstall:
         config = await self._run(monkeypatch, tmp_path, installed=False)
         assert config.exists()
         assert "auth_token" in config.read_text()
+
+    async def test_new_token_is_never_echoed(self, monkeypatch, tmp_path):
+        """C4: the token stays in the 0600 config; the output points at `nerdit token`."""
+        from nerdit.cli.commands import init as init_mod
+        from nerdit.config.settings import load_settings
+
+        console = _RecordingConsole()
+        monkeypatch.setattr(init_mod, "console", console)
+        config = await self._run(monkeypatch, tmp_path, installed=False)
+        token = load_settings(config).daemon.auth_token
+        output = "\n".join(console.lines)
+        assert token and token not in output
+        assert "nerdit token" in output
+        # The https recipe needs the apex, which a fresh config leaves off.
+        assert "dashboard_apex = true" in output
 
 
 class _RecordingConsole:
@@ -454,7 +471,7 @@ class TestInstallerAuthToken:
         text = (tmp_path / "config.toml").read_text()
         assert "[daemon]" in text
         assert "auth_token" in text
-        # Never the default template's bind-all host: the docs promise loopback.
+        # Never a bind-all host: the docs promise loopback.
         assert "0.0.0.0" not in text
         assert tomllib.loads(text)["proxy"] == {"enabled": True, "mdns": True, "https_port": 8443}
 
@@ -492,10 +509,9 @@ class TestInstallerAuthToken:
     def test_the_token_is_readable_by_the_local_cli(self, tmp_path):
         """The whole point: `nerdit link` must authenticate with no flag."""
         from nerdit.cli.commands.init import _write_installer_auth_config
-        from nerdit.config.settings import get_client_config
 
         _write_installer_auth_config(tmp_path)
-        _host, _port, token = get_client_config(tmp_path / "config.toml")
+        token = get_client_settings(tmp_path / "config.toml").auth_token
         assert token, "the CLI must pick the minted token up from config.toml"
 
     def test_installer_mints_before_starting_the_unit(self):
@@ -606,11 +622,15 @@ async def test_init_uses_local_settings_and_preserves_service_errors(
     from nerdit.cli.commands import init as init_mod
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    # A LAN-IP bind under an unreachable proxy: `wait_for_ready` must dial direct.
+    monkeypatch.setenv("ALL_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
     data_dir = tmp_path / ".nerdit"
     data_dir.mkdir()
     pid_file = tmp_path / "custom.pid"
     (data_dir / "config.toml").write_text(
-        f'[daemon]\nhost = "127.0.0.1"\nport = 9444\npid_file = "{pid_file}"\n'
+        f'[daemon]\nhost = "192.168.1.50"\nport = 9444\npid_file = "{pid_file}"\n'
         '[client]\nremote_host = "remote.invalid"\nremote_port = 9999\n'
     )
     monkeypatch.setattr(init_mod, "_check_docker", lambda: False)
@@ -626,6 +646,7 @@ async def test_init_uses_local_settings_and_preserves_service_errors(
             return False
 
         def start(self):
+            seen["no_proxy"] = os.environ.get("no_proxy", "").split(",")
             if start_error:
                 raise RuntimeError("launchctl bootstrap failed: disabled")
             return True
@@ -655,9 +676,16 @@ async def test_init_uses_local_settings_and_preserves_service_errors(
         assert "client" not in seen
     else:
         await init_mod._init_async()
-        assert seen["client"] == {"host": "127.0.0.1", "port": 9444, "token": None}
-        assert "http://127.0.0.1:9444/" in "\n".join(console.lines)
-    assert seen["lifecycle"] == {"host": "127.0.0.1", "port": 9444, "pid_file": str(pid_file)}
+        assert seen["client"] == {
+            "host": "192.168.1.50",
+            "port": 9444,
+            "token": None,
+            "trust_env": False,
+            "insecure_http": True,  # same-host hop to the bound address
+        }
+        assert "http://192.168.1.50:9444/" in "\n".join(console.lines)
+    assert seen["lifecycle"] == {"host": "192.168.1.50", "port": 9444, "pid_file": str(pid_file)}
+    assert "192.168.1.50" in seen["no_proxy"]
 
 
 async def test_source_checkout_config_is_owner_only(monkeypatch, tmp_path):

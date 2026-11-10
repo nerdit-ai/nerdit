@@ -31,6 +31,18 @@
 # CAP_FOWNER/CAP_DAC_OVERRIDE/CAP_CHOWN — which it does use (e.g. the volume
 # permission pass in core/services.py chmods directories it may not own).
 # Ambient capabilities do not need the bounding set narrowed to work.
+#
+# NoNewPrivileges=yes: that capability is ambient, never a file capability,
+# and the daemon never runs sudo or another setuid binary, so nothing breaks,
+# while a compromised daemon can no longer climb to root through the user's sudo.
+#
+# OOMScoreAdjust=-500: under memory pressure the kernel kills a workload before
+# the daemon and the children that inherit the score (Caddy, git). Containers
+# descend from containerd, not from this unit, so they keep their own score.
+#
+# Deliberately NO UMask=0077: build contexts under upload_dir would be 0600,
+# docker COPY keeps those modes, and a non-root image could not read its own
+# files. The daemon makes data_dir and upload_dir 0700 at boot instead.
 [Unit]
 Description=Nerdit daemon (nerditd)
 After=network-online.target docker.service
@@ -40,6 +52,8 @@ Wants=network-online.target
 Type=simple
 User=__USER__
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+OOMScoreAdjust=-500
 Environment=HOME=__HOME__
 Environment=NERDIT_BOOT_LOG=1
 WorkingDirectory=__HOME__

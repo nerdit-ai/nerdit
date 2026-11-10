@@ -93,6 +93,8 @@ async def _resolve_managed(
     bridge_host: str,
     backend_for: Callable[[dict], "DataBackend"],
     load_scope: Callable[[str], dict[str, str]],
+    *,
+    app_owner: str | None = None,
 ) -> ResolvedDbBinding:
     """`provider='managed'`: strict readiness — RUNNING + `db_ready` + endpoint.
 
@@ -100,6 +102,11 @@ async def _resolve_managed(
     app waits for a healthy database rather than launching against a flapping
     endpoint. The credential-bearing DSN is composed here (launch time only) —
     the minted password is read from the database row's own secret scope.
+
+    The row must be the one the binding was authorized against (F58): its
+    `database_id` pin, or for a pre-pin binding a NULL owner or *app_owner*
+    (the app row's `submitted_by_token`). Both checks run before readiness, so
+    a foreign row never gets as far as its secret.
     """
     ref = cfg.database or ""
     row = await queries.get_resource_by_ref(ref, JobKind.database)
@@ -107,6 +114,17 @@ async def _resolve_managed(
         raise BindingNotReady(
             f"[db.{name}] database '{ref}' is not provisioned yet — "
             f"run 'nerdit db create <backend>' first"
+        )
+    if cfg.database_id is not None:
+        if row.id != cfg.database_id:
+            raise BindingNotReady(
+                f"[db.{name}] database '{ref}' was recreated since this binding was "
+                f"written — remove the binding and add it again"
+            )
+    elif row.submitted_by_token is not None and row.submitted_by_token != app_owner:
+        raise BindingNotReady(
+            f"[db.{name}] database '{ref}' belongs to another token — an admin "
+            f"must remove the binding and add it again"
         )
     if row.status is not JobStatus.running:
         raise BindingNotReady(
@@ -158,6 +176,8 @@ async def resolve_db_binding(
     backend_for: Callable[[dict], "DataBackend"],
     load_scope: Callable[[str], dict[str, str]],
     shared_env: dict[str, str] | None = None,
+    *,
+    app_owner: str | None = None,
 ) -> ResolvedDbBinding:
     """Resolve one persisted `config['db'][name]` spec dict to a concrete DSN.
 
@@ -165,7 +185,8 @@ async def resolve_db_binding(
     the node-wide shared store (consulted only for `${secrets.shared.KEY}`
     refs). *backend_for* maps a database row's config to its backend (the
     `DataController.backend_for` self-healing resolver); *load_scope* loads a
-    database row's secret scope (the minted password).
+    database row's secret scope (the minted password). *app_owner* is the app
+    row's `submitted_by_token`, checked against a pre-pin managed binding.
     """
     try:
         cfg = DbBindingConfig(**spec)
@@ -176,7 +197,9 @@ async def resolve_db_binding(
         ) from exc
     if cfg.provider == "external":
         return _resolve_external(name, cfg, secrets, shared_env or {})
-    return await _resolve_managed(name, cfg, queries, bridge_host, backend_for, load_scope)
+    return await _resolve_managed(
+        name, cfg, queries, bridge_host, backend_for, load_scope, app_owner=app_owner
+    )
 
 
 async def resolve_db_bindings(
@@ -187,6 +210,8 @@ async def resolve_db_bindings(
     backend_for: Callable[[dict], "DataBackend"],
     load_scope: Callable[[str], dict[str, str]],
     shared_env: dict[str, str] | None = None,
+    *,
+    app_owner: str | None = None,
 ) -> dict[str, ResolvedDbBinding]:
     """Resolve every binding in a persisted `config['db']` table.
 
@@ -206,6 +231,7 @@ async def resolve_db_bindings(
             backend_for,
             load_scope,
             shared_env=shared_env,
+            app_owner=app_owner,
         )
     return resolved
 

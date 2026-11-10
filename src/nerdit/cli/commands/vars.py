@@ -45,7 +45,9 @@ def _echo_json(data: dict) -> None:
 @vars_app.command("set")
 def vars_set(
     target: Optional[str] = typer.Argument(None, help=_TARGET_HELP),
-    pairs: Optional[list[str]] = typer.Argument(None, help="Plain KEY=VAL pairs"),
+    pairs: Optional[list[str]] = typer.Argument(
+        None, help="Plain KEY=VAL pairs, or KEY to read it from your environment"
+    ),
     secret: bool = typer.Option(
         False, "--secret", help="Write-only value; requires --prompt KEY (never KEY=VAL)."
     ),

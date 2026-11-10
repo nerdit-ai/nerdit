@@ -12,6 +12,7 @@ Covers three things:
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 
 import pytest
@@ -110,7 +111,96 @@ async def test_audit_log_table_shape(db):
         "status_code",
         "request_id",
         "idempotency_key",
+        "actor_id",
+        "actor_role",
     } <= cols
+
+
+@pytest.mark.asyncio
+async def test_legacy_ai_gateway_keys_gain_a_null_models_column():
+    """A key from before the snapshot survives the ALTER and reads the current config (NULL)."""
+    db = Database(":memory:")
+    await db.connect()
+    try:
+        await db.conn.execute(
+            """CREATE TABLE ai_gateway_keys (
+                key_hash TEXT PRIMARY KEY, service_name TEXT NOT NULL,
+                created_at TEXT NOT NULL, revoked_at TEXT)"""
+        )
+        await db.conn.execute(
+            "INSERT INTO ai_gateway_keys (key_hash, service_name, created_at) "
+            "VALUES ('h', 'app', 't')"
+        )
+        await db.conn.commit()
+
+        await db.init_schema()
+        await db.init_schema()
+
+        cursor = await db.conn.execute("PRAGMA table_info(ai_gateway_keys)")
+        assert [row[1] for row in await cursor.fetchall()].count("models") == 1
+        assert await Queries(db).ai_gateway_key_service("h") == ("h", "app", None, None)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_ai_gateway_routes_gain_a_null_owner_column():
+    """An alias from before ownership survives the ALTER with a NULL (claimable) owner."""
+    db = Database(":memory:")
+    await db.connect()
+    try:
+        await db.conn.execute(
+            """CREATE TABLE ai_gateway_routes (
+                alias TEXT PRIMARY KEY,
+                provider TEXT NOT NULL CHECK (provider IN ('api', 'ollama')),
+                base_url TEXT, model TEXT NOT NULL, api_key_ref TEXT, services TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"""
+        )
+        await db.conn.execute(
+            "INSERT INTO ai_gateway_routes (alias, provider, model, created_at, updated_at) "
+            "VALUES ('old', 'ollama', 'm1', 't', 't')"
+        )
+        await db.conn.commit()
+
+        await db.init_schema()
+        await db.init_schema()
+
+        cursor = await db.conn.execute("PRAGMA table_info(ai_gateway_routes)")
+        assert [row[1] for row in await cursor.fetchall()].count("owner_token_id") == 1
+        queries = Queries(db)
+        assert (await queries.get_ai_route("old")).owner_token_id is None
+        await queries.upsert_ai_route("old", provider="ollama", model="m2", owner_token_id="b")
+        assert (await queries.get_ai_route("old")).owner_token_id == "b"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_audit_log_gains_the_actor_columns():
+    """An existing `audit_log` gains both columns; old rows read back as NULL."""
+    db = Database(":memory:")
+    await db.connect()
+    try:
+        await db.conn.execute(
+            """CREATE TABLE audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT DEFAULT (datetime('now')),
+                principal_id TEXT, principal_role TEXT, action TEXT NOT NULL,
+                target_type TEXT, target_id TEXT, params_redacted TEXT, result TEXT,
+                status_code INTEGER, request_id TEXT, idempotency_key TEXT)"""
+        )
+        await db.conn.execute("INSERT INTO audit_log (action, result) VALUES ('job.create', 'ok')")
+        await db.conn.commit()
+
+        await db.init_schema()
+        await db.init_schema()
+
+        cursor = await db.conn.execute("PRAGMA table_info(audit_log)")
+        cols = [row[1] for row in await cursor.fetchall()]
+        assert cols.count("actor_id") == 1 and cols.count("actor_role") == 1
+        items, _ = await Queries(db).list_audit_log(limit=10)
+        assert [(e.action, e.actor_id, e.actor_role) for e in items] == [("job.create", None, None)]
+    finally:
+        await db.close()
 
 
 # --- P2 service columns / tables / indexes ---
@@ -1042,27 +1132,54 @@ async def test_p39_db_gains_triple_and_one_project_per_service_row():
 
 
 @pytest.mark.asyncio
-async def test_backfill_adopts_an_existing_project_row_by_name():
-    """Find-or-create: a service row whose project already exists joins it, id unchanged."""
+@pytest.mark.parametrize(
+    ("job_owner", "project_owner", "adopted"),
+    [
+        ("tok000000001", "tok000000001", True),
+        (None, None, True),  # admin-owned on both sides
+        ("tok000000002", "tok000000001", False),
+        (None, "tok000000001", False),
+        ("tok000000002", None, False),
+    ],
+)
+async def test_backfill_adopts_an_existing_project_row_only_from_its_owner(
+    caplog, job_owner, project_owner, adopted
+):
+    """(F78) Find-or-create joins a same-name project, id unchanged, only from its owner.
+
+    Another owner's project leaves the row tripleless with a WARNING naming the
+    service only, on every boot, and never mints, re-owns or raises.
+    """
     db = Database(":memory:")
     await db.connect()
     await db.conn.execute(_P39_JOBS_DDL)
     await db.conn.execute(
         "INSERT INTO jobs (id, kind, service_name, submitted_by_token) "
-        "VALUES ('svc000000004', 'service', 'api', 'tok000000002')"
+        "VALUES ('svc000000004', 'service', 'api', ?)",
+        (job_owner,),
     )
-    await db.conn.commit()
     await db.conn.executescript(
         "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, "
         "submitted_by_token TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));"
-        "INSERT INTO projects (id, name, submitted_by_token) "
-        "VALUES ('prj_aaaaaaaaaaaaaaaa', 'api', 'tok000000001');"
     )
+    await db.conn.execute(
+        "INSERT INTO projects (id, name, submitted_by_token) "
+        "VALUES ('prj_aaaaaaaaaaaaaaaa', 'api', ?)",
+        (project_owner,),
+    )
+    await db.conn.commit()
 
-    await db.init_schema()
+    with caplog.at_level(logging.WARNING, logger="nerdit.db.database"):
+        await db.init_schema()
+        await db.init_schema()
 
-    assert (await _projects(db))["api"] == ("prj_aaaaaaaaaaaaaaaa", "tok000000001")
-    assert (await _triples(db))["svc000000004"] == ("prj_aaaaaaaaaaaaaaaa", "production", "web")
+    assert await _projects(db) == {"api": ("prj_aaaaaaaaaaaaaaaa", project_owner)}
+    triple = ("prj_aaaaaaaaaaaaaaaa", "production", "web") if adopted else (None, None, None)
+    assert (await _triples(db))["svc000000004"] == triple
+    warnings = [r.getMessage() for r in caplog.records if r.name == "nerdit.db.database"]
+    assert len(warnings) == (0 if adopted else 2)
+    assert all("'api'" in w for w in warnings)
+    assert "tok0" not in caplog.text
     await db.close()
 
 

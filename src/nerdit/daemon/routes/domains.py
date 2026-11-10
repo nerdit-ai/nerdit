@@ -47,6 +47,7 @@ from nerdit.daemon.views.hosted import (
 )
 from nerdit.daemon.views.service import _not_found, _resolve_service
 from nerdit.db.models import JobKind, TokenRole
+from nerdit.db.queries.domains import MAX_DOMAINS_PER_SERVICE
 from nerdit.db.rows import ServiceDomain
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,12 @@ def _acme_enabled(request: Request) -> bool:
     proxy = getattr(settings, "proxy", None)
     acme = getattr(proxy, "acme", None)
     return bool(getattr(acme, "enabled", False))
+
+
+def _submitter_suffixes(request: Request) -> list[str] | None:
+    """Read `[proxy].submitter_domain_suffixes`; missing state means unrestricted."""
+    settings = getattr(request.app.state, "settings", None)
+    return getattr(getattr(settings, "proxy", None), "submitter_domain_suffixes", None)
 
 
 def _url(hosted: HostedContext, domain: str) -> str:
@@ -242,10 +249,11 @@ async def add_domain(
     before matching identity. ACME omitted/null preserves policy (false on insert);
     explicit true requires admin and enabled node ACME, while false downgrades.
 
-    Before writing, validate identity, idempotency key, kind/domain shape, ACME policy
-    and conflicts, in that order. Recheck job ownership under the DB write lock so
-    concurrent deletion returns 404. Audit domain.added; routing converges on the
-    next proxy tick.
+    Before writing, validate identity, idempotency key, kind/domain shape, the
+    non-admin suffix policy, ACME policy and conflicts, in that order. Recheck job
+    ownership under the DB write lock so concurrent deletion returns 404; a new
+    domain past 16 per service is a 409 `domain.limit_reached`. Audit domain.added;
+    routing converges on the next proxy tick.
     """
     require_role(request, TokenRole.submitter, TokenRole.admin)
     # Stamped BEFORE the refusals so a denied attempt to bind a name is still
@@ -349,6 +357,26 @@ async def add_domain(
             reason=exc.reason,
         ) from exc
 
+    # (F108) The internal CA signs any bound name, so an operator may confine
+    # non-admin bindings to its own suffixes. Judged on the canonical name only:
+    # the raw segment may carry a mis-pasted token. `[]` refuses every one.
+    suffixes = _submitter_suffixes(request)
+    if (
+        suffixes is not None
+        and current_principal(request).role is not TokenRole.admin
+        and not any(validated == s or validated.endswith(f".{s}") for s in suffixes)
+    ):
+        raise NerditError(
+            403,
+            "domain.suffix_forbidden",
+            f"Domain '{validated}' is not under a suffix this node allows for non-admin tokens.",
+            hint=(
+                f"Allowed suffixes: {', '.join(suffixes) or 'none'}. "
+                "Ask an admin to bind any other name."
+            ),
+            reason="suffix_forbidden",
+        )
+
     if body.acme and not _acme_enabled(request):
         # Refused BEFORE the write, never accepted-and-ignored: a stored row
         # claiming a public certificate the operator will never get is worse
@@ -398,6 +426,14 @@ async def add_domain(
             "domain.taken",
             f"Domain '{validated}' is already bound to another service on this node.",
             hint="Remove it from the service that holds it, or choose another name.",
+        )
+    if outcome == "limit_reached":
+        raise NerditError(
+            409,
+            "domain.limit_reached",
+            f"Service '{service_name}' already has {MAX_DOMAINS_PER_SERVICE} direct domains, "
+            "the limit.",
+            hint=f"Remove one first: `nerdit domains remove {service_name} <domain>`.",
         )
     # `inserted`/`exists` both carry the row.
     assert row is not None

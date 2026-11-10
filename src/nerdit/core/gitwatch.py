@@ -66,6 +66,9 @@ _POLLABLE_STATUSES = frozenset({"running", "degraded"})
 #: The one redeploy refusal that means "credential not here YET", not "bad
 #: commit": backed off like a 409, never pinned, never a durable event (D-GH-9).
 _GITHUB_TOKEN_ABSENT = (422, "deploy.github_token_absent")
+#: URL-guard refusals: fixed until a restart (`[git].allowed_hosts` is
+#: restart-only) or a redeploy that rewrites the source URL.
+_URL_REFUSED = frozenset({"deploy.git_host_forbidden", "deploy.git_url_invalid"})
 #: How many `(service, sha)` nudge pairs are remembered for the second-layer
 #: dedupe (D-GH-4). Oldest-out: a webhook redelivery lands within minutes, so
 #: a few hundred entries outlast any realistic replay window by orders of
@@ -159,6 +162,9 @@ class GitWatchController:
         # manual redeploy advances `config['source'].commit_sha`. In-memory by
         # design — a daemon restart re-fires at most one trigger/fail pair.
         self._failed_sha: dict[str, str] = {}
+        # Source URL the clone guard refused, per service (F92): polling stops
+        # until the URL changes or the daemon restarts. In-memory like above.
+        self._refused_url: dict[str, str] = {}
         self._skip_last: dict[tuple[str, str], float] = {}
         # `(service, sha)` pairs already nudged — the D-GH-4 second-layer
         # dedupe behind the route's `Idempotency-Key`. Insertion-ordered and
@@ -220,7 +226,13 @@ class GitWatchController:
     def _prune(self, live: Iterable[str]) -> None:
         """Drop per-service state for rows that are no longer candidates."""
         names = set(live)
-        for tracked in (self._next_due, self._failures, self._failed_sha, self._pending_nudge):
+        for tracked in (
+            self._next_due,
+            self._failures,
+            self._failed_sha,
+            self._refused_url,
+            self._pending_nudge,
+        ):
             for name in [n for n in tracked if n not in names]:
                 tracked.pop(name, None)
         self._renudge.intersection_update(names)
@@ -379,6 +391,12 @@ class GitWatchController:
             self._schedule(name)
             return
 
+        repo_url = str(source.get("repo_url") or "")
+        if self._refused_url.get(name) == repo_url:
+            # Already reported once: no credential, no event, no probe.
+            self._schedule(name)
+            return
+
         token, usable = await self._credential(job, name, source)
         if not usable:
             return
@@ -386,13 +404,20 @@ class GitWatchController:
         probed = (source.get("repo_url"), source.get("ref"))
         try:
             sha = await ls_remote_head(
-                str(source.get("repo_url") or ""),
+                repo_url,
                 ref=source.get("ref"),
                 token=token,
                 timeout_s=float(self._git.clone_timeout_s),
                 allowed_hosts=self._git.allowed_hosts,
             )
         except GitSourceError as exc:
+            if exc.code in _URL_REFUSED:
+                logger.warning(
+                    "GitWatch stopped polling service '%s': its repo URL is refused (%s).",
+                    name,
+                    exc.code,
+                )
+                self._refused_url[name] = repo_url
             await self._poll_failed(job, name, exc.code)
             return
 
@@ -524,22 +549,30 @@ class GitWatchController:
 
     # --- credentials ----------------------------------------------------------
 
-    def _resolve_token(self, job: Job, name: str, token_ref: str) -> str | None:
+    async def _resolve_token(self, job: Job, name: str, token_ref: str) -> str | None:
         """Resolve a recorded `token_ref`, quietly (D-BP-3 — no audit row).
 
         Same precedence as the request-bound resolver (the service scope over
-        the ROW's project scope -- D-P40-9; the row was admitted under D-P40-5
-        rule 1, so a daemon-driven poll has no ownership question, bar the
-        rollback bounce the plan's section 5 leaves open -- then
-        the shared scope only when the reference names it), minus the
-        `secret.shared_referenced` row: a poll repeats every minute and is not
-        an access event. `None` means "no such stored secret" — the caller
-        turns that into a `deploy.no_source_credential` poll failure. The
-        value lives in a local and never reaches a log, an event or argv.
+        the ROW's project scope -- D-P40-9 -- then the shared scope only when
+        the reference names it), minus the `secret.shared_referenced` row: a
+        poll repeats every minute and is not an access event. The project
+        scope follows the redeploy, which runs as the row's owner (F27): it is
+        read only for a NULL-owner row or a project that owner owns, so a row
+        adopted into another token's project never sends that project's token.
+        `None` means "no such stored secret" — the caller turns that into a
+        `deploy.no_source_credential` poll failure. The value lives in a local
+        and never reaches a log, an event or argv.
         """
+        project_id = job.project_id
+        if project_id is not None and job.submitted_by_token is not None:
+            project = await self._queries.get_project(project_id)
+            # ponytail: an admin-role owner's redeploy also reads a foreign
+            # project; the probe does not, so that rare row fails closed here.
+            if project is None or project.submitted_by_token != job.submitted_by_token:
+                project_id = None
         res = walk_secret_ref(
             token_ref,
-            service_env=lambda: load_scoped(self._secrets, name, job.project_id)[0],
+            service_env=lambda: load_scoped(self._secrets, name, project_id)[0],
             shared_env=lambda: self._secrets.load(SHARED_SCOPE),
         )
         return res.value
@@ -568,7 +601,7 @@ class GitWatchController:
                 return None, False
             return token, True
         try:
-            token = self._resolve_token(job, name, str(token_ref))
+            token = await self._resolve_token(job, name, str(token_ref))
         except SecretDecryptError:
             await self._poll_failed(job, name, "secret.decrypt_failed")
             return None, False

@@ -275,6 +275,17 @@ def test_delete_database_admin_force_skips_checker():
     assert q.delete_service_checked.await_args.args[1] is None
 
 
+def test_only_an_admin_delete_drops_the_ai_token_limit():
+    """An owner's delete keeps the limit: delete + redeploy must not lift a ceiling (D-BUD-3)."""
+    for headers, owner, dropped in ((_auth(), "tok-admin", True), (_auth_sub(), "tok-sub", False)):
+        q = _queries(_db_svc(owner=owner), workloads=[])
+        client = TestClient(
+            _app(runtime=FakeRuntime([]), queries=q, data_dir="/tmp"), raise_server_exceptions=False
+        )
+        assert client.delete("/services/db-a?purge=data", headers=headers).status_code == 200
+        assert q.delete_service_checked.await_args.kwargs["drop_ai_budget"] is dropped
+
+
 def test_delete_database_guard_rerun_restores_running():
     """A dependent appearing during teardown → 409 AND desired_state restored.
 
@@ -612,16 +623,64 @@ async def test_startup_sweep_skips_when_real_root_present(tmp_path):
     assert (tmp_path / "services" / ".trash-pg-abcd1234").is_dir()  # not consumed
 
 
+async def test_startup_sweep_never_restores_a_service_tombstone(tmp_path):
+    """A partial-purge tombstone is not grafted onto a stopped same-name service row."""
+    (tmp_path / "services" / ".trash-app-abcd1234").mkdir(parents=True)
+
+    q = AsyncMock()
+    q.list_workload_configs = AsyncMock(
+        return_value=[
+            {"id": "svc-b", "kind": "service", "service_name": "app", "desired_state": "stopped"}
+        ]
+    )
+    await _sweep_data_tombstones(q, tmp_path)
+
+    assert (tmp_path / "services" / ".trash-app-abcd1234").is_dir()
+    assert not (tmp_path / "services" / "app").exists()
+
+
+async def test_startup_sweep_never_restores_a_purge_remainder_onto_a_database(tmp_path):
+    """An app's `.purged-` remainder never seeds a stopped same-name database (Codex, #285)."""
+    (tmp_path / "services" / ".purged-app-abcd1234").mkdir(parents=True)
+
+    q = AsyncMock()
+    q.list_workload_configs = AsyncMock(
+        return_value=[
+            {"id": "db-b", "kind": "database", "service_name": "app", "desired_state": "stopped"}
+        ]
+    )
+    await _sweep_data_tombstones(q, tmp_path)
+
+    assert (tmp_path / "services" / ".purged-app-abcd1234").is_dir()
+    assert not (tmp_path / "services" / "app").exists()
+
+
+def test_a_purge_remainder_is_not_a_live_recovery_tombstone(tmp_path):
+    """A database delete is not aborted by an earlier app's `.purged-` remainder."""
+    from nerdit.daemon.service_purge import _has_live_tombstone
+
+    (tmp_path / "services" / ".purged-app-abcd1234").mkdir(parents=True)
+    assert _has_live_tombstone(tmp_path / "services", "app") is False
+    (tmp_path / "services" / ".trash-app-abcd1234").mkdir()
+    assert _has_live_tombstone(tmp_path / "services", "app") is True
+
+
 def test_orphan_data_dir_names_tombstone_aware():
     """Orphan computation lists a row-less tombstone and skips a live-row one."""
     dir_names = [
         "pg",  # live plain dir — not orphan
         ".trash-pg-abcd1234",  # base 'pg' is live — skipped
         ".trash-old-deadbeef",  # base 'old' is gone — orphan
+        ".purged-pg-deadbeef",  # purge remainder, base 'pg' is live — skipped
+        ".purged-old-deadbeef",  # purge remainder, base 'old' is gone — orphan
         "gone",  # plain dir, no live row — orphan
     ]
     live = {"pg"}
-    assert _orphan_data_dir_names(dir_names, live) == [".trash-old-deadbeef", "gone"]
+    assert _orphan_data_dir_names(dir_names, live) == [
+        ".purged-old-deadbeef",
+        ".trash-old-deadbeef",
+        "gone",
+    ]
 
 
 # --- image purge over a protected set (real DELETE route) --------------------
@@ -703,9 +762,9 @@ def _app(*, runtime, queries, data_dir) -> FastAPI:
 
 def test_image_purge_spares_other_live_repo():
     detailed = [
-        {"repo_tag": "nerdit-app/a:1", "id": "a1", "size_bytes": 5},
-        {"repo_tag": "nerdit-app/a:2", "id": "a2", "size_bytes": 5},
-        {"repo_tag": "nerdit-app/b:1", "id": "b1", "size_bytes": 5},
+        {"repo_tag": "nerdit-app/a:1", "id": "a1", "size_bytes": 5, "instance": "default"},
+        {"repo_tag": "nerdit-app/a:2", "id": "a2", "size_bytes": 5, "instance": "default"},
+        {"repo_tag": "nerdit-app/b:1", "id": "b1", "size_bytes": 5, "instance": "default"},
     ]
     other = {
         "id": "svc-b",
@@ -738,6 +797,25 @@ def test_image_purge_spares_other_live_repo():
     assert body["purged"]["images"]["skipped"] == []
     # The other live repo's tag was spared entirely.
     assert "nerdit-app/b:1" not in runtime.removed
+
+
+def test_image_purge_spares_a_sibling_instance_and_unlabelled_tags():
+    """F46: a co-located daemon's same-name tag is not ours; like the GC, neither
+    is an unlabelled one."""
+    detailed = [
+        {"repo_tag": "nerdit-app/a:1", "id": "a1", "size_bytes": 5, "instance": "default"},
+        {"repo_tag": "nerdit-app/a:2", "id": "a2", "size_bytes": 5, "instance": "sibling"},
+        {"repo_tag": "nerdit-app/a:3", "id": "a3", "size_bytes": 5},
+    ]
+    runtime = FakeRuntime(detailed)
+    q = _queries(_svc(), workloads=[])
+    client = TestClient(
+        _app(runtime=runtime, queries=q, data_dir="/tmp"), raise_server_exceptions=False
+    )
+
+    body = client.delete("/services/svc-a?purge=images", headers=_auth()).json()
+    assert body["purged"]["images"]["removed"] == ["nerdit-app/a:1"]
+    assert runtime.removed == ["nerdit-app/a:1"]
 
 
 def test_image_purge_never_targets_model_rows():
@@ -792,12 +870,20 @@ def test_purge_data_failure_is_recovered_by_gc(tmp_path, monkeypatch):
 
     body = client.delete("/services/svc-d?purge=data", headers=_auth()).json()
     assert body["purged"]["data"] is False  # the rmtree failed, honestly reported
-    assert (tmp_path / "services" / "doomed").is_dir()  # data survived the failed purge
-
-    # Recovery: GC (opt-in orphan data) reclaims the now-orphan dir.
-    gc = client.post("/api/system/gc", headers=_auth(), json={"include_orphan_data": True}).json()
-    assert gc["orphan_data"]["removed"] == ["doomed"]
+    # The remainder left the canonical path (a same-name deploy never mounts it).
     assert not (tmp_path / "services" / "doomed").exists()
+    (tombstone,) = (tmp_path / "services").iterdir()
+    assert tombstone.name.startswith(".purged-doomed-") and (tombstone / "blob").is_file()
+    assert _purge_audit_params(q, "service.purge_data") == {
+        "key": "services/doomed",
+        "purged": False,
+        "reason": "tombstoned",
+    }
+
+    # Recovery: GC (opt-in orphan data) reclaims the now-orphan tombstone.
+    gc = client.post("/api/system/gc", headers=_auth(), json={"include_orphan_data": True}).json()
+    assert gc["orphan_data"]["removed"] == [tombstone.name]
+    assert not tombstone.exists()
 
 
 # --- P20 run-race hook: unforced 409, forced kills the run -------------------
@@ -1180,6 +1266,77 @@ def test_purge_workspace_absent_tree_reports_false_not_500(tmp_path):
     }
 
 
+def test_purge_workspace_keeps_a_tree_another_token_owns(tmp_path):
+    """(F80) The row is not the tree's owner: purging it must not destroy the only
+    copy of somebody else's source. No admin bypass (the actor here is admin)."""
+    _seed_workspace(tmp_path, "a")
+    (tmp_path / "workspaces" / "a" / "meta.json").write_text(
+        '{"owner_token_id": "tok-victim"}', encoding="utf-8"
+    )
+    q = _queries(_svc(), workloads=[])
+    client = TestClient(
+        _app(runtime=FakeRuntime([]), queries=q, data_dir=tmp_path), raise_server_exceptions=False
+    )
+
+    resp = client.delete("/services/svc-a?purge=workspace", headers=_auth())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["purged"]["workspace"] is False
+    assert (tmp_path / "workspaces" / "a" / "tree" / "main.py").is_file()
+    assert _purge_audit_params(q, "service.purge_workspace") == {
+        "key": "workspaces/a",
+        "purged": False,
+        "reason": "owner_mismatch",
+    }
+
+
+@pytest.mark.parametrize(
+    ("sidecar", "owner"),
+    [
+        (None, "tok-admin"),
+        ("{not json", "tok-admin"),
+        ('{"owner_token_id": null}', None),
+        ('{"owner_token_id": null}', "tok-admin"),
+    ],
+    ids=["missing", "corrupt", "tokenless", "null-sidecar-own-admin-row"],
+)
+def test_purge_workspace_removes_an_unowned_or_matching_tree(tmp_path, sidecar, owner):
+    """A missing or corrupt sidecar keeps the remove path; `None == None` (the
+    tokenless install) is a match, and so is a NULL (admin-only) sidecar on the
+    acting admin's own row, the match strict deploy parity applies."""
+    _seed_workspace(tmp_path, "a")
+    meta = tmp_path / "workspaces" / "a" / "meta.json"
+    if sidecar is None:
+        meta.unlink()
+    else:
+        meta.write_text(sidecar, encoding="utf-8")
+    q = _queries(_svc(owner=owner), workloads=[])
+    client = TestClient(
+        _app(runtime=FakeRuntime([]), queries=q, data_dir=tmp_path), raise_server_exceptions=False
+    )
+
+    body = client.delete("/services/svc-a?purge=workspace", headers=_auth()).json()
+    assert body["purged"]["workspace"] is True
+    assert not (tmp_path / "workspaces" / "a").exists()
+
+
+def test_purge_workspace_keeps_a_null_sidecar_tree_under_a_submitters_row(tmp_path):
+    """The NULL-sidecar match is the acting ADMIN's own row only: a submitter's row
+    over an admin-only tree is the F80 shape and keeps the tree."""
+    _seed_workspace(tmp_path, "a")
+    (tmp_path / "workspaces" / "a" / "meta.json").write_text(
+        '{"owner_token_id": null}', encoding="utf-8"
+    )
+    q = _queries(_svc(owner="tok-sub"), workloads=[])
+    client = TestClient(
+        _app(runtime=FakeRuntime([]), queries=q, data_dir=tmp_path), raise_server_exceptions=False
+    )
+
+    resp = client.delete("/services/svc-a?purge=workspace", headers=_auth_sub())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["purged"]["workspace"] is False
+    assert _purge_audit_params(q, "service.purge_workspace")["reason"] == "owner_mismatch"
+
+
 def test_invalid_purge_hint_lists_workspace(tmp_path):
     """The ``service.invalid_purge`` hint auto-derives from ``_PURGE_TARGETS``."""
     q = _queries(_svc(), workloads=[])
@@ -1554,7 +1711,8 @@ def test_delete_purging_secrets_releases_the_claim_once_the_file_is_gone(tmp_pat
     q = _queries(_svc(owner="tok-sub"), workloads=[])
     _reclaiming_delete(q)
     app = _app(runtime=FakeRuntime([]), queries=q, data_dir=tmp_path)
-    app.state.secret_manager.exists = MagicMock(return_value=True)
+    mgr = app.state.secret_manager
+    mgr.exists = MagicMock(side_effect=lambda _name: not mgr.delete.called)
     client = TestClient(app, raise_server_exceptions=False)
 
     resp = client.delete("/services/svc-a", headers=_auth())  # default: secrets
@@ -1720,7 +1878,7 @@ async def test_first_secret_write_racing_delete_keeps_its_owners_claim(tmp_path,
             )
         request = Request({"type": "http", "app": app, "headers": []})
         request.state.principal = Principal(token_id="a", name="a", role=TokenRole.submitter)
-        job = _svc(owner="a", service_name="api--example")
+        job = _svc(owner="a", service_name="example")
         await queries.create_job(job)
         writer = asyncio.create_task(
             secret_scope.set_secret_values(request, job.service_name, {"PRIVATE": "synthetic"})
@@ -1751,3 +1909,142 @@ async def test_first_secret_write_racing_delete_keeps_its_owners_claim(tmp_path,
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await db.close()
+
+
+# --- F33/F112/F44: a surviving data dir keeps the name reserved ----------------
+
+
+@pytest.fixture
+async def kept_data(tmp_path):
+    """Real SQLite + SecretManager; token `a` owns service `app` with a data dir."""
+    from fastapi import Request
+
+    from nerdit.core.secrets import SecretManager
+    from nerdit.daemon.auth import Principal
+    from nerdit.db.database import Database
+    from nerdit.db.queries import Queries
+
+    db = Database(":memory:")
+    await db.connect()
+    await db.init_schema()
+    queries = Queries(db)
+    app = _app(runtime=FakeRuntime([]), queries=queries, data_dir=tmp_path)
+    app.state.secret_manager = SecretManager(tmp_path / "secrets")
+    reqs = {}
+    for tid in ("a", "b"):
+        await queries.create_api_token(
+            ApiToken(id=tid, name=tid, role=TokenRole.submitter, token_hash=hash_token(tid))
+        )
+        reqs[tid] = Request({"type": "http", "app": app, "headers": []})
+        reqs[tid].state.principal = Principal(token_id=tid, name=tid, role=TokenRole.submitter)
+    job = _svc(owner="a", id="svc-app", service_name="app", name="app")
+    await queries.create_job(job)
+    root = tmp_path / "services" / "app"
+    (root / "vol").mkdir(parents=True)
+    (root / "vol" / "blob").write_bytes(b"owner-a")
+    try:
+        yield SimpleNamespace(queries=queries, req=reqs, job=job, root=root, db=db)
+    finally:
+        await db.close()
+
+
+def _replacement(owner: str, job_id: str) -> Job:
+    return _svc(owner=owner, id=job_id, service_name="app", name="app")
+
+
+async def test_default_delete_keeps_the_name_while_its_data_survives(kept_data):
+    from nerdit.daemon.routes.secrets import delete_all_secrets
+    from nerdit.db.queries import ServiceNameClaimed
+
+    env = kept_data
+    result = await services_mod.delete_service(env.req["a"], env.job.id, purge="secrets")
+    assert result.purged.secrets is True and (env.root / "vol" / "blob").is_file()
+    assert (await env.queries.get_secret_claim("app")).token_id == "a"
+    with pytest.raises(ServiceNameClaimed):
+        await env.queries.reserve_service_for_token(_replacement("b", "svc-b"))
+    # The owner's `secrets rm` does not hand the data over either.
+    await delete_all_secrets(env.req["a"], "app")
+    assert (await env.queries.get_secret_claim("app")).token_id == "a"
+    # The owner redeploys onto its own data (the reserve consumes the claim).
+    await env.queries.reserve_service_for_token(_replacement("a", "svc-a2"))
+    assert await env.queries.get_secret_claim("app") is None
+
+    # A clean `secrets,data` purge leaves nothing to reserve. (The redeploy's
+    # project row still reserves `app` until `DELETE /projects`.)
+    result = await services_mod.delete_service(env.req["a"], "svc-a2", purge="secrets,data")
+    assert result.purged.data is True and not env.root.exists()
+    assert await env.queries.get_secret_claim("app") is None
+
+
+async def _audited(db, action: str) -> dict:  # noqa: ANN001
+    cursor = await db.conn.execute(
+        "SELECT params_redacted FROM audit_log WHERE action = ? ORDER BY id DESC", (action,)
+    )
+    return json.loads((await cursor.fetchone())[0])
+
+
+async def test_partial_data_purge_tombstones_the_remainder_and_keeps_the_claim(
+    kept_data, monkeypatch
+):
+    from nerdit.db.queries import ServiceNameClaimed
+
+    env = kept_data
+
+    def _root_owned(path, *a, **k):  # noqa: ANN001, ANN002, ANN003
+        raise PermissionError("root-owned file")
+
+    monkeypatch.setattr(services_mod.shutil, "rmtree", _root_owned)
+    result = await services_mod.delete_service(env.req["a"], env.job.id, purge="secrets,data")
+
+    assert result.purged.data is False
+    assert not env.root.exists()
+    (tombstone,) = env.root.parent.iterdir()
+    assert tombstone.name.startswith(".purged-app-") and (tombstone / "vol" / "blob").is_file()
+    assert await _audited(env.db, "service.purge_data") == {
+        "key": "services/app",
+        "purged": False,
+        "reason": "tombstoned",
+    }
+    assert (await env.queries.get_secret_claim("app")).token_id == "a"
+    with pytest.raises(ServiceNameClaimed):
+        await env.queries.reserve_service_for_token(_replacement("b", "svc-b"))
+    await env.queries.reserve_service_for_token(_replacement("b", "svc-b"), admin=True)
+
+
+async def test_failed_tombstone_rename_keeps_the_root_and_the_claim(kept_data, monkeypatch):
+    env = kept_data
+    real_rename = services_mod.os.rename
+
+    def _rename(src, dst, *a, **k):  # noqa: ANN001, ANN002, ANN003
+        if str(dst).rpartition("/")[2].startswith(".purged-"):
+            raise OSError("cross-device")
+        return real_rename(src, dst, *a, **k)
+
+    monkeypatch.setattr(services_mod.shutil, "rmtree", MagicMock(side_effect=OSError("busy")))
+    monkeypatch.setattr(services_mod.os, "rename", _rename)
+    result = await services_mod.delete_service(env.req["a"], env.job.id, purge="secrets,data")
+
+    assert result.purged.data is False and (env.root / "vol" / "blob").is_file()
+    assert await _audited(env.db, "service.purge_data") == {
+        "key": "services/app",
+        "purged": False,
+    }
+    assert (await env.queries.get_secret_claim("app")).token_id == "a"
+
+
+async def test_data_purge_that_frees_the_name_audits_it_free(kept_data):
+    """`secrets_reclaimed` is stamped after the tail's release, so it reports the end state."""
+    env = kept_data
+    result = await services_mod.delete_service(env.req["a"], env.job.id, purge="data")
+    assert result.purged.data is True
+    assert await env.queries.get_secret_claim("app") is None
+    assert env.req["a"].state.audit_params["secrets_reclaimed"] is False
+
+
+async def test_symlinked_data_root_keeps_the_name_reserved(kept_data, tmp_path):
+    """Fail closed: `service_data_root` refuses a symlinked root, which counts as surviving."""
+    env = kept_data
+    shutil.rmtree(env.root)
+    env.root.symlink_to(tmp_path / "gone")  # dangling: `exists()` alone would say free
+    await services_mod.delete_service(env.req["a"], env.job.id, purge="secrets")
+    assert (await env.queries.get_secret_claim("app")).token_id == "a"

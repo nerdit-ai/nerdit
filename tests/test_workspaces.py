@@ -9,6 +9,7 @@ member, which fails loudly.
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import os
 import threading
@@ -575,6 +576,14 @@ def test_copy_carries_files_and_skips_tamper_and_symlinks(tmp_path):
     assert (dest / "src" / "b.py").read_text(encoding="utf-8") == "2"
 
 
+def test_copy_creates_the_snapshot_root_0700_whatever_the_umask(tmp_path, umask_022):
+    """F83: the root blocks traversal even when `upload_dir` is not private."""
+    _write(tmp_path, {"src/main.py": "ok"})
+    copy_workspace(tree_root(tmp_path, NAME), tmp_path / "uploads" / "ctx")
+    assert (tmp_path / "uploads").stat().st_mode & 0o777 == 0o700  # a removed upload_dir
+    assert (tmp_path / "uploads" / "ctx").stat().st_mode & 0o777 == 0o700
+
+
 def test_copy_empty_tree_raises_workspace_empty(tmp_path):
     ensure_workspace_dirs(tmp_path, NAME)
     tree = tree_root(tmp_path, NAME)
@@ -596,6 +605,16 @@ async def test_workspace_lock_registry():
     async with lock:
         assert workspace_lock("app-a").locked()
     assert not lock.locked()
+    # (F82) An idle lock nobody references is dropped; the registry stays bounded.
+    del lock
+    gc.collect()
+    assert "app-a" not in workspaces._WORKSPACE_LOCKS
+    assert "app-b" not in workspaces._WORKSPACE_LOCKS
+    # A held lock survives collection: a second caller must get the same lock.
+    held = workspace_lock("x")
+    async with held:
+        gc.collect()
+        assert workspace_lock("x") is held
 
 
 async def test_settled_to_thread_waits_for_cancelled_worker():

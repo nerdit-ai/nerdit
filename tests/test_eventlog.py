@@ -92,6 +92,11 @@ def test_event_types_pinned():
             "license.installed",
             "license.removed",
             "license.rejected",
+            # App schedules: a run that failed, timed out or found no app.
+            "schedule.run_failed",
+            # The AI gateway monthly limit: 80 % reached, then refused.
+            "ai.budget.warning",
+            "ai.budget.exceeded",
             "daemon.started",
             "daemon.stopping",
         }

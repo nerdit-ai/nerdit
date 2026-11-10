@@ -19,6 +19,8 @@ from nerdit.db.queries import (
     ServiceNameTaken,
 )
 
+pytestmark = pytest.mark.usefixtures("live_tokens")
+
 
 def _service_job(
     name: str = "svc",
@@ -694,6 +696,69 @@ async def test_list_service_endpoints_bad_cursor_raises(queries):
         await queries.list_service_endpoints(cursor="not!valid!base64")
 
 
+# --- Security lot 10A (F11/F81): only a serving container is routable ---------
+
+# Zero microseconds: isoformat() drops them, the spelling julianday() must absorb.
+_LAUNCHED = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+_LATER = datetime(2026, 1, 1, 12, 0, 0, 500000, tzinfo=UTC)
+
+
+async def _restarting(queries, name: str, *, started: datetime, exited: datetime | None) -> Job:
+    """Replay the controller's writes: launch, optional exit stamp, then `restarting`."""
+    job = await _mk_endpoint(queries, name)
+    await queries.update_job_status(job.id, JobStatus.running, started_at=started)
+    if exited is not None:
+        await queries.record_service_exit(job.id, exited)
+    await queries.update_job_status(job.id, JobStatus.restarting)
+    return job
+
+
+async def test_active_routes_admit_only_a_serving_container(queries):
+    for name, status in (
+        ("up", JobStatus.running),
+        ("sick", JobStatus.degraded),
+        ("gone", JobStatus.failed),
+        ("off", JobStatus.stopped),
+        ("new", JobStatus.building),
+    ):
+        await _mk_endpoint(queries, name, status=status)
+    # Redeploy/restart: the launched container keeps serving under `restarting`,
+    # including after an older crash it was relaunched from.
+    await _restarting(queries, "redeploy", started=_LAUNCHED, exited=None)
+    await _restarting(queries, "relaunched", started=_LATER, exited=_LAUNCHED)
+    # Crash backoff: the exit postdates the launch, so the loopback port is free.
+    await _restarting(queries, "crashed", started=_LAUNCHED, exited=_LATER)
+    # A crashed cutover-promoted green still names its ephemeral port.
+    await _restarting(queries, "green", started=_LAUNCHED, exited=_LATER)
+    await queries.set_endpoint_active_port("green", 15000)
+    # A launch that failed before any start fails closed.
+    never = await _mk_endpoint(queries, "never", status=JobStatus.restarting)
+    await queries.record_service_exit(never.id, _LAUNCHED)
+
+    routes = {r.service_name for r in await queries.list_active_service_routes()}
+    assert routes == {"up", "sick", "redeploy", "relaunched"}
+
+
+async def test_routes_and_hosted_resolver_share_one_routable_predicate(queries, monkeypatch):
+    """Both queries read the shared constant; an inline copy would ignore the patch."""
+    from nerdit.db.queries import _base, services, shares
+
+    job = await _mk_endpoint(queries, "web")
+    await queries.set_service_share("web", "public", job_id=job.id)
+    host = "web--box.nodes.test"
+
+    async def routed() -> tuple[bool, bool]:
+        routes = await queries.list_active_service_routes()
+        app = await queries.resolve_shared_app("node", "web", host, job.id, "public", host, None)
+        return bool(routes), app is not None
+
+    assert services.ROUTABLE_JOB_SQL is shares.ROUTABLE_JOB_SQL is _base.ROUTABLE_JOB_SQL
+    assert await routed() == (True, True)
+    for module in (services, shares):
+        monkeypatch.setattr(module, "ROUTABLE_JOB_SQL", "(0 = 1)")
+    assert await routed() == (False, False)
+
+
 # --- list_workload_configs (P14 WP-0) ----------------------------------------
 
 
@@ -787,6 +852,37 @@ async def test_replace_crash_tail_tail_read_is_oldest_first(queries):
     await queries.replace_crash_tail(job.id, ["a", "b", "c"])
     entries = await queries.get_logs(job.id, tail=2)
     assert [e.message for e in entries] == ["b", "c"]
+
+
+# --- (security lot 8 / D-F114) per-job stdout cap ------------------------------
+
+
+async def test_append_logs_keep_prunes_only_the_written_stream(queries):
+    from nerdit.db.models import LogStream
+
+    job = _service_job("svc-cap")
+    await queries.create_job(job)
+    await queries.replace_crash_tail(job.id, ["boom"])
+    await queries.append_logs(job.id, ["a", "b", "c", "d"], LogStream.stdout)
+    await queries.append_logs(job.id, ["e"], LogStream.stdout, keep=3)
+    entries = await queries.get_logs(job.id)
+    assert [(e.stream, e.message) for e in entries] == [
+        (LogStream.crash, "boom"),
+        (LogStream.stdout, "c"),
+        (LogStream.stdout, "d"),
+        (LogStream.stdout, "e"),
+    ]
+
+
+@pytest.mark.parametrize("keep", [None, 0])
+async def test_append_logs_without_keep_deletes_nothing(queries, keep):
+    from nerdit.db.models import LogStream
+
+    job = _service_job(f"svc-uncapped-{keep}")
+    await queries.create_job(job)
+    await queries.append_logs(job.id, ["a", "b", "c"], LogStream.stdout)
+    await queries.append_logs(job.id, ["d"], LogStream.stdout, keep=keep)
+    assert [e.message for e in await queries.get_logs(job.id)] == ["a", "b", "c", "d"]
 
 
 # --- P37 last_dump patch guard -------------------------------------------------

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import shutil
 import stat
 import threading
 from collections.abc import Callable
@@ -20,6 +21,19 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from nerdit.config.settings import RetentionSettings
 
 logger = logging.getLogger(__name__)
+
+
+def free_bytes_for(root: Path) -> int:
+    """Free bytes on the filesystem that will hold *root*, creating nothing: climbs
+    to the nearest existing ancestor (same filesystem in every daemon layout).
+    """
+    probe = root
+    while not probe.exists():
+        parent = probe.parent
+        if parent == probe:  # reached the filesystem root; nothing left to climb
+            break
+        probe = parent
+    return shutil.disk_usage(probe).free
 
 
 def du_bytes(path: Path) -> int:

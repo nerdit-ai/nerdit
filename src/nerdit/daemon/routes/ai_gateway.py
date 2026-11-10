@@ -1,4 +1,4 @@
-"""The machine AI gateway's control surface: aliases, virtual keys, usage.
+"""The machine AI gateway's control surface: aliases, virtual keys, usage, monthly limits.
 
 The gateway itself is a separate listener (`core/ai_gateway`); these routes
 only read and write its SQLite rows, so they answer while the gateway is off
@@ -7,19 +7,28 @@ only read and write its SQLite rows, so they answer while the gateway is off
 * Reads (any authenticated principal): the state view, the aliases, the key
   metadata and the usage aggregates. No view carries a secret value, a
   virtual key or its hash: an alias shows its `api_key_ref` (a name).
-* The provider model list (`POST /ai-gateway/providers/models`) takes
-  submitter or admin like a write: it spends one provider call with a
-  shared-scope key that never leaves the machine (the console's model picker).
+* The provider model list (`POST /ai-gateway/providers/models`) is gated like
+  a write: it spends one provider call with a shared-scope key that never
+  leaves the machine (the console's model picker).
   A POST so the ref travels in the body, not in access logs; it changes
   nothing, so no `Idempotency-Key`, but it is audited (host + ref name).
-* Writes take submitter or admin (0.8.3, D-P31-5): an alias only references a
-  shared secret a submitter's own deploy already receives, and a hosted box's
-  tunnel principal is submitter-capped. Daemon config stays admin. `PUT` needs
-  an `Idempotency-Key`. Audit params carry the
-  alias, provider, model, the base_url HOST and the ref name, never a value.
+* Writes take admin or an UNSCOPED submitter (D-P31-5: a hosted box's tunnel
+  principal is submitter-capped); an alias reaches every app, so a service- or
+  project-scoped token gets the scope denial. An alias is owned by the token
+  that created it: replacing or removing another token's alias needs admin.
+  An alias from before ownership (NULL owner) stays writable by any such
+  writer, and its next writer becomes its owner: a hosted box has no admin to
+  rescue it. Daemon config stays admin. `PUT` needs an `Idempotency-Key`.
+  Audit params carry the alias, provider, model, the base_url HOST and the
+  ref name, never a value or a token id.
+* Monthly token limits (D-BUD-3): raising or removing one takes admin or the
+  cloud principal carrying `x-nerdit-cloud-control: ai-budget`; a submitter
+  may only lower the limit in force on its own apps.
 * `base_url` is the anti-SSRF gate: https to a host that resolves to public
   addresses only, or plain http to loopback / the models bridge (a local
-  OpenAI-compatible server). Resolved once, at write time.
+  OpenAI-compatible server). A non-admin may only name a host in
+  `[ai_gateway].allowed_provider_hosts` or a local server. Checked once, at
+  write time: a stored alias is not re-checked when DNS or the list changes.
 """
 
 from __future__ import annotations
@@ -33,21 +42,42 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from nerdit.config.project import AI_GATEWAY_ALIAS_HINT, AI_GATEWAY_ALIAS_RE, SECRET_REF_RE
+from nerdit.config.settings import admin_tcp_port
 from nerdit.core.ai_gateway.proxy import ProviderKeyError, provider_key
 from nerdit.core.jobconfig import parse_job_config
 from nerdit.daemon.audit import audit_params
-from nerdit.daemon.auth import require_owner_or_admin, require_role
+from nerdit.daemon.auth import (
+    current_principal,
+    may_manage_job,
+    may_raise_ai_budget,
+    owner_denial,
+    require_owner_or_admin,
+    require_role,
+)
 from nerdit.daemon.errors import NerditError
 from nerdit.daemon.schemas._base import StrictRequestModel
-from nerdit.daemon.secret_scope import secret_manager
+from nerdit.daemon.secret_scope import (
+    reject_app_referenced,
+    reject_reserved_shared_refs,
+    require_machine_writer,
+    secret_manager,
+)
 from nerdit.db.enums import JobKind
 from nerdit.db.models import TokenRole
+from nerdit.db.queries.ai_gateway import SQLITE_MAX_INT, ai_route_writable, utc_month
 from nerdit.db.rows import AiGatewayKey, AiGatewayRoute, AiGatewayUsage
 
 router = APIRouter()
+
+# What a scoped token's denial names: an alias belongs to no single service.
+_GATEWAY_TARGET = "ai-gateway"
+# The owner an id-less admin (LOCAL, LEGACY_ADMIN) records. NULL would mark an
+# alias from before ownership, which any writer may claim. No real token id
+# is `admin:` (12-char ids, or `link:<node_id>`), so only an admin passes.
+_ADMIN_OWNER = "admin:"
 
 
 class AiGatewayView(BaseModel):
@@ -197,9 +227,41 @@ def _local_ips(request: Request) -> set[ipaddress.IPv4Address | ipaddress.IPv6Ad
     return out
 
 
+def _names_local(request: Request, host: str) -> bool:
+    """Whether `host` is an IP literal, `localhost` or the bridge host (no outside DNS answers)."""
+    models = request.app.state.settings.models
+    if host in ("localhost", models.bridge_bind_ip, models.bridge_advertise_host):
+        return True
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
 def _resolve(host: str, port: int) -> list[str]:
     """Every address `host` resolves to (a seam for tests)."""
     return [str(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+
+
+def _require_provider_host(request: Request, host: str) -> None:
+    """403 unless the caller is admin or `host` is in `[ai_gateway].allowed_provider_hosts`.
+
+    A `*.` entry matches one or more labels below it, never its apex.
+    """
+    if current_principal(request).is_admin:
+        return
+    name = host.removesuffix(".")
+    for entry in request.app.state.settings.ai_gateway.allowed_provider_hosts:
+        if name.endswith(entry[1:]) if entry.startswith("*.") else name == entry:
+            return
+    raise NerditError(
+        403,
+        "ai_gateway.provider_host_forbidden",
+        f"Provider host '{host}' is not allowed for this token.",
+        hint="An admin may use any host, or add it to [ai_gateway].allowed_provider_hosts "
+        "(then restart the daemon).",
+    )
 
 
 def _url_error(message: str) -> NerditError:
@@ -212,13 +274,21 @@ def _url_error(message: str) -> NerditError:
     )
 
 
-async def _check_base_url(request: Request, url: str) -> str:
+async def _check_base_url(request: Request, url: str, ref_key: str) -> str:
     """Refuse anything but https to public addresses or http to loopback / the bridge.
 
-    Returns the host (the only part of the URL audit params carry). Messages
-    name the host at most, never the URL (it could carry a pasted credential).
+    A non-admin may name a local server or an `[ai_gateway].allowed_provider_hosts`
+    host only: any other host is a 403 `ai_gateway.provider_host_forbidden`
+    whether it resolves or not, so the answer is no resolver oracle; a listed
+    host keeps every 422 below. A non-admin's local server must be named by an
+    IP literal, `localhost` or the bridge host: the proxy re-resolves on every
+    call, so a name that answers loopback now could send the key to a host of
+    its own later. A local server is judged by `_check_local`. Returns the host
+    (the only part of the URL audit params carry). Messages name the host at
+    most, never the URL (it could carry a pasted credential).
     ponytail: resolved once at write time, so DNS rebinding after the write is
-    out of reach; pin the resolved IPs on the route if that ever matters.
+    out of the SSRF check's reach; pin the resolved IPs on the route if that
+    ever matters.
     """
     try:
         parts = urlsplit(url)
@@ -239,24 +309,20 @@ async def _check_base_url(request: Request, url: str) -> str:
             _resolve, host, port or (443 if parts.scheme == "https" else 80)
         )
     except (OSError, UnicodeError):
-        raise _url_error(f"base_url host '{host}' does not resolve.") from None
+        addrs = []
     local = _local_ips(request)
     ips = []
     for raw in addrs:
         ip = ipaddress.ip_address(raw.split("%", 1)[0])
         mapped = getattr(ip, "ipv4_mapped", None)
         ips.append(mapped or ip)
+    named_local = current_principal(request).is_admin or _names_local(request, host)
+    if named_local and ips and all(ip.is_loopback or ip in local for ip in ips):
+        await _check_local(request, port or (443 if parts.scheme == "https" else 80), ref_key)
+        return host
+    _require_provider_host(request, host)
     if not ips:
         raise _url_error(f"base_url host '{host}' does not resolve.")
-    if all(ip.is_loopback or ip in local for ip in ips):
-        settings = request.app.state.settings
-        admin_port = settings.proxy.admin_addr.rpartition(":")[2]
-        own = {settings.daemon.port, settings.ai_gateway.port}
-        if admin_port.isdigit():
-            own.add(int(admin_port))
-        if (port or (443 if parts.scheme == "https" else 80)) in own:
-            raise _url_error("base_url must not point at the daemon's own listeners.")
-        return host
     if any(not ip.is_global for ip in ips):
         raise _url_error(
             f"base_url host '{host}' resolves to a private, link-local or reserved address."
@@ -264,6 +330,25 @@ async def _check_base_url(request: Request, url: str) -> str:
     if parts.scheme != "https":
         raise _url_error(f"base_url host '{host}' needs https.")
     return host
+
+
+async def _check_local(request: Request, port: int, ref_key: str) -> None:
+    """Refuse the daemon's own listeners, and a reserved key to a non-admin's local server.
+
+    That server receives the key in clear, so a key the daemon reserves answers
+    422 `secret.reserved_for_daemon` unless only the caller's own aliases name
+    it (the caller could delete them and reference the key from an app).
+    """
+    settings = request.app.state.settings
+    own = {settings.daemon.port, settings.ai_gateway.port}
+    admin_port = admin_tcp_port(settings.proxy.admin_addr)  # None on the unix socket
+    if admin_port is not None:
+        own.add(admin_port)
+    if port in own:
+        raise _url_error("base_url must not point at the daemon's own listeners.")
+    principal = current_principal(request)
+    if not principal.is_admin:
+        await reject_reserved_shared_refs(request, [ref_key], skip_owner=principal.token_id)
 
 
 def _check_ref(ref: str) -> str:
@@ -324,12 +409,16 @@ async def list_ai_routes(request: Request) -> AiRouteList:
 async def set_ai_route(
     request: Request, alias: str, body: AiRouteSetRequest
 ) -> AiRouteWriteResponse:
-    """Create or replace an alias (submitter or admin; `Idempotency-Key` required).
+    """Create or replace an alias (admin or unscoped submitter; `Idempotency-Key` required).
 
+    The creating token owns the alias; another token's alias answers the
+    owner 403 unless the caller is admin (who leaves the owner as it is).
     Answers 200 with `enabled: false` while the gateway is off: the alias is
-    stored and serves once `[ai_gateway]` is enabled.
+    stored and serves once `[ai_gateway]` is enabled. A key an app references
+    answers 409 `secret.in_use_by_app`; a non-admin's local server on a key the
+    daemon reserves, 422 `secret.reserved_for_daemon`.
     """
-    require_role(request, TokenRole.submitter, TokenRole.admin)
+    principal = require_machine_writer(request, mint=True, target=_GATEWAY_TARGET)
     _check_alias(alias)
     host: str | None = None
     ref_key: str | None = None
@@ -352,7 +441,7 @@ async def set_ai_route(
                 "provider 'api' requires api_key_ref (a ${secrets.shared.KEY} reference).",
             )
         ref_key = _check_ref(body.api_key_ref)
-        host = await _check_base_url(request, body.base_url)
+        host = await _check_base_url(request, body.base_url, ref_key)
     request.state.audit_params = audit_params(
         {
             "alias": alias,
@@ -362,6 +451,8 @@ async def set_ai_route(
             "api_key_ref_name": ref_key,
         }
     )
+    # F48 mirror: a key an app already reads must not become a gateway provider key.
+    await reject_app_referenced(request, [ref_key])
     if not request.headers.get("Idempotency-Key"):
         raise NerditError(
             400,
@@ -376,7 +467,11 @@ async def set_ai_route(
         model=body.model,
         base_url=body.base_url,
         api_key_ref=body.api_key_ref,
+        owner_token_id=principal.token_id or _ADMIN_OWNER,
+        admin=principal.is_admin,
     )
+    if created is None:
+        raise owner_denial()
     route = await queries.get_ai_route(alias)
     if route is None:  # deleted between the upsert and the read
         raise NerditError(409, "ai_gateway.conflict", f"Alias '{alias}' changed; retry.")
@@ -389,16 +484,21 @@ async def remove_ai_route(
     alias: str,
     force: bool = Query(False, description="Remove even if a running app uses the alias."),
 ) -> dict:
-    """Remove an alias (submitter or admin).
+    """Remove an alias (admin, its owner, or any unscoped submitter if it predates ownership).
 
-    409 while a running app's `[ai.*]` uses it, unless `force`.
+    The owner 403 comes before the in-use check, so a stranger never sees which
+    apps use the alias. 409 while a running app's `[ai.*]` uses it, unless `force`.
     """
-    require_role(request, TokenRole.submitter, TokenRole.admin)
+    principal = require_machine_writer(request, mint=True, target=_GATEWAY_TARGET)
     _check_alias(alias)
     request.state.audit_params = audit_params({"alias": alias, "force": force})
     queries = request.app.state.queries
-    if await queries.get_ai_route(alias) is None:
+    route = await queries.get_ai_route(alias)
+    if route is None:
         raise NerditError(404, "not_found", f"No AI gateway alias '{alias}'.")
+    token_id = principal.token_id or _ADMIN_OWNER
+    if not ai_route_writable(route.owner_token_id, token_id, admin=principal.is_admin):
+        raise owner_denial()
     users = await _aliases_in_use(request, alias)
     if users and not force:
         raise NerditError(
@@ -408,7 +508,9 @@ async def remove_ai_route(
             hint="Point those apps at another alias first, or pass ?force=true "
             "(their AI calls then answer 404 alias_not_found).",
         )
-    await queries.delete_ai_route(alias)
+    # Re-judged under the write lock: a NULL-owner alias may be claimed meanwhile.
+    if await queries.delete_ai_route(alias, token_id=token_id, admin=principal.is_admin) is None:
+        raise owner_denial()
     return {"alias": alias, "deleted": True, "used_by": users}
 
 
@@ -465,7 +567,7 @@ def _provider_error(message: str) -> NerditError:
 async def list_ai_provider_models(
     request: Request, body: AiProviderModelsRequest
 ) -> AiProviderModelList:
-    """The model ids a provider offers (submitter or admin), before an alias exists.
+    """The model ids a provider offers (admin or unscoped submitter), before an alias exists.
 
     The daemon calls `GET {base_url}/models` with the referenced shared-scope
     key, so a console or agent can offer a model picker while the key stays on
@@ -473,14 +575,15 @@ async def list_ai_provider_models(
     A POST carrying a body (not a query string, which access logs would keep)
     that changes nothing: no `Idempotency-Key`, audited as
     `ai_gateway.provider_models_listed` with the host and the ref name.
-    Refusals: 422 as `set_ai_route`; 503 `secret_missing` / `secret_invalid`;
+    Refusals: 403 and 422 as `set_ai_route`, before the key is read or any call
+    leaves; 503 `secret_missing` / `secret_invalid`;
     502 `ai_gateway.provider_unreachable` / `ai_gateway.provider_error`
     (naming the host or the HTTP status, never the upstream text: it could echo
     the key).
     """
-    require_role(request, TokenRole.submitter, TokenRole.admin)
+    require_machine_writer(request, mint=True, target=_GATEWAY_TARGET)
     ref_key = _check_ref(body.api_key_ref)
-    host = await _check_base_url(request, body.base_url)
+    host = await _check_base_url(request, body.base_url, ref_key)
     request.state.audit_params = audit_params({"base_url_host": host, "api_key_ref_name": ref_key})
     try:
         key = provider_key(secret_manager(request), body.api_key_ref)
@@ -537,3 +640,182 @@ async def get_ai_usage(
     """Requests, tokens and upstream errors per (UTC day, service, alias)."""
     usage = await request.app.state.queries.list_ai_usage(service_name=service, days=days)
     return AiUsageList(days=days, usage=usage)
+
+
+# --- monthly token limits (D-BUD-1..7) ---------------------------------------------
+
+
+class AiBudgetView(BaseModel):
+    """One app's monthly token limit in force and its use this UTC month."""
+
+    service: str
+    tokens_month: int
+    used_tokens: int
+    month: str = Field(description="The UTC month counted, 'YYYY-MM'.")
+    state: Literal["ok", "warning", "exceeded"] = Field(
+        description="'warning' from 80 % of the limit; 'exceeded' once the gateway refuses (429)."
+    )
+    own: bool = Field(description="False when the machine default alone applies.")
+
+
+class AiBudgetList(BaseModel):
+    default_tokens_month: int = Field(description="The machine default; 0 = unlimited.")
+    budgets: list[AiBudgetView]
+
+
+class AiBudgetSetRequest(StrictRequestModel):
+    """The app's monthly token limit: prompt + completion tokens of every alias, per UTC month."""
+
+    tokens_month: StrictInt = Field(description="An integer > 0 (422 `ai_budget.invalid`).")
+
+
+class AiBudgetWriteResponse(BaseModel):
+    service: str
+    tokens_month: int
+    used_tokens: int
+
+
+class AiBudgetRemoveResponse(BaseModel):
+    service: str
+    removed: bool
+
+
+def _budget_state(used: int, limit: int) -> Literal["ok", "warning", "exceeded"]:
+    """The gateway's own thresholds (`Gateway.over_budget`)."""
+    if used >= limit:
+        return "exceeded"
+    return "warning" if used * 5 >= limit * 4 else "ok"
+
+
+def _raise_forbidden() -> NerditError:
+    return NerditError(
+        403,
+        "ai_budget.raise_forbidden",
+        "This token may only lower an app's monthly AI token limit, not raise or remove it.",
+        hint="Set it in the console, or ask an admin.",
+    )
+
+
+def _require_idempotency_key(request: Request) -> None:
+    if not request.headers.get("Idempotency-Key"):
+        raise NerditError(
+            400,
+            "idempotency_key_required",
+            "An AI token limit write requires an Idempotency-Key header.",
+            hint="Send a unique Idempotency-Key so the write is safe to retry.",
+        )
+
+
+async def _budget_service(request: Request, service: str) -> None:
+    """404 unless `service` names a service row (the path value is not echoed before)."""
+    job = await request.app.state.queries.get_service_by_name(service)
+    if job is None or job.kind is not JobKind.service:
+        raise NerditError(
+            404, "service.not_found", "No such service.", hint="nerdit ai budget list"
+        )
+    if not may_raise_ai_budget(request):
+        # A submitter lowers its own apps' limits only, like every service verb.
+        require_owner_or_admin(request, job)
+
+
+@router.get("/ai-gateway/budgets", response_model=AiBudgetList, operation_id="list_ai_budgets")
+async def list_ai_budgets(request: Request) -> AiBudgetList:
+    """Monthly token limits in force and this UTC month's use, per app.
+
+    An admin (or the console's cloud principal) sees every app; anyone else
+    its own. With a machine default every app is listed (`own: false` where
+    the default alone applies); without one, only apps with a limit.
+    """
+    queries = request.app.state.queries
+    default = request.app.state.settings.ai_gateway.default_tokens_month
+    month = utc_month()
+    own = await queries.list_ai_budgets()
+    used = await queries.ai_tokens_in_month(month)
+    every = may_raise_ai_budget(request)
+    budgets = []
+    for job in await queries.list_jobs(kind=JobKind.service):
+        name = job.service_name
+        if name is None or (name not in own and not default):
+            continue
+        if not every and not may_manage_job(request, job):
+            continue
+        limit = own.get(name, default)
+        spent = used.get(name, 0)
+        budgets.append(
+            AiBudgetView(
+                service=name,
+                tokens_month=limit,
+                used_tokens=spent,
+                month=month,
+                state=_budget_state(spent, limit),
+                own=name in own,
+            )
+        )
+    budgets.sort(key=lambda b: b.service)
+    return AiBudgetList(default_tokens_month=default, budgets=budgets)
+
+
+@router.put(
+    "/ai-gateway/budgets/{service}",
+    response_model=AiBudgetWriteResponse,
+    operation_id="set_ai_budget",
+)
+async def set_ai_budget(
+    request: Request, service: str, body: AiBudgetSetRequest
+) -> AiBudgetWriteResponse:
+    """Set an app's monthly token limit (`Idempotency-Key` required).
+
+    An admin, or the console's cloud principal, sets any value on any app. A
+    submitter sets a value at or below the limit in force (its own, else the
+    machine default; none in force means any value) on apps it owns, else 403
+    `ai_budget.raise_forbidden`: an agent cannot lift its own ceiling.
+    """
+    require_role(request, TokenRole.submitter, TokenRole.admin)
+    if not 0 < body.tokens_month <= SQLITE_MAX_INT:
+        raise NerditError(
+            422,
+            "ai_budget.invalid",
+            "tokens_month must be an integer above 0.",
+            hint="Tokens per UTC month, prompt + completion; remove a limit with "
+            "`nerdit ai budget rm` (admin).",
+        )
+    await _budget_service(request, service)
+    request.state.audit_params = audit_params(
+        {"service": service, "tokens_month": body.tokens_month, "previous": None}
+    )
+    _require_idempotency_key(request)
+    queries = request.app.state.queries
+    allowed, previous = await queries.set_ai_budget(
+        service,
+        body.tokens_month,
+        may_raise=may_raise_ai_budget(request),
+        default=request.app.state.settings.ai_gateway.default_tokens_month,
+    )
+    request.state.audit_params["previous"] = previous
+    if not allowed:
+        raise _raise_forbidden()
+    used = (await queries.ai_tokens_in_month(utc_month(), service)).get(service, 0)
+    return AiBudgetWriteResponse(service=service, tokens_month=body.tokens_month, used_tokens=used)
+
+
+@router.delete(
+    "/ai-gateway/budgets/{service}",
+    response_model=AiBudgetRemoveResponse,
+    operation_id="remove_ai_budget",
+)
+async def remove_ai_budget(request: Request, service: str) -> AiBudgetRemoveResponse:
+    """Remove an app's own monthly token limit (admin or the console's cloud principal).
+
+    The machine default, if any, applies again. `Idempotency-Key` required.
+    """
+    require_role(request, TokenRole.submitter, TokenRole.admin)
+    if not may_raise_ai_budget(request):
+        raise _raise_forbidden()
+    await _budget_service(request, service)
+    request.state.audit_params = audit_params(
+        {"service": service, "tokens_month": None, "previous": None}
+    )
+    _require_idempotency_key(request)
+    previous = await request.app.state.queries.remove_ai_budget(service)
+    request.state.audit_params["previous"] = previous
+    return AiBudgetRemoveResponse(service=service, removed=previous is not None)

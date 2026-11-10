@@ -21,6 +21,18 @@ _IN_PROGRESS_PHASES = frozenset({"queued", "building", "launching"})
 DEFAULT_INSTANCE_ID = "default"
 
 
+def _instance_id(settings: Any) -> str:
+    """This daemon's `[daemon].instance_id` — the image-GC and purge ownership scope.
+
+    A settings object with no `daemon` section (or an empty id, which the field
+    validator forbids in production) falls back to the same `"default"` the
+    setting itself does, so a single-daemon host behaves exactly as before.
+    """
+    daemon = getattr(settings, "daemon", None)
+    value = getattr(daemon, "instance_id", None)
+    return value if isinstance(value, str) and value else DEFAULT_INSTANCE_ID
+
+
 def _repo_of(repo_tag: str) -> str:
     """Return the repo portion of a `repo:tag` string (`""` when empty)."""
     if not repo_tag or ":" not in repo_tag:

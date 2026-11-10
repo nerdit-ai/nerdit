@@ -26,6 +26,7 @@ from nerdit.daemon.schemas.exposure import (
 )
 from nerdit.daemon.views.service import _not_found, _resolve_service
 from nerdit.db.models import Job, JobKind, TokenRole
+from nerdit.db.queries.hooks import MAX_HOOKS_PER_SERVICE
 from nerdit.db.rows import Hook
 
 router = APIRouter()
@@ -103,8 +104,9 @@ async def add_hook(request: Request, name: str, body: HookRequest) -> HookSetVie
     """Add an inbound webhook; a replay answers 200 created=false.
 
     Refusals: 404 unknown service, 400 idempotency_key_required, 422
-    hook.kind_unsupported / hook.invalid, 409 hook.exists. The response's
-    `secret_key` names the S2 key to set with `POST /api/secrets/{service}`.
+    hook.kind_unsupported / hook.invalid, 409 hook.exists or hook.limit_reached
+    (16 live webhooks per service). The response's `secret_key` names the S2 key
+    to set with `POST /api/secrets/{service}`.
     """
     require_role(request, TokenRole.submitter, TokenRole.admin)
     # Stamped before the refusals so a denied attempt is recorded; free-form
@@ -163,6 +165,13 @@ async def add_hook(request: Request, name: str, body: HookRequest) -> HookSetVie
             "hook.exists",
             f"Service '{service_name}' already has a different webhook named '{body.name}'.",
             hint="Remove it first, or edit nerdit.toml if it is declared there.",
+        )
+    if outcome == "limit_reached":
+        raise NerditError(
+            409,
+            "hook.limit_reached",
+            f"Service '{service_name}' already has {MAX_HOOKS_PER_SERVICE} webhooks, the limit.",
+            hint=f"Remove one first: `nerdit hooks rm {service_name} <name>`.",
         )
     assert row is not None
     return HookSetView(**_view(request, row).model_dump(), created=outcome == "inserted")

@@ -15,7 +15,6 @@ filters them before enqueueing. Audit reads have a separate admin gate.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -25,23 +24,31 @@ from fastapi import APIRouter, Query, Request
 from sse_starlette.sse import EventSourceResponse
 
 from nerdit.daemon.errors import NerditError
-from nerdit.daemon.limits import EVENTS_STREAM_CONCURRENCY_MAX, MAX_SSE_REPLAY
+from nerdit.daemon.limits import (
+    EVENTS_STREAM_CONCURRENCY_MAX,
+    MAX_SSE_REPLAY,
+    STREAM_PER_PRINCIPAL_MAX,
+)
 from nerdit.daemon.schemas.events import EventPage
 from nerdit.daemon.sse import (
+    SEND_TIMEOUT_SECONDS,
+    StreamSlots,
+    StreamsSaturated,
     default_frame,
     heartbeat_only,
     parse_resume_cursor,
     saturated_frame,
     sse_from_bus,
+    stream_key,
 )
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# Bounded concurrency, mirroring `WAIT_CONCURRENCY_MAX`: a single module-level
-# object (never duplicated — two would double the cap).
-_STREAM_SEMAPHORE = asyncio.Semaphore(EVENTS_STREAM_CONCURRENCY_MAX)
+#: The events budget, shared with `/audit/stream`. One module-level object:
+#: two would double the cap.
+_event_slots = StreamSlots(EVENTS_STREAM_CONCURRENCY_MAX, STREAM_PER_PRINCIPAL_MAX)
 
 #: Bound on ONE live catch-up read (the hole a dropped subscriber queue left).
 #: Deliberately smaller than `MAX_SSE_REPLAY`: that bound governs a
@@ -139,8 +146,9 @@ async def stream_cluster_events(request: Request):
     fallback for clients that cannot set one) replays what was missed. Legacy
     `job.status_changed` frames keep flowing with **no** id — they are
     bus-only and never replayed. A resume that cannot be served exactly gets a
-    `feed.gap` frame first; a saturated daemon gets one `feed.saturated`
-    frame and the stream closes.
+    `feed.gap` frame first; a spent budget gets one `feed.saturated` frame and
+    the stream closes. A revoked or expired token, or a stream past its
+    maximum lifetime, ends with one `feed.closed` frame.
     """
     event_bus = getattr(request.app.state, "event_bus", None)
     if event_bus is None:
@@ -150,7 +158,9 @@ async def stream_cluster_events(request: Request):
 
     queries = getattr(request.app.state, "queries", None)
     resume = parse_resume_cursor(request, query_param="last_event_id")
-    return EventSourceResponse(_event_frames(request, event_bus, queries, resume))
+    return EventSourceResponse(
+        _event_frames(request, event_bus, queries, resume), send_timeout=SEND_TIMEOUT_SECONDS
+    )
 
 
 def _gap_frame(*, from_id: int, reason: str, retained_min_id: int) -> dict[str, str]:
@@ -237,11 +247,13 @@ async def _event_frames(
     request: Request, event_bus: Any, queries: Any, last_id: int | None
 ) -> AsyncIterator[dict[str, Any]]:
     """Replay-then-tail frames for one `/events/stream` connection."""
-    if _STREAM_SEMAPHORE.locked():
-        yield saturated_frame("feed.saturated", EVENTS_STREAM_CONCURRENCY_MAX)
+    try:
+        slot = _event_slots.acquire(stream_key(request))
+    except StreamsSaturated as exc:
+        yield saturated_frame("feed.saturated", exc.limit, exc.reason)
         return
 
-    async with _STREAM_SEMAPHORE:
+    with slot:
         # Highest durable id already delivered on this connection. The live tail
         # drops anything at or below it, which is what makes the replay window
         # and the subscription overlap harmless.
@@ -311,6 +323,11 @@ async def _event_frames(
             return [{"id": str(rid), **default_frame(event)}]
 
         async for frame in sse_from_bus(
-            request, event_bus, predicate=_not_audit, frame=live_frames, preamble=replay
+            request,
+            event_bus,
+            predicate=_not_audit,
+            frame=live_frames,
+            preamble=replay,
+            closed_event="feed.closed",
         ):
             yield frame

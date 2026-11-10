@@ -17,7 +17,15 @@ from nerdit.db.models import (
     JobStatus,
 )
 
-from ._base import _JOB_SELECT, QueriesBase, _decode_cursor, _encode_cursor, _serialized
+from ._base import (
+    _JOB_SELECT,
+    ROUTABLE_JOB_SQL,
+    QueriesBase,
+    _decode_cursor,
+    _encode_cursor,
+    _serialized,
+)
+from .workloads import _quota_check_locked
 
 
 def _parse_config_blob(raw: str | None) -> dict:
@@ -64,8 +72,10 @@ class ServiceQueries(QueriesBase):
     async def list_active_service_routes(self) -> list[ActiveServiceRoute]:
         """Return routed service candidates and their effective live ports.
 
-        Include running, degraded and restarting services with endpoints, preserving
-        URLs while old containers serve during redeploy. Models remain unrouted.
+        Include services with endpoints that `ROUTABLE_JOB_SQL` admits: running,
+        degraded, and restarting while the old container still serves a redeploy.
+        Crash backoff is out, so a squatter on the freed port gets no visitors.
+        Models remain unrouted.
         Use active_host_port when set, otherwise the stable reservation, so reconcile
         honors cutover. Include raw edge_auth for per-tick secret/repair convergence.
         Exclude hosted_only shares in the WHERE so reconcile prunes all their routes.
@@ -76,8 +86,7 @@ class ServiceQueries(QueriesBase):
             "j.status AS status, e.route AS route, j.config AS config, "
             "j.project_id AS project_id FROM jobs j "
             "JOIN service_endpoints e ON e.service_name = j.service_name "
-            "WHERE j.kind = 'service' "
-            "AND j.status IN ('running', 'degraded', 'restarting') "
+            f"WHERE j.kind = 'service' AND {ROUTABLE_JOB_SQL} "
             "AND NOT EXISTS (SELECT 1 FROM service_shares s "
             "WHERE s.service_name = j.service_name AND s.hosted_only = 1)"
         )
@@ -283,6 +292,37 @@ class ServiceQueries(QueriesBase):
         await self._db.conn.commit()
 
     @_serialized
+    async def reactivate_service_guarded(
+        self, job_id: str, *, token_id: str | None, gpu_count: int
+    ) -> None:
+        """Restart a row in one BEGIN IMMEDIATE after re-checking its owner's quota (F5).
+
+        Writes what a restart means: `desired_state='running'`, status `restarting`
+        and a cleared restart window. The row is counted once, so restarting an
+        active row within the caps never trips, while a stopped or failed one is
+        charged as new. `token_id` is the row's owner, never the actor; `None`
+        (admin-owned) is uncapped.
+
+        Raises:
+            QuotaExceeded: Reactivating the row would breach the owner's caps.
+        """
+        conn = self._db.conn
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            if token_id is not None:
+                await _quota_check_locked(self, token_id, gpu_count, exclude_job_id=job_id)
+            await conn.execute(
+                "UPDATE jobs SET desired_state = 'running', status = ?, restart_count = 0, "
+                "restart_window_start = NULL WHERE id = ?",
+                (JobStatus.restarting.value, job_id),
+            )
+            await conn.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await conn.execute("ROLLBACK")
+            raise
+
+    @_serialized
     async def delete_service_checked(
         self,
         job_id: str,
@@ -292,6 +332,7 @@ class ServiceQueries(QueriesBase):
         on_share_removed: Callable[[bool], None] | None = None,
         on_domains_removed: Callable[[list[str]], None] | None = None,
         on_secrets_reclaimed: Callable[[bool], None] | None = None,
+        drop_ai_budget: bool = False,
     ) -> list[dict[str, str | None]] | None:
         """Atomically check dependents and delete a managed service, model or database.
 
@@ -310,7 +351,10 @@ class ServiceQueries(QueriesBase):
                 row's owner in this transaction (D-P39-6) and report after commit
                 whether it was minted. Inside the transaction because a stranger's
                 fresh row landing between the commit and a later mint would launch
-                with the kept secret file.
+                with the kept secret file or mount the kept data dir.
+            drop_ai_budget: Also delete the name's monthly AI token limit. Only for
+                a caller allowed to remove one (D-BUD-3): otherwise an owner would
+                lift an admin's limit by deleting and redeploying its app.
 
         Returns:
             None if absent (no name-keyed purge is authorized), an empty list after
@@ -370,10 +414,30 @@ class ServiceQueries(QueriesBase):
                 "AND revoked_at IS NULL",
                 (datetime.now(UTC).isoformat(), job_id),
             )
+            if drop_ai_budget:
+                await self._db.conn.execute(
+                    "DELETE FROM ai_gateway_budgets "
+                    "WHERE service_name = (SELECT service_name FROM jobs WHERE id = ?)",
+                    (job_id,),
+                )
             # Revoke (never delete) its webhooks: a same-name successor must not
             # inherit an address, and a revoked id must never be reminted.
             await self._db.conn.execute(
                 "UPDATE hooks SET revoked_at = ? "
+                "WHERE service_name = (SELECT service_name FROM jobs WHERE id = ?) "
+                "AND revoked_at IS NULL",
+                (datetime.now(UTC).isoformat(), job_id),
+            )
+            # Revoke its schedules too (the same successor reason) and drop
+            # their runs; the per-row token is forgotten in the delete tail.
+            await self._db.conn.execute(
+                "DELETE FROM schedule_runs WHERE schedule_id IN (SELECT schedule_id FROM "
+                "schedules WHERE service_name = (SELECT service_name FROM jobs WHERE id = ?) "
+                "AND revoked_at IS NULL)",
+                (job_id,),
+            )
+            await self._db.conn.execute(
+                "UPDATE schedules SET revoked_at = ? "
                 "WHERE service_name = (SELECT service_name FROM jobs WHERE id = ?) "
                 "AND revoked_at IS NULL",
                 (datetime.now(UTC).isoformat(), job_id),

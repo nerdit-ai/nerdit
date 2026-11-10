@@ -103,6 +103,16 @@ async def _capabilities_impl(client: NerditClient) -> Any:
     return await _call(client.get_capabilities())
 
 
+async def _list_guides_impl(client: NerditClient) -> Any:
+    """Return the daemon's agent guide listing."""
+    return await _call(client.list_guides())
+
+
+async def _get_guide_impl(client: NerditClient, *, topic: str) -> Any:
+    """Return one agent guide's Markdown."""
+    return await _call(client.get_guide(topic))
+
+
 async def _doctor_impl(client: NerditClient) -> Any:
     """Return the daemon's timeout-bounded environment health checks."""
     return await _call(client.get_doctor())
@@ -326,6 +336,32 @@ async def capabilities() -> Any:
         """
         return await _capabilities_impl(_request_client())
 
+async def list_guides() -> Any:
+        """List this daemon's agent guides: ``{daemon_version, guides: [{topic, title, summary}]}``.
+
+        Static text shipped with the daemon, the same for every caller. Read
+        ``get_guide('index')`` first: it says which guide fits the request.
+        """
+        return await _list_guides_impl(_request_client())
+
+async def get_guide(
+        topic: Annotated[
+            str,
+            Field(
+                description="Guide topic from ``list_guides`` (e.g. ``index``, ``app``, "
+                "``ai-job``); an unknown one is 404 ``guide.not_found`` with the valid topics "
+                "in ``hint``."
+            ),
+        ],
+    ) -> Any:
+        """Read one agent guide: how to build on this machine, for this daemon version.
+
+        Use when: before writing a ``nerdit.toml`` or deploying. Returns
+        ``{topic, title, daemon_version, markdown}``: the exact keys, the order
+        of calls and the failure codes. Start with ``index``.
+        """
+        return await _get_guide_impl(_request_client(), topic=topic)
+
 async def doctor() -> Any:
         """Run the daemon's bounded environment health checks (docker/gpu/proxy/db/...).
 
@@ -448,6 +484,8 @@ TOOLS = (
     get_audit,
     get_events,
     capabilities,
+    list_guides,
+    get_guide,
     doctor,
     proxy_status,
     list_routes,

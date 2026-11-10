@@ -53,6 +53,23 @@ describe("Login", () => {
     expect(() => rerender(tree())).not.toThrow();
   });
 
+  it("asks for an expiring admin token and leaves remember-me off", () => {
+    const { container } = render(
+      <MemoryRouter initialEntries={["/login"]}>
+        <Login />
+      </MemoryRouter>
+    );
+    expect(container.textContent).toContain(
+      "Sign in with an admin token. From a shell on the machine: " +
+        "nerdit token create <your-name> --role admin --expires-in 12h. " +
+        "The root token from nerdit token also works but never expires."
+    );
+    const remember = screen.getByLabelText(
+      "Remember on this device (kept in this browser until you sign out)"
+    ) as HTMLInputElement;
+    expect(remember.checked).toBe(false);
+  });
+
   it("consumes a #token= magic link, stores it and navigates", async () => {
     window.history.replaceState(null, "", "/login#token=magic-link-token");
     render(

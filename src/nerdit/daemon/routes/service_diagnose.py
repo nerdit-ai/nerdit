@@ -240,8 +240,9 @@ async def _classify_bindings(request: Request, job: Job, cfg: dict) -> BindingWa
     Idempotent by design (the resolvers perform no writes). A per-binding loop
     (rather than the all-or-nothing `resolve_bindings`) so a mixed spec reports
     *every* blocked binding, and each wait is attributed: an `[ai.*]` ollama →
-    model wait, api → secret wait; a `[db.*]` external → secret wait, managed →
-    a message-only resource wait (its remediation is `nerdit db create`, never
+    model wait (message-only behind a dead gateway listener), api → secret
+    wait; a `[db.*]` external → secret wait, managed → a message-only resource
+    wait (its remediation is `nerdit db create`, never
     `nerdit serve <model>` — so it must not set `model_wait`, which routes to
     Rule 2). A secret-decrypt failure is itself a secret wait. Values are never
     touched — only key names / wait messages.
@@ -289,6 +290,13 @@ async def _classify_bindings(request: Request, job: Job, cfg: dict) -> BindingWa
             except SecretDecryptError:
                 secret_decrypt_failed = True
 
+    # The launch's own posture, so diagnose reports the wait it hits.
+    gateway = getattr(getattr(request.app.state, "settings", None), "ai_gateway", None)
+    listening = getattr(request.app.state, "ai_gateway_listening", True)
+    direct_models = getattr(mc, "publish_on_bridge", False)
+    # An ollama binding served through a dead gateway listener waits on a
+    # daemon restart, not on a model: message-only, like a `gateway` binding.
+    gateway_down = gateway is not None and gateway.enabled and not listening and not direct_models
     model_wait = False
     secret_wait = secret_decrypt_failed
     messages: list[str] = []
@@ -303,11 +311,13 @@ async def _classify_bindings(request: Request, job: Job, cfg: dict) -> BindingWa
                 secret_env,
                 bridge_host,
                 shared_env=shared_env,
-                gateway=getattr(getattr(request.app.state, "settings", None), "ai_gateway", None),
+                gateway=gateway,
+                gateway_listening=listening,
+                direct_models=direct_models,
             )
         except BindingNotReady as exc:
             messages.append(str(exc))
-            if provider == "ollama":
+            if provider == "ollama" and not gateway_down:
                 model_wait = True
             elif provider == "api":
                 secret_wait = True
@@ -338,6 +348,7 @@ async def _classify_bindings(request: Request, job: Job, cfg: dict) -> BindingWa
                 data_controller.backend_for,
                 load_scope,
                 shared_env=shared_env,
+                app_owner=job.submitted_by_token,
             )
         except BindingNotReady as exc:
             messages.append(str(exc))

@@ -21,6 +21,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
+from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
 from nerdit.cli.client import NerditClient, get_configured_client
@@ -46,6 +47,11 @@ _REQUEST_ROLE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 _REQUEST_PROJECT_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "nerdit_mcp_request_project_id", default=None
 )
+# The validated cloud actor headers of a link principal's request, re-sent on
+# the inner hop so its audit row names the person too; `None` otherwise.
+_REQUEST_ACTOR: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "nerdit_mcp_request_actor", default=None
+)
 # A coroutine the ASGI wrapper builds from the scope, recording one
 # `result='denied'` audit row (and its admin `audit.*` bus frame) for a refusal
 # the tool body makes on its own. The two refusals below short-circuit BEFORE
@@ -62,23 +68,13 @@ _READONLY_ROLE = "readonly"
 # Set (never reset) by build_http_app(): the daemon process serves HTTP; the
 # stdio entrypoint (`nerdit mcp`) is a different process and never sets it.
 _HTTP_MODE: bool = False
-# Inner hop target — the daemon's own listener. Loopback by default; a wildcard
-# bind (0.0.0.0/::) still resolves to loopback, but a specific-interface
-# `[daemon].host` (e.g. 192.168.1.50) is the *only* address uvicorn listens on,
-# so the hop must dial it or every tool call fails with connection_error. The
-# host is trusted config (never request-derived), so this is not the bind-address
-# redirect the transport guards against.
+# Inner hop target — the daemon's own listener, pinned by build_http_app() to
+# `dial_host([daemon].host)`: loopback for a wildcard bind, else the bound IP (a
+# specific-interface bind is the only address uvicorn listens on). A hostname
+# bind is resolved once at boot, never per call, so a spoofed LAN answer cannot
+# capture the caller's bearer.
 _HTTP_HOST: str = "127.0.0.1"
 _HTTP_PORT: int = 9321
-# Wildcard binds cover loopback; prefer 127.0.0.1 for the inner hop there.
-# Compared after bracket-stripping, so `::` and `[::]` are one value.
-_WILDCARD_BIND_HOSTS = frozenset({"0.0.0.0", "::", "::0", ""})
-
-
-def _inner_hop_host(daemon_host: str) -> str:
-    """Resolve the inner-hop host from the daemon's configured bind address."""
-    host = daemon_host.strip().strip("[]")
-    return "127.0.0.1" if host in _WILDCARD_BIND_HOSTS else host
 
 
 # JSON-RPC framing never legitimately approaches this; uvicorn does not cap
@@ -119,7 +115,17 @@ def _request_client() -> NerditClient:
     token = _REQUEST_TOKEN.get()
     if token is not None:
         return NerditClient(
-            host=_HTTP_HOST, port=_HTTP_PORT, token=token, project_id=_REQUEST_PROJECT_ID.get()
+            host=_HTTP_HOST,
+            port=_HTTP_PORT,
+            token=token,
+            project_id=_REQUEST_PROJECT_ID.get(),
+            extra_headers=_REQUEST_ACTOR.get(),
+            # The daemon's own address: an environment proxy would receive the
+            # caller's bearer and request body in clear text.
+            trust_env=False,
+            # Same-host hop (F95): a specific-interface bind is not loopback,
+            # yet never leaves this machine.
+            insecure_http=True,
         )
     if _HTTP_MODE:
         raise McpHttpAuthError()
@@ -154,11 +160,12 @@ def _denial_recorder(scope: Any, request_id: str) -> Callable[[str, int], Awaita
     principal = (scope.get("state") or {}).get("principal")
 
     async def record(rest_path: str, status_code: int) -> None:
-        from nerdit.daemon.audit import derive_action, record_denial
+        from nerdit.daemon.audit import actor_of, derive_action, record_denial
 
         # Derive the action from the REST path the refused tool would have
         # called, so the row is the one the inner hop's own denial would write.
         action, target_type, target_id = derive_action("POST", rest_path)
+        actor_id, actor_role = actor_of(principal, Headers(scope=scope))
         await record_denial(
             queries=getattr(app.state, "queries", None),
             bus=getattr(app.state, "event_bus", None),
@@ -169,9 +176,33 @@ def _denial_recorder(scope: Any, request_id: str) -> Callable[[str, int], Awaita
             principal_id=getattr(principal, "token_id", None),
             principal_role=getattr(getattr(principal, "role", None), "value", None),
             request_id=request_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
         )
 
     return record
+
+
+def _actor_headers(principal: Any, scope: Any) -> dict[str, str] | None:
+    """Return the actor headers to re-send on the inner hop, or ``None``.
+
+    Only a link principal's validated values survive (``audit.actor_of``), so a
+    local token's forged header never reaches the hop. The caller's address
+    rides in ``X-Forwarded-For``, which uvicorn trusts from loopback, so the
+    auth failure counter (F69) charges the hop to that caller: otherwise a
+    locked-out loopback would refuse every remote MCP user's tool calls, and
+    their successes would reset a local guesser's count. Function-local import
+    for the same reason as ``_denial_recorder``.
+    """
+    from nerdit.daemon.audit import ACTOR_HEADER, ACTOR_ROLE_HEADER, actor_of
+
+    actor_id, actor_role = actor_of(principal, Headers(scope=scope))
+    pairs = ((ACTOR_HEADER, actor_id), (ACTOR_ROLE_HEADER, actor_role))
+    headers = {name: value for name, value in pairs if value is not None}
+    client = scope.get("client")
+    if client:
+        headers["X-Forwarded-For"] = client[0]
+    return headers or None
 
 
 async def _record_tool_denial(rest_path: str, status_code: int) -> None:
@@ -392,22 +423,25 @@ class _TransportGuard:
                 )
                 return
 
-        # 5. Bearer + role capture: set the contextvars for the tool bodies. A
-        # missing or malformed bearer is left unset (the outer auth middleware
-        # already gated it; _request_client() fails closed if one ever slipped
-        # through), as is a role the auth middleware did not resolve.
-        bound: list[tuple[contextvars.ContextVar[str | None], contextvars.Token[str | None]]] = []
-        auth = headers.get("authorization", "")
-        scheme, _, token = auth.partition(" ")
-        if scheme.lower() == "bearer" and token:
-            bound.append((_REQUEST_TOKEN, _REQUEST_TOKEN.set(token)))
+        # 5. Bearer + role capture: set the contextvars for the tool bodies.
+        # The bearer is the one the auth middleware authenticated and left on
+        # the scope state, never re-parsed from the headers, where a repeated
+        # `Authorization` could name another principal (F19). No state bearer
+        # leaves it unset, and _request_client() then fails closed; likewise a
+        # role the auth middleware did not resolve stays unset.
+        bound: list[tuple[contextvars.ContextVar[Any], contextvars.Token[Any]]] = []
+        state = scope.get("state") or {}
+        bearer = state.get("bearer")
+        if bearer:
+            bound.append((_REQUEST_TOKEN, _REQUEST_TOKEN.set(bearer)))
         role = _role_from_scope(scope)
         if role is not None:
             bound.append((_REQUEST_ROLE, _REQUEST_ROLE.set(role)))
-        principal = (scope.get("state") or {}).get("principal")
+        principal = state.get("principal")
         bound.append(
             (_REQUEST_PROJECT_ID, _REQUEST_PROJECT_ID.set(getattr(principal, "project_id", None)))
         )
+        bound.append((_REQUEST_ACTOR, _REQUEST_ACTOR.set(_actor_headers(principal, scope))))
         recorder = _denial_recorder(scope, request_id)
         recorder_ctx = _REQUEST_DENIAL.set(recorder)
         try:

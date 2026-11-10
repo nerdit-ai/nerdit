@@ -422,6 +422,12 @@ class CutoverManager:
         name = job.service_name or ""
         container_port = int(cfg.get("port") or 8000)
 
+        # `_launch`'s foreign-image refusal, mirrored: a rollback can point a
+        # cutover-eligible row at a foreign `previous_image`. Blue is untouched.
+        if refusal := await self._c._foreign_image(job, cfg):
+            await self._settle_probe_failure(job, version, message=refusal)
+            return
+
         # (a) resolve env. RETRY-NEXT-TICK, not terminal (unlike a release
         # failure): a binding wait is indefinite
         # by design, so pop the marker, regress the phase and let the next tick
@@ -695,7 +701,7 @@ class CutoverManager:
         # f7 — destroy BLUE (+ cancel its log task); adopt the green's stream.
         if job.container_id:
             await self._c._destroy_container(job.container_id)
-        self._c._spawn_log_task(job.id, green_id)
+        self._c._spawn_log_task(job, green_id)
         await self._c._append_log_tolerant(
             job.id,
             f"Cutover complete: new container {green_id[:12]} is serving",

@@ -189,6 +189,7 @@ def _make_app(
     settings = MagicMock()
     settings.daemon.max_upload_bytes = 10 * 1024 * 1024
     settings.daemon.upload_dir = str(tmp_path / "uploads")
+    settings.daemon.max_concurrent_ingress = 4
     settings.git.enabled = git_enabled
     settings.git.allowed_hosts = ["github.com"]
     settings.git.clone_timeout_s = 30
@@ -474,7 +475,7 @@ def test_t4_satisfied_request_writes_secrets_and_masks_audit(tmp_path, monkeypat
     assert params["secrets"] == "***"
     # The fresh name was claimed for the caller on this request (D-P39-7).
     assert params["claimed"] is True
-    q.mint_secret_claim.assert_awaited_once_with("demo", "tok-sub", admin=False)
+    q.mint_secret_claim.assert_awaited_once_with("demo", "tok-sub", admin=False, declared=False)
 
 
 def test_secrets_are_stored_before_the_row_exists(tmp_path, monkeypatch):
@@ -529,7 +530,7 @@ def test_t4_finalize_failure_keeps_secrets_in_the_callers_scope_and_removes_dest
     # the file under the caller's own claim, so a retry merges rather than
     # re-asks. No foreign scope can be touched: the claim is the caller's.
     assert mgr.list_keys("demo") == ["SERVICE_KEY"]
-    q.mint_secret_claim.assert_awaited_once_with("demo", "tok-sub", admin=False)
+    q.mint_secret_claim.assert_awaited_once_with("demo", "tok-sub", admin=False, declared=False)
     # _finalize_deploy owns rmtree of the clone root on any failure.
     assert not Path(captured["dest_dir"]).exists()
 
@@ -922,6 +923,8 @@ def test_template_join_creates_the_seat_and_scopes_secrets_to_the_label(tmp_path
     )
     assert json.loads(job.config)["port"] == 5000  # template default still beats the repo
     assert client.app.state.secret_manager.set.call_args.args[0] == "api--demo"
+    # The label is composed inside the judged project: its `--` is no F75 squat.
+    q.mint_secret_claim.assert_awaited_once_with("api--demo", "tok-sub", admin=False, declared=True)
     assert resp.json()["service"] == "api"
 
 

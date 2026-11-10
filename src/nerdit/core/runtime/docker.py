@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import grp
+import json
 import logging
 import os
 import shutil
@@ -11,8 +12,9 @@ import signal
 import threading
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from datetime import UTC, datetime
+from importlib.resources import files
 from pathlib import Path
 
 import docker.errors
@@ -30,6 +32,7 @@ from nerdit.config.defaults import (
 )
 from nerdit.core.runtime.container import ContainerConfig
 from nerdit.core.runtime.protocol import (
+    CLEAN_BUILD_CONFIG,
     BuildError,
     BuildPlatformError,
     ContainerNotFoundError,
@@ -46,6 +49,10 @@ logger = logging.getLogger(__name__)
 _ROCM_DEVICE_PATHS: tuple[Path, ...] = (Path("/dev/kfd"), Path("/dev/dri"))
 _ROCM_DEVICES = [str(p) for p in _ROCM_DEVICE_PATHS]
 _ROCM_GROUPS = ("video", "render")
+#: ROCm's own GPU enumeration: one numbered directory per KFD node.
+_KFD_TOPOLOGY = Path("/sys/class/kfd/kfd/topology/nodes")
+#: Moby's default profile plus kcmp and process_vm_readv/writev (see NOTICE).
+_ROCM_SECCOMP = files("nerdit.core.runtime") / "seccomp" / "rocm.json"
 
 #: Docker container states in which a process can still be writing to a bind mount.
 #: `paused` counts: the writes are frozen, not finished, and an unpause resumes
@@ -250,14 +257,15 @@ def _kill_process_tree(proc) -> None:  # noqa: ANN001 — asyncio.subprocess.Pro
         proc.kill()
 
 
-async def _probe_buildx(docker_bin: str) -> str:
+async def _probe_buildx(docker_bin: str, env: Mapping[str, str] | None = None) -> str:
     """Return `'present' | 'missing' | 'unknown'` for the buildx CLI plugin.
 
     `'unknown'` is the fail-open value: a probe that timed out or could not be
     spawned must never be read as "buildx is missing" (that would reclassify a
     genuine user build error as a platform fault). Module-level and
     dependency-free so both `DockerRuntime` and the tests have exactly
-    one patch seam.
+    one patch seam. *env* is the failed build's own environment when it
+    differs from the daemon's (a non-admin build's `DOCKER_CONFIG`).
     """
     proc = None
     try:
@@ -266,6 +274,7 @@ async def _probe_buildx(docker_bin: str) -> str:
             *_BUILDX_PROBE_ARGV,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            env=env,
             # Its own session, so the kill below reaps the
             # CLI *and* the `docker-buildx` plugin it spawns.
             start_new_session=True,
@@ -282,6 +291,54 @@ async def _probe_buildx(docker_bin: str) -> str:
             _kill_process_tree(proc)
             await proc.wait()
     return "present" if rc == 0 else "missing"
+
+
+def _clean_docker_config(dest: Path | None) -> str:
+    """Prepare *dest* as a docker CLI config dir without registry credentials (F40).
+
+    `cli-plugins` and `contexts` link to the operator's dirs (`$DOCKER_CONFIG`,
+    else `~/.docker`) when they exist. `config.json` keeps only
+    `currentContext`, and only beside the `contexts` link: a context name
+    without its metadata fails every CLI call. Everything else is dropped:
+    `auths`, `credsStore`, `credHelpers`, `proxies`, `cliPluginsExtraDirs`.
+    Synchronous on purpose, so two builds on the event loop never interleave
+    here; the renames keep a running build's CLI from reading a partial file.
+
+    Returns:
+        The directory, for the child's `DOCKER_CONFIG`.
+
+    Raises:
+        OSError: no directory is configured, or it is a symlink or unwritable.
+    """
+    if dest is None:
+        raise FileNotFoundError("no build_config_dir is configured")
+    # Absolute: a relative link would resolve against `dest` and dangle.
+    real = Path(os.environ.get("DOCKER_CONFIG") or os.path.expanduser("~/.docker")).absolute()
+    dest.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if dest.is_symlink():
+        raise NotADirectoryError(f"{dest} is a symlink")
+    dest.chmod(0o700)
+    for name in ("cli-plugins", "contexts"):
+        link = dest / name
+        if (real / name).is_dir():
+            tmp = dest / f".{name}.tmp"
+            tmp.unlink(missing_ok=True)
+            tmp.symlink_to(real / name)
+            os.replace(tmp, link)
+        elif link.is_symlink():
+            link.unlink()
+    config = {}
+    if (dest / "contexts").is_symlink():
+        try:
+            current = json.loads((real / "config.json").read_text()).get("currentContext")
+        except (OSError, ValueError, AttributeError):
+            current = None  # missing, unreadable or not a JSON object
+        if isinstance(current, str):
+            config["currentContext"] = current
+    tmp = dest / ".config.json.tmp"
+    tmp.write_text(json.dumps(config))
+    os.replace(tmp, dest / "config.json")
+    return str(dest)
 
 
 def _build_failure_tail(tail: "deque[str] | list[str]") -> str:
@@ -374,6 +431,32 @@ def _rocm_group_ids() -> list[str]:
     return ids
 
 
+def rocm_devices(gpu_ids: list[str], topology: Path) -> list[str] | None:
+    """Return ``/dev/kfd`` plus the render node of each allocated AMD GPU.
+
+    ``gpu_ids`` index the GPU nodes (``simd_count`` above 0) of the KFD
+    ``topology`` directory in node-number order, the order ROCm enumerates;
+    discovery is assumed to list AMD GPUs in that order too. Log one WARNING
+    and return ``None`` when the mapping cannot be read, so the caller can
+    fall back to all of ``/dev/dri``.
+    """
+    try:
+        renders: dict[str, str] = {}
+        for node in sorted(topology.iterdir(), key=lambda path: int(path.name)):
+            lines = (node / "properties").read_text().splitlines()
+            props = {key: value for key, _, value in (line.partition(" ") for line in lines)}
+            if int(props["simd_count"]):
+                renders[str(len(renders))] = f"/dev/dri/renderD{int(props['drm_render_minor'])}"
+        return [_ROCM_DEVICES[0], *(renders[gpu_id] for gpu_id in gpu_ids)]
+    except (OSError, ValueError, KeyError) as exc:
+        logger.warning(
+            "Cannot map AMD GPUs %s to render nodes (%r); exposing all of /dev/dri",
+            ",".join(gpu_ids),
+            exc,
+        )
+        return None
+
+
 class DockerRuntime:
     """Container runtime using docker-py SDK.
 
@@ -381,15 +464,20 @@ class DockerRuntime:
     the SDK is synchronous.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - one boot-time [containers] policy input each
         self,
         client: DockerClient | None = None,
         denied_mount_paths: list[str] | None = None,
         allowed_mount_roots: list[str] | None = None,
         system_mount_roots: list[str] | None = None,
         instance_id: str = "default",
+        build_config_dir: Path | None = None,
+        rocm_seccomp_profile: str = "default",
     ) -> None:
         self._client = client or DockerClient.from_env()
+        # The credential-free `DOCKER_CONFIG` of a non-admin build; unset, such
+        # a build is refused (see `_clean_docker_config`).
+        self._build_config_dir = build_config_dir
         self._nvidia_available: bool | None = None
         # Memoizes ONLY the positive buildx verdict, and only until this
         # monotonic deadline — see `buildx_available` for why the negative
@@ -403,6 +491,10 @@ class DockerRuntime:
         # first AMD launch (getgrnam can be a network round-trip on
         # LDAP/sssd-backed NSS) and never on NVIDIA-only hosts.
         self._rocm_group_add: list[str] | None = None
+        # `[containers].rocm_seccomp_profile`; its `seccomp=` option is built on
+        # the first AMD launch and cached.
+        self._rocm_seccomp_profile = rocm_seccomp_profile
+        self._rocm_seccomp_opt: str | None = None
         # Tier-A sandbox denylist (always enforced, even constructed bare in
         # tests). Stored as `(original_str, expanded_Path)` pairs.
         raw_denied = (
@@ -506,6 +598,35 @@ class DockerRuntime:
                     path=host_path,
                     denied=denied,
                 )
+
+    def _rocm_seccomp(self) -> str:
+        """Return the ``seccomp=`` security option for an AMD launch.
+
+        Docker's API takes the profile's JSON text, not a path (the docker CLI
+        reads the file client-side), so the text is sent inline.
+
+        Raises:
+            ContainerStartError: the profile is not a readable JSON regular file.
+        """
+        if self._rocm_seccomp_opt is None:
+            profile = self._rocm_seccomp_profile
+            if profile == "unconfined":
+                self._rocm_seccomp_opt = "seccomp=unconfined"
+            else:
+                source = _ROCM_SECCOMP if profile == "default" else Path(profile)
+                try:
+                    if not source.is_file():
+                        raise FileNotFoundError(profile)
+                    text = json.dumps(json.loads(source.read_text()), separators=(",", ":"))
+                except (OSError, ValueError) as exc:
+                    logger.error("Cannot load rocm_seccomp_profile %r: %s", profile, exc)
+                    # Path-free: this message can reach API error bodies.
+                    raise ContainerStartError(
+                        "[containers].rocm_seccomp_profile is not a readable JSON seccomp "
+                        "profile; see the daemon log."
+                    ) from exc
+                self._rocm_seccomp_opt = f"seccomp={text}"
+        return self._rocm_seccomp_opt
 
     async def run(self, config: ContainerConfig) -> str:
         """Launch a container and return its ID."""
@@ -619,7 +740,7 @@ class DockerRuntime:
                 }
 
         # Single security_opt list so per-workload privilege hardening and the
-        # AMD seccomp override coexist instead of clobbering each other.
+        # AMD seccomp profile coexist instead of clobbering each other.
         sec_opt: list[str] = []
         if config.no_new_privileges:
             sec_opt.append("no-new-privileges:true")
@@ -632,18 +753,22 @@ class DockerRuntime:
         if not config.gpu_ids:
             pass
         elif config.vendor == GpuVendor.amd:
-            # Coarse ROCm passthrough: expose the KFD and DRI device nodes and
-            # restrict visibility via ROCR_VISIBLE_DEVICES (per-renderD isolation
-            # is future hardening).
-            kwargs["devices"] = list(_ROCM_DEVICES)
+            # Pass only the allocated render nodes; without the sysfs mapping,
+            # fall back to all of /dev/dri and rely on ROCR_VISIBLE_DEVICES.
+            renders = rocm_devices(config.gpu_ids, _KFD_TOPOLOGY)
+            kwargs["devices"] = renders or list(_ROCM_DEVICES)
             if self._rocm_group_add is None:
                 self._rocm_group_add = _rocm_group_ids()
             kwargs["group_add"] = self._rocm_group_add
-            # APPEND (never replace): ROCm needs an unconfined seccomp profile,
-            # but no-new-privileges (if requested) must survive alongside it.
-            sec_opt.append("seccomp=unconfined")
+            # APPEND (never replace): no-new-privileges (if requested) must
+            # survive alongside the seccomp profile.
+            sec_opt.append(self._rocm_seccomp())
             env = dict(config.env or {})
-            env["ROCR_VISIBLE_DEVICES"] = ",".join(config.gpu_ids)
+            # ROCm numbers only the GPUs a container can open, from 0, so the
+            # host indexes apply only when every render node is exposed.
+            env["ROCR_VISIBLE_DEVICES"] = ",".join(
+                map(str, range(len(config.gpu_ids))) if renders else config.gpu_ids
+            )
             kwargs["environment"] = env
         # Only request NVIDIA GPU passthrough when the toolkit is available
         elif self._nvidia_available is not False:
@@ -1024,6 +1149,15 @@ class DockerRuntime:
             finished_at=state.get("FinishedAt") or None,
         )
 
+    async def port_bind_ips(self, container_id: str) -> set[str] | None:
+        """`HostIp` of every port binding, or `None` if gone/unreadable."""
+        try:
+            container = await asyncio.to_thread(self._client.containers.get, container_id)
+            bindings = (container.attrs.get("HostConfig") or {}).get("PortBindings") or {}
+            return {b.get("HostIp") or "" for binds in bindings.values() for b in binds or ()}
+        except (docker.errors.NotFound, docker.errors.APIError):
+            return None
+
     async def stats(self, container_id: str) -> ContainerStats | None:
         """One bounded resource sample, or `None` if gone/unreadable.
 
@@ -1314,7 +1448,8 @@ class DockerRuntime:
         tag: str,
         dockerfile: str | None = None,
         build_args: Mapping[str, str] | None = None,
-    ) -> AsyncIterator[str]:
+        registry_auth: bool = True,
+    ) -> AsyncGenerator[str, None]:
         """Build an image from *context_dir*, streaming build-log lines.
 
         Shells out to the `docker` CLI with BuildKit rather than driving
@@ -1329,10 +1464,14 @@ class DockerRuntime:
         `-f` against the CWD, not against the build context. `DOCKER_BUILDKIT`
         is forced on and the parent environment is inherited, so `DOCKER_HOST`
         / the active docker context still select the same daemon
-        `docker.from_env()` talks to. BuildKit writes its `--progress=plain`
-        output on stderr, which is merged into stdout here and yielded line by
-        line — the caller's existing capture into `job_logs` is unchanged; only
-        the line *format* differs from the classic stream.
+        `docker.from_env()` talks to. With `registry_auth=False` (a non-admin
+        owner's build, F40) `DOCKER_CONFIG` points at `_clean_docker_config`'s
+        dir instead, so `FROM` pulls without the operator's registry logins
+        while plugins and the context still resolve. BuildKit writes its
+        `--progress=plain` output on stderr, which is merged into stdout here
+        and yielded line by line — the caller's existing capture into
+        `job_logs` is unchanged; only the line *format* differs from the
+        classic stream.
 
         Every built image is stamped with the same ownership labels this runtime
         puts on containers (`managed-by=nerdit` + `nerdit-instance=<id>`),
@@ -1341,10 +1480,10 @@ class DockerRuntime:
         Dockerfile so a passthrough (user-supplied) Dockerfile is labelled too.
 
         A non-zero exit raises `BuildError` carrying the exit code and the
-        last output line. There is no wall-clock bound: the bound is consumer
-        cancellation — if the generator is closed or cancelled (the restart
-        drain abandons builds), the child process is
-        killed rather than left orphaned.
+        last output line. The wall-clock bound is the consumer's
+        (`[services].build_timeout_s` in `AppImageBuilder.build`): if the
+        generator is closed or cancelled (timeout, restart drain), the child
+        process tree is killed rather than left orphaned.
         """
         docker_bin = shutil.which("docker")
         if docker_bin is None:
@@ -1376,24 +1515,33 @@ class DockerRuntime:
             argv += ["--build-arg", f"{key}={value}"]
         argv.append(context_dir)
 
+        # An admin build inherits DOCKER_CONFIG, so an operator who sets it in
+        # the service unit keeps that lever. Only the child is pinned:
+        # `pull_image` is in-process docker-py on the daemon's own environment.
+        env = {**os.environ, "DOCKER_BUILDKIT": "1"}
+        if not registry_auth:
+            # The CLI reads these on top of config.json (REGISTRY_AUTH_FILE
+            # only behind a podman shim).
+            env.pop("DOCKER_AUTH_CONFIG", None)
+            env.pop("REGISTRY_AUTH_FILE", None)
+            try:
+                env["DOCKER_CONFIG"] = _clean_docker_config(self._build_config_dir)
+            except OSError as exc:
+                # Fail closed: never fall back to the operator's logins. Logged
+                # here, not echoed: the message is persisted and re-served.
+                logger.warning("Refusing a non-admin build: %s", exc)
+                raise BuildPlatformError(
+                    f"docker build refused: the daemon could not prepare the "
+                    f"{CLEAN_BUILD_CONFIG} a non-admin build runs with "
+                    "(build-docker-config in its data dir); see the daemon log."
+                ) from exc
+
         try:
-            # DECISION: DOCKER_CONFIG is deliberately NOT pinned here.
-            # The CLI already resolves plugins from $DOCKER_CONFIG/cli-plugins
-            # (default $HOME/.docker/cli-plugins) and then the system-wide
-            # plugin dirs, so a service-account HOME finds a system-wide install
-            # on its own. Pinning to the daemon's own $HOME/.docker is a no-op;
-            # pinning to a nerdit-owned dir would hide whatever plugin dir the
-            # real HOME does have AND relocate config.json, silently dropping
-            # registry credential helpers and breaking pull_image auth. And
-            # because the parent environment is inherited verbatim, an operator
-            # who sets DOCKER_CONFIG in the systemd Environment= / launchd
-            # EnvironmentVariables line already gets it — hard-coding it would
-            # override that and take away their only correct lever.
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env={**os.environ, "DOCKER_BUILDKIT": "1"},
+                env=env,
                 limit=_BUILD_STREAM_LIMIT,
                 # Its own session, so abandoning the
                 # generator reaps BuildKit's children too, not just the CLI
@@ -1439,7 +1587,12 @@ class DockerRuntime:
                 # `== "missing"` and not `!= "present"`: `no_cli` is
                 # unreachable here (the early guard above already raised on it)
                 # and `unknown` must stay fail-open.
-                if await self.buildx_available() == "missing":
+                # A non-admin build probes under its own DOCKER_CONFIG, which
+                # drops `cliPluginsExtraDirs`; the memo is the daemon's view.
+                verdict = await (
+                    self.buildx_available() if registry_auth else _probe_buildx(docker_bin, env)
+                )
+                if verdict == "missing":
                     raise BuildPlatformError(
                         "docker build failed: the BuildKit builder (docker buildx) "
                         "is not available to this daemon. Install the buildx CLI "

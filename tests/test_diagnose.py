@@ -217,6 +217,25 @@ def test_unit_platform_detail_covers_both_toolchain_faults():
     assert "docker CLI" in detail
 
 
+@pytest.mark.parametrize("on_row", [True, False])
+def test_unit_unpreparable_clean_build_config_gets_its_own_detail(on_row):
+    """F40: the third platform setter is not a toolchain fault, so the detail
+    names the data-dir folder instead of buildx / DOCKER_CONFIG / PATH."""
+    from nerdit.core.runtime.protocol import CLEAN_BUILD_CONFIG
+    from nerdit.db.models import ErrorClass
+
+    msg = f"Build failed: docker build refused: ... {CLEAN_BUILD_CONFIG} ..."
+    ld = _last_deploy(reason="build_failed", error_class="PLATFORM_ERROR")
+    if not on_row:
+        ld["error_message"] = msg  # a reverted redeploy keeps it only here
+    job = _job(error_class=ErrorClass.platform_error, error_message=msg if on_row else None)
+    code, detail = derive_remediation(job, {"last_deploy": ld}, {}, BindingWait(), None)
+    assert code is RemediationCode.platform_build_unavailable
+    assert "<data_dir>/build-docker-config" in detail
+    assert "buildx" not in detail and "DOCKER_CONFIG" not in detail
+    assert "submit the deploy again" in detail
+
+
 def test_unit_build_failed_without_platform_class_still_rolls_back():
     """Leg B: the ordinary build failure is untouched by Rule 3e."""
     from nerdit.db.models import ErrorClass
@@ -682,6 +701,40 @@ async def test_unserved_ollama_binding_yields_serve_missing_model(harness):
     assert any("llama3.1:8b" in m for m in body["bindings"]["messages"])
 
 
+_OLLAMA_CFG = {
+    "image": "nerdit-app/my-app:1",
+    "port": 8000,
+    "ai": {"default": {"provider": "ollama", "model": "llama3.1:8b"}},
+    "last_deploy": {"version": 1, "action": "create", "phase": "launching", "started_at": _STARTED},
+}
+
+
+async def test_ollama_binding_on_a_dead_gateway_is_not_a_model_wait(app_harness):
+    """The launch waits on the gateway first; restarting the daemon, not serving, fixes it."""
+    client, queries, app = app_harness
+    app.state.ai_gateway_listening = False
+    await _seed_service(queries, config=_OLLAMA_CFG, status=JobStatus.building)
+
+    body = (await client.get("/api/services/my-app/diagnose", headers=_auth(OWNER_RAW))).json()
+
+    assert body["bindings"]["waiting"] is True
+    assert ["failed to start" in m for m in body["bindings"]["messages"]] == [True]
+    assert body["remediation"]["code"] != "serve_missing_model"
+
+
+async def test_ollama_binding_in_the_direct_posture_ignores_the_gateway(app_harness):
+    """`[models].direct_bridge_access`: the app calls the model port, so only the model counts."""
+    client, queries, app = app_harness
+    app.state.ai_gateway_listening = False
+    app.state.model_controller.publish_on_bridge = True
+    await _seed_service(queries, config=_OLLAMA_CFG, status=JobStatus.building)
+
+    body = (await client.get("/api/services/my-app/diagnose", headers=_auth(OWNER_RAW))).json()
+
+    assert body["remediation"]["code"] == "serve_missing_model"
+    assert ["is not served yet" in m for m in body["bindings"]["messages"]] == [True]
+
+
 async def test_missing_secret_binding_yields_set_missing_secret(harness):
     client, queries, _ = harness
     cfg = {
@@ -772,6 +825,32 @@ async def test_unprovisioned_managed_db_binding_is_outcome_readable(harness):
     assert "NERDIT_DB_DEFAULT_URL" in body["injected_env_keys"]
     # No 64-hex minted value ever rides the diagnose body (D-B).
     assert not re.search(r"[0-9a-f]{64}", resp.text)
+
+
+@pytest.mark.parametrize("db_owner, refused", [("tok-other", True), ("tok-owner", False)])
+async def test_diagnose_judges_a_pre_pin_binding_by_the_app_owner(harness, db_owner, refused):
+    """/diagnose passes the app owner like the launch does, so both refuse a
+    database another token recreated under the bound name (F58), and only that."""
+    client, queries, _ = harness
+    await _seed_service(
+        queries,
+        config={"backend": "postgres", "image": "postgres:16", "port": 5432, "db_ready": True},
+        owner=db_owner,
+        kind=JobKind.database,
+        service_name="pg",
+        name="pg",
+        status=JobStatus.running,
+    )
+    cfg = {
+        "image": "nerdit-app/my-app:1",
+        "port": 8000,
+        "db": {"default": {"provider": "managed", "database": "pg"}},
+    }
+    await _seed_service(queries, config=cfg, status=JobStatus.building)
+    resp = await client.get("/api/services/my-app/diagnose", headers=_auth(OWNER_RAW))
+    assert resp.status_code == 200, resp.text
+    messages = resp.json()["bindings"]["messages"]
+    assert any("belongs to another token" in m for m in messages) is refused, messages
 
 
 async def test_redeploy_build_fail_with_previous_image_yields_rollback(harness):

@@ -155,7 +155,14 @@ chmod 0644 "$STAGE/VERSION"
 
 # --- tar -----------------------------------------------------------------
 rm -f "$OUT/$ARTIFACT"
-tar -czf "$OUT/$ARTIFACT" -C "$OUT" "$STAGE_NAME"
+# Root-owned entries: tar extracting as root restores the archived owner, and
+# the CI runner's uid is an ordinary account on many hosts. GNU tar and macOS
+# bsdtar spell the override differently.
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+    tar --owner=0 --group=0 --numeric-owner -czf "$OUT/$ARTIFACT" -C "$OUT" "$STAGE_NAME"
+else
+    tar --uid 0 --gid 0 --numeric-owner -czf "$OUT/$ARTIFACT" -C "$OUT" "$STAGE_NAME"
+fi
 rm -rf "$STAGE"
 
 printf '%s\n' "$OUT/$ARTIFACT"

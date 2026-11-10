@@ -33,9 +33,15 @@ class CaddyAdmin:
         timeout: float = 5.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self._base_url = f"http://{admin_addr}"
+        base_url = f"http://{admin_addr}"
+        if admin_addr.startswith("unix/"):
+            # Caddy skips its Host check on a unix listener, so the host is a placeholder.
+            base_url = "http://caddy-admin"
+            transport = transport or httpx.AsyncHTTPTransport(uds=admin_addr.removeprefix("unix/"))
+        # `admin_addr` is a validated unix socket or loopback port, so an environment
+        # proxy is never legitimate: it would carry routes, edge-auth hashes and TLS config.
         self._client = httpx.AsyncClient(
-            base_url=self._base_url, timeout=timeout, transport=transport
+            base_url=base_url, timeout=timeout, transport=transport, trust_env=False
         )
 
     async def aclose(self) -> None:

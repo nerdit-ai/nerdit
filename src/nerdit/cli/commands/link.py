@@ -1,15 +1,16 @@
 """Claim, inspect, refresh or revoke the daemon's cloud link.
 
 The daemon owns cloud requests, node identity and config writes. Console codes
-travel in argv or a hidden prompt; pre-auth keys use stdin or a hidden prompt;
-secret device codes never leave daemon memory. Never log, persist or echo grants,
-including in errors. API URLs are per-invocation; relay URLs persist, preserving
-an existing relay when no override is supplied.
+and pre-auth keys use stdin or a hidden prompt, never argv (world-readable in
+the process list); secret device codes never leave daemon memory. Never log,
+persist or echo grants, including in errors. API URLs are per-invocation; relay
+URLs persist, preserving an existing relay when no override is supplied.
 
-Bare `link` is read-only status. Positional refresh/code and the mutually
-exclusive device/key-stdin modes perform writes. Flag modes treat an existing
-link, including a race-safe 409, as success. After polling stops, later approval
-cannot complete this flow; timeout and interruption copy must say so.
+Bare `link` is read-only status. Positional `refresh`, `--code` (or any claim
+option) and the mutually exclusive device/key-stdin modes perform writes. Flag
+modes treat an existing link, including a race-safe 409, as success. After
+polling stops, later approval cannot complete this flow; timeout and
+interruption copy must say so.
 
 Restart the local target through its authenticated API to apply changed link
 config, waiting for a fresh boot. Remote targets retain manual restart guidance.
@@ -273,13 +274,19 @@ def _section_values(view: Any) -> dict:
 def link(  # noqa: PLR0913 — one Typer parameter per documented mode/flag of the verb
     code: Optional[str] = typer.Argument(  # noqa: UP007 — Typer needs Optional[]
         None,
+        metavar="refresh",
         help=(
-            "Link code from the cloud console. Omit it while passing --api-url "
-            "to be prompted instead (keeps the code out of shell history); "
-            "omit everything to show link status. The literal 'refresh' re-reads "
-            "the cloud's hosted domain instead of claiming. To link without a "
-            "console code, use --device (approve in a browser) or --key-stdin "
-            "(a pre-auth key on stdin) — neither takes a positional code."
+            "Only the literal 'refresh', which re-reads the cloud's hosted domain "
+            "instead of claiming. A link code here is refused: argv is readable by "
+            "every local user — use --code. Omit everything to show link status."
+        ),
+    ),
+    code_prompt: bool = typer.Option(
+        False,
+        "--code",
+        help=(
+            "Claim with a console link code read from stdin, or a hidden prompt on "
+            "a terminal (never an option value, so it stays off argv)."
         ),
     ),
     api_url: Optional[str] = typer.Option(  # noqa: UP007
@@ -328,7 +335,10 @@ def link(  # noqa: PLR0913 — one Typer parameter per documented mode/flag of t
         help="Seconds to wait for a --device approval before giving up (exit 3).",
     ),
 ) -> None:
-    """Link this daemon (code, --device or --key-stdin), refresh metadata, or show status."""
+    """Link this daemon (--code, --device or --key-stdin), refresh metadata, or show status.
+
+    Scripted claim: echo "$CODE" | nerdit link --code
+    """
     # (D-P34-2) Mode conflicts are usage errors raised BEFORE any client is
     # built, so a mistyped invocation never mints a cloud row, never reads
     # config, and never spends a code. ``typer.BadParameter`` exits 2, the
@@ -336,16 +346,25 @@ def link(  # noqa: PLR0913 — one Typer parameter per documented mode/flag of t
     # flows themselves return.
     if device and key_stdin:
         raise typer.BadParameter("--device and --key-stdin cannot be combined.")
-    if (device or key_stdin) and code is not None:
-        flag = "--device" if device else "--key-stdin"
-        raise typer.BadParameter(f"{flag} links without a code — drop the positional argument.")
-    # D-X16-O11: a pre-auth key never goes on argv. The hidden prompt still
-    # accepts one; the value is never interpolated into the error.
-    if code is not None and code.strip().startswith("nk_"):
+    # D-X16-O11 / C10: a grant never goes on argv (/proc/<pid>/cmdline is
+    # world-readable). Only the 'refresh' keyword is positional; the value is
+    # never interpolated into the error.
+    if code is not None and code.strip().lower() != "refresh":
+        if code.strip().startswith("nk_"):
+            raise typer.BadParameter(
+                "Pre-auth keys never go on argv — pipe the key to 'nerdit link --key-stdin' "
+                "(and treat this one as exposed in shell history)."
+            )
         raise typer.BadParameter(
-            "Pre-auth keys never go on argv — pipe the key to 'nerdit link --key-stdin' "
-            "(and treat this one as exposed in shell history)."
+            "Link codes never go on argv — run 'nerdit link --code' and paste it at the "
+            "hidden prompt (treat this code as exposed; mint a new one)."
         )
+    if (device or key_stdin) and (code is not None or code_prompt):
+        flag = "--device" if device else "--key-stdin"
+        dropped = "--code" if code_prompt else "the positional argument"
+        raise typer.BadParameter(f"{flag} links without a code — drop {dropped}.")
+    if code_prompt and code is not None:
+        raise typer.BadParameter("--code claims a code; 'refresh' takes none.")
 
     # (P34 D1) The two flag modes are dispatched HERE rather than inside
     # ``_link_async``: they take no positional argument at all, so threading
@@ -355,7 +374,7 @@ def link(  # noqa: PLR0913 — one Typer parameter per documented mode/flag of t
         asyncio.run(_key_stdin_entry(api_url, relay_url, enable))
         return
     if not device:
-        asyncio.run(_link_async(code, api_url, relay_url, enable))
+        asyncio.run(_link_async(code, api_url, relay_url, enable, prompt=code_prompt))
         return
 
     try:
@@ -392,6 +411,8 @@ async def _link_async(
     api_url: str | None,
     relay_url: str | None,
     enable: bool,
+    *,
+    prompt: bool = False,
 ) -> None:
     from nerdit.cli.client import get_configured_client
 
@@ -406,10 +427,10 @@ async def _link_async(
         return
 
     if code is None:
-        # Claim options imply a hidden prompt, avoiding argv/history exposure.
+        # --code and claim options read the code off argv (stdin or hidden prompt).
         # Default --enable cannot signal intent; URL options and --no-enable can.
-        if api_url is not None or relay_url is not None or not enable:
-            code = typer.prompt("Link code", hide_input=True).strip()
+        if prompt or api_url is not None or relay_url is not None or not enable:
+            code = _read_link_key("Link code")
             if not code:
                 console.print("[red]No link code entered.[/red]")
                 raise typer.Exit(1)
@@ -557,14 +578,15 @@ def _print_already_linked(name: str) -> None:
     console.print(f"Already linked as {_plain(name)}.")
 
 
-def _read_link_key() -> str:
-    """Read a pre-auth key from stdin or a hidden terminal prompt.
+def _read_link_key(label: str = "Link key") -> str:
+    """Read a pre-auth key or console code from stdin or a hidden terminal prompt.
 
     Strip surrounding whitespace only; preserve case and separators for cloud
-    validation. Never accept the key in argv or echo it into terminal scrollback.
+    validation. Never accept the grant in argv or echo it into terminal scrollback.
+    A pipe is read directly: Click's hidden prompt would prefer /dev/tty over it.
     """
     if sys.stdin is not None and sys.stdin.isatty():
-        return str(typer.prompt("Link key", hide_input=True)).strip()
+        return str(typer.prompt(label, hide_input=True)).strip()
     line = sys.stdin.readline() if sys.stdin is not None else ""
     return line.strip()
 
@@ -955,9 +977,9 @@ async def _configured_relay_url(client: NerditClient) -> str | None:
 def _targets_local_daemon() -> bool:
     """Keep automatic restart limited to a local target."""
     try:
-        from nerdit.config.settings import get_client_config
+        from nerdit.config.settings import get_client_settings
 
-        host, _port, _token = get_client_config()
+        host = get_client_settings().remote_host
     except Exception:  # noqa: BLE001 — advisory; a broken config is not a reason to guess
         return False
     return str(host).strip().strip("[]").lower() in _LOOPBACK_HOSTS

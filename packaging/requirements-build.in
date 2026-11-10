@@ -1,0 +1,10 @@
+# Build-host tools for the release bundle, locked together with the runtime set
+# into packaging/requirements-release.txt by packaging/lock.sh.
+#
+# PyInstaller is pinned HERE, not in pyproject.toml: it is a build-host tool for
+# the release workflow only, never a dependency of the shipped daemon. Bump
+# deliberately, regenerate the lock and re-run packaging/smoke.sh — freezing
+# behaviour is the thing most likely to change under us. 6.16.0 is the version
+# the WP-1 spike actually froze and smoke-tested (packaging/README.md); newer
+# 6.x releases exist but none has been run against packaging/nerdit.spec.
+pyinstaller==6.16.0

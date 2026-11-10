@@ -1,4 +1,4 @@
-"""`utils.fs.atomic_write`: 0600, atomic replace, no tmp residue."""
+"""`utils.fs`: the atomic 0600 writer and the private-dir boot helper."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import stat
 
 import pytest
 
-from nerdit.utils.fs import atomic_write
+from nerdit.utils.fs import atomic_write, private_dir
 
 
 def _mode(path) -> int:
@@ -50,5 +50,39 @@ def test_connect_writes_client_config_0600(tmp_path, monkeypatch):
         return {"version": "t", "gpu_count": 0}
 
     monkeypatch.setattr(NerditClient, "health", _health)
-    asyncio.run(connect._connect_async("h", 9321, "tok"))
+    asyncio.run(connect._connect_async("h", 9321, "tok", scheme="https"))
     assert _mode(tmp_path / ".nerdit" / "config.toml") == 0o600
+
+
+def test_private_dir_creates_0700_and_tightens_a_loose_one(tmp_path, umask_022):
+    fresh = tmp_path / "a" / "data"
+    assert private_dir(fresh, "data_dir") is None
+    assert _mode(fresh) == 0o700
+    loose = tmp_path / "loose"
+    loose.mkdir()
+    loose.chmod(0o755)
+    assert private_dir(loose, "[daemon].upload_dir") == 0o755  # the caller logs it
+    assert _mode(loose) == 0o700
+
+
+def test_private_dir_follows_a_symlinked_dir(tmp_path):
+    real = tmp_path / "bigdisk"
+    real.mkdir()
+    real.chmod(0o755)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    assert private_dir(link, "data_dir") == 0o755
+    assert _mode(real) == 0o700
+    assert link.is_symlink()
+
+
+def test_private_dir_refuses_a_foreign_owned_or_sticky_dir(tmp_path, monkeypatch):
+    sticky = tmp_path / "shared"
+    sticky.mkdir()
+    sticky.chmod(0o1777)
+    with pytest.raises(RuntimeError, match="sticky"):
+        private_dir(sticky, "[daemon].upload_dir")
+    assert _mode(sticky) == 0o1777  # never stripped
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(tmp_path).st_uid + 1)
+    with pytest.raises(RuntimeError, match="data_dir .* is owned by uid .*refusing to boot"):
+        private_dir(tmp_path, "data_dir")

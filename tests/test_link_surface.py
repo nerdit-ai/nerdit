@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import socket
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -39,7 +40,11 @@ from nerdit.core.link.manager import (
 )
 from nerdit.daemon.audit import AuditMiddleware
 from nerdit.daemon.auth import current_principal, hash_token
-from nerdit.daemon.bootstrap import _loopback_base_url, build_link_manager
+from nerdit.daemon.bootstrap import (
+    _loopback_base_url,
+    build_link_manager,
+    resolve_dashboard_upstream,
+)
 from nerdit.daemon.errors import RequestIdMiddleware, register_error_handlers
 from nerdit.daemon.middleware import ScopedTokenAuthMiddleware
 from nerdit.daemon.routes.system import router as system_router
@@ -190,6 +195,25 @@ def test_a_live_capability_resolves_to_the_node_link_submitter_principal() -> No
     # There is no ``api_tokens`` row to stamp, and none was looked for.
     queries.get_api_token_by_hash.assert_not_awaited()
     queries.touch_api_token.assert_not_awaited()
+
+
+def test_the_tunnel_principal_carries_the_operators_link_quotas() -> None:
+    """F12: `[link].max_gpus`/`max_concurrent_jobs` ride the synthetic principal
+    (what `/capabilities` reports); unset or absent settings stay unlimited."""
+
+    def _resolve(settings: object | None) -> tuple[int | None, int | None]:
+        state = SimpleNamespace(link_manager=FakeLinkManager())
+        if settings is not None:
+            state.settings = settings
+        request = SimpleNamespace(app=SimpleNamespace(state=state))
+        principal = ScopedTokenAuthMiddleware._link_principal(request, _TUNNEL["Authorization"])  # type: ignore[arg-type]
+        assert principal is not None and principal.token_id == LINK_PRINCIPAL_ID
+        return principal.max_gpus, principal.max_concurrent_jobs
+
+    capped = SimpleNamespace(link=LinkSettings(max_gpus=1, max_concurrent_jobs=2))
+    assert _resolve(capped) == (1, 2)
+    assert _resolve(SimpleNamespace(link=LinkSettings())) == (None, None)
+    assert _resolve(None) == (None, None)
 
 
 def test_the_tunnel_principal_may_mutate_but_is_only_a_submitter() -> None:
@@ -1117,16 +1141,19 @@ def test_the_doctor_github_detail_never_carries_an_id_name_or_token() -> None:
 def test_the_link_check_is_the_eleventh_and_does_not_displace_the_others() -> None:
     # (P17d D-LIC6) ``license`` joined as the twelfth check; (P26 WP2)
     # ``acme_http_port`` joined as the thirteenth; (P33 D-GH-7)
-    # ``github_token`` joined as the fourteenth and now sits last. ``link``
+    # ``github_token`` joined as the fourteenth; (F49) ``proxy_admin`` as the
+    # fifteenth; (F18) ``link_key_perms`` as the sixteenth, now last. ``link``
     # keeps its position, which is what this test is about — a new check must
     # ADD a row, never displace one.
     body = _surface_app(link_manager=None).get("/api/doctor", headers=_ADMIN).json()
     names = [check["name"] for check in body["checks"]]
     assert names[10] == "link"
-    assert names[-2] == "acme_http_port"
-    assert names[-1] == "github_token"
-    assert len(names) == 14
-    assert len(set(names)) == 14
+    assert names[-4] == "acme_http_port"
+    assert names[-3] == "github_token"
+    assert names[-2] == "proxy_admin"
+    assert names[-1] == "link_key_perms"
+    assert len(names) == 16
+    assert len(set(names)) == 16
 
 
 # ---------------------------------------------------------------------------
@@ -1253,6 +1280,46 @@ def test_every_loopback_base_url_is_a_dialable_origin(host: str) -> None:
 
     url = httpx.URL(_loopback_base_url(SimpleNamespace(host=host, port=9321)))  # type: ignore[arg-type]
     assert url.port == 9321
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [("0.0.0.0", "127.0.0.1:9321"), ("192.168.1.50", "192.168.1.50:9321"), ("::1", "[::1]:9321")],
+)
+def test_dashboard_upstream_is_a_caddy_dial_address(host: str, expected: str) -> None:
+    # Caddy cannot parse the unbracketed `::1:9321` the old code produced.
+    settings = SimpleNamespace(daemon=SimpleNamespace(host=host, port=9321))
+    assert resolve_dashboard_upstream(settings) == expected  # type: ignore[arg-type]
+
+
+def test_a_hostname_bind_is_dialled_at_its_boot_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F22: the tunnel replay and the apex dial never resolve the bind name per call."""
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.50", 0))],
+    )
+
+    class _AnyBind:
+        """A probe socket that binds every address, standing in for a local NIC."""
+
+        def __init__(self, *a, **kw) -> None:  # noqa: ANN002, ANN003
+            pass
+
+        def __enter__(self):  # noqa: ANN204
+            return self
+
+        def __exit__(self, *exc) -> None:  # noqa: ANN002
+            pass
+
+        def bind(self, addr) -> None:  # noqa: ANN001
+            pass
+
+    monkeypatch.setattr(socket, "socket", _AnyBind)
+    daemon = SimpleNamespace(host="nerdit-bind.test", port=9321)
+    assert _loopback_base_url(daemon) == "http://192.168.1.50:9321"  # type: ignore[arg-type]
+    settings = SimpleNamespace(daemon=daemon)
+    assert resolve_dashboard_upstream(settings) == "192.168.1.50:9321"  # type: ignore[arg-type]
 
 
 def _settings(link: LinkSettings, tmp_path: object) -> SimpleNamespace:
@@ -1396,7 +1463,7 @@ async def test_the_node_name_falls_back_to_the_hostname_when_unslugged(
 
 def test_the_claim_keys_are_restart_required() -> None:
     """Whole-section precedent: the manager captures both at boot."""
-    assert {"node_id", "slug"} <= _RESTART_KEYS["link"]
+    assert {"node_id", "slug", "max_gpus", "max_concurrent_jobs"} <= _RESTART_KEYS["link"]
 
 
 def test_the_claim_keys_default_to_unset_and_reject_whitespace() -> None:
@@ -1425,6 +1492,9 @@ def test_the_section_still_carries_no_role_or_admin_knob() -> None:
         # (P26 WP-H) The cloud's hosted base domain — a claim/refresh result,
         # restart-required like every other key here. Still no role knob.
         "nodes_base_domain",
+        # (F12) Quotas of the tunnel principal: they only lower its ceiling.
+        "max_gpus",
+        "max_concurrent_jobs",
     }
 
 

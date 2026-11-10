@@ -283,7 +283,13 @@ def services_run(
         300, "--timeout-s", help="Seconds the command may run before it is killed"
     ),
     env: list[str] = typer.Option(
-        [], "--env", "-e", help="Environment override KEY=VAL for this run only (repeatable)"
+        [],
+        "--env",
+        "-e",
+        help=(
+            "Environment override for this run only: KEY=VAL, or KEY to read it "
+            "from your environment (repeatable)"
+        ),
     ),
     tail: int = typer.Option(
         200, "--tail", help="Log lines to print (server-bounded: must be within [1, 200])"
@@ -295,8 +301,10 @@ def services_run(
     Arguments after -- reach the image entrypoint without a shell; use sh -c
     explicitly for pipes or globbing.
 
-    Never put credentials in argv: Docker inspect and the durable last_run record
-    expose it. Use --env instead; values are masked in audit and omitted in responses.
+    Never put credentials in argv (the process list, Docker inspect and the
+    durable last_run record expose it): pass --env KEY with the value exported in
+    your shell, or store it once with nerdit secrets set --prompt KEY. --env
+    values are masked in audit and omitted in responses.
     Inspect saved outcomes with nerdit diagnose.
 
     Exit codes: 0 successful command, 3 timeout, 1 nonzero/unknown exit or request error.

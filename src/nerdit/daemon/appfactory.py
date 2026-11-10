@@ -10,14 +10,16 @@ import importlib.util
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.routing import Match, Mount, get_route_path
-from starlette.types import Scope
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from nerdit import __version__
 from nerdit.config.settings import NerditSettings
@@ -39,6 +41,7 @@ from nerdit.daemon.routes.deploy import router as deploy_router
 from nerdit.daemon.routes.domains import router as domains_router
 from nerdit.daemon.routes.events import router as events_router
 from nerdit.daemon.routes.gpus import router as gpus_router
+from nerdit.daemon.routes.guides import router as guides_router
 from nerdit.daemon.routes.health import router as health_router
 from nerdit.daemon.routes.hooks import router as hooks_router
 from nerdit.daemon.routes.images import router as images_router
@@ -47,6 +50,7 @@ from nerdit.daemon.routes.link import router as link_router
 from nerdit.daemon.routes.models import router as models_router
 from nerdit.daemon.routes.projects import router as projects_router
 from nerdit.daemon.routes.proxy import router as proxy_router
+from nerdit.daemon.routes.schedules import router as schedules_router
 from nerdit.daemon.routes.secrets import router as secrets_router
 from nerdit.daemon.routes.services import router as services_router
 from nerdit.daemon.routes.share import router as share_router
@@ -75,6 +79,60 @@ class DashboardHtmlMiddleware(BaseHTTPMiddleware):
 
                 return FileResponse(str(index))
         return await call_next(request)
+
+
+def dashboard_csp(settings: NerditSettings) -> str:
+    """Build the dashboard Content-Security-Policy from boot-time settings.
+
+    PostHog's origin joins `connect-src` only while `active_host()` is set,
+    which already refuses a host that is not a plain http(s) origin, so
+    operator config is never spliced into the header. Scripts stay `'self'`:
+    the SPA tells posthog-js to load no remote code.
+    """
+    connect = "'self'"
+    host = settings.posthog.active_host()
+    if host:
+        parts = urlsplit(host)
+        connect += f" {parts.scheme}://{parts.netloc}"
+    # `'unsafe-inline'` styles: the SPA sets `style=` attributes.
+    return (
+        f"default-src 'self'; script-src 'self'; connect-src {connect}; "
+        "img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; "
+        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+    )
+
+
+class SecurityHeadersMiddleware:
+    """Add browser hardening headers to every response, never overriding a route's.
+
+    Everything gets `nosniff` and a `same-origin` referrer policy (`no-referrer`
+    would make Firefox send `Origin: null` on the dashboard's own writes, which
+    the token-less Origin gate refuses); responses outside `/api/` (the
+    dashboard shell, assets, root files) also refuse framing and carry the CSP.
+    Pure ASGI: it edits only the response start, so SSE streams stay unbuffered.
+    """
+
+    def __init__(self, app: ASGIApp, csp: str) -> None:
+        self.app = app
+        self.csp = csp
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        dashboard = not scope["path"].startswith("/api/")
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("Referrer-Policy", "same-origin")
+                if dashboard:
+                    headers.setdefault("X-Frame-Options", "DENY")
+                    headers.setdefault("Content-Security-Policy", self.csp)
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 def mount_dashboard(app: FastAPI) -> None:
@@ -162,14 +220,19 @@ def build_app(
         title="nerditd",
         version=__version__,
         lifespan=lifespan,
-        docs_url="/api/docs",
+        # No Swagger UI/ReDoc: their CDN scripts would run on the token-holding
+        # dashboard origin. The schema stays public for agents and viewers.
+        docs_url=None,
+        redoc_url=None,
         openapi_url="/api/openapi.json",
     )
     register_error_handlers(app)
     # Custom middleware stack assembled inner→outer (`add_middleware` prepends),
     # so the runtime order is:
-    #   RequestId → Dashboard → Auth → Audit → BodyLimit → Idempotency →
-    #   Exception → router
+    #   RequestId → SecurityHeaders → Dashboard → Auth → Audit → BodyLimit →
+    #   Idempotency → Exception → router
+    # - SecurityHeaders wraps everything below, so the dashboard shell, auth
+    #   denials and error envelopes all carry the headers.
     # - Auth (outermost of the trio) resolves the principal before Audit and
     #   Idempotency read it, and logs its own denials (those never reach Audit).
     # - Audit is outer of Idempotency, so a replay short-circuited by Idempotency
@@ -202,6 +265,8 @@ def build_app(
         get_queries=lambda: getattr(app.state, "queries", None),
     )
     app.add_middleware(DashboardHtmlMiddleware)
+    # Boot-frozen: every `[posthog]` key is a restart key.
+    app.add_middleware(SecurityHeadersMiddleware, csp=dashboard_csp(settings))
     # Outermost custom middleware: assigns request_id before auth/handlers read it.
     app.add_middleware(RequestIdMiddleware)
 
@@ -233,6 +298,9 @@ def build_app(
         # like /system/backup, and a two-operation tag would be noise in a
         # generated client. `/api` only — no legacy CLI to serve.
         (license_router, "System"),
+        # The static agent guides, `/api` only, same tag: daemon self-knowledge
+        # like /capabilities, read by any role.
+        (guides_router, "System"),
         # The agent-workspace surface, `/api` only — a brand-new
         # content-bearing surface with no legacy CLI to serve, so no bare-root
         # alias (the `link_router` precedent).
@@ -251,6 +319,8 @@ def build_app(
         (domains_router, "Exposure"),
         # Inbound webhooks: the third per-service exposure surface, same tag.
         (hooks_router, "Exposure"),
+        # App schedules: the daemon calling the app on a timer, same tag.
+        (schedules_router, "Exposure"),
         # (P40b / D-P40-10) The project noun, registered LAST, `/api` only —
         # a brand-new surface with no legacy CLI to serve.
         (projects_router, "Projects"),

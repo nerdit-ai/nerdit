@@ -31,7 +31,6 @@ set -eu
 # --- knobs (defaults keep clear of a real daemon on 9321/443) ---------------
 PORT=${NERDIT_SMOKE_PORT:-9333}
 HTTPS_PORT=${NERDIT_SMOKE_HTTPS_PORT:-9443}
-ADMIN_PORT=${NERDIT_SMOKE_ADMIN_PORT:-19333}
 APP=${NERDIT_SMOKE_APP:-smoke-app}
 TEMPLATE=node-starter
 INSTANCE=nerdit-smoke-$$
@@ -190,14 +189,9 @@ http_enabled = true
 enabled = true
 mdns = true
 https_port = $HTTPS_PORT
-admin_addr = "127.0.0.1:$ADMIN_PORT"
 hostname_override = "$HOSTNAME_OVERRIDE"
 caddy_binary = "$BUNDLE/caddy"
 EOF
-
-if curl -fsS -m 3 "http://127.0.0.1:$ADMIN_PORT/config/" >/dev/null 2>&1; then
-    fail 2 "Caddy already listens on $ADMIN_PORT — pick another NERDIT_SMOKE_ADMIN_PORT"
-fi
 
 if curl -fsk -m 3 "$API/health" >/dev/null 2>&1; then
     fail 2 "something already listens on $API — pick another NERDIT_SMOKE_PORT"

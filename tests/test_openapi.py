@@ -316,7 +316,10 @@ def test_p25_operation_ids_are_present(schema: dict) -> None:
     ``apply_project`` to 91; P41b's discovery and address binding to 93;
     P41d's project logs and diagnosis to 95; P41e's rename to 96.
     The AI gateway adds seven: 103; list_ai_provider_models: 104; the webhook
-    trio (list_hooks, add_hook, remove_hook): 107.
+    trio (list_hooks, add_hook, remove_hook): 107; the schedule six (list/add/remove/
+    run_schedule, list_schedule_runs, get_next_schedule): 113; the monthly AI token
+    limit trio (list/set/remove_ai_budget): 116; the agent guides (list_guides,
+    get_guide): 118.
     """
     op_ids = {op.get("operationId") for _, _, op in _operations(schema)}
     expected = {"get_self_token", "rotate_self_token"}
@@ -325,7 +328,7 @@ def test_p25_operation_ids_are_present(schema: dict) -> None:
     assert {"get_link_project", "push_link_public_address"} <= op_ids
     assert {"project_logs", "diagnose_project"} <= op_ids
     assert "rename_project" in op_ids
-    assert len(op_ids) == 107  # + the eight AI gateway operations + the webhook trio
+    assert len(op_ids) == 118  # + the AI token limit trio + the agent guide pair
 
 
 def test_p40b_operation_ids_are_present(schema: dict) -> None:
@@ -479,6 +482,36 @@ def test_webhook_operations_are_present(schema: dict) -> None:
     assert "/services/{name}/hooks/{hook}" not in paths
 
 
+def test_schedule_operations_are_present(schema: dict) -> None:
+    """The six schedule operations join the ``Exposure`` tag, ``/api`` only."""
+    paths = schema["paths"]
+    collection = paths["/api/services/{name}/schedules"]
+    item = paths["/api/services/{name}/schedules/{schedule}"]
+    run = paths["/api/services/{name}/schedules/{schedule}/run"]
+    runs = paths["/api/services/{name}/schedules/{schedule}/runs"]
+    machine = paths["/api/schedules/next"]
+    assert set(collection) == {"get", "post"} and set(item) == {"delete"}
+    ops = {
+        collection["get"]["operationId"]: collection["get"],
+        collection["post"]["operationId"]: collection["post"],
+        item["delete"]["operationId"]: item["delete"],
+        run["post"]["operationId"]: run["post"],
+        runs["get"]["operationId"]: runs["get"],
+        machine["get"]["operationId"]: machine["get"],
+    }
+    assert set(ops) == {
+        "list_schedules",
+        "add_schedule",
+        "remove_schedule",
+        "run_schedule",
+        "list_schedule_runs",
+        "get_next_schedule",
+    }
+    assert all(op["tags"] == ["Exposure"] for op in ops.values())
+    assert "202" in run["post"]["responses"]
+    assert "/services/{name}/schedules" not in paths
+
+
 def test_legacy_bare_root_aliases_are_hidden_from_the_schema(schema: dict) -> None:
     """The legacy v0.2 root mounts stay functional but undocumented.
 
@@ -526,8 +559,11 @@ def test_batch_operation_ids_are_gone(schema: dict) -> None:
 
 
 def test_ai_gateway_operation_ids_are_present(schema: dict) -> None:
-    """The AI gateway's eight operations keep their pinned ids, under `AI Gateway`."""
+    """The AI gateway's eleven operations keep their pinned ids, under `AI Gateway`."""
     expected = {
+        "list_ai_budgets",
+        "set_ai_budget",
+        "remove_ai_budget",
         "get_ai_gateway",
         "list_ai_routes",
         "list_ai_provider_models",
@@ -540,3 +576,12 @@ def test_ai_gateway_operation_ids_are_present(schema: dict) -> None:
     ops = {op.get("operationId"): op for _, _, op in _operations(schema)}
     assert expected <= set(ops)
     assert all(ops[op_id]["tags"] == ["AI Gateway"] for op_id in expected)
+
+
+def test_guide_operations_are_reads_under_system(schema: dict) -> None:
+    """The agent guide pair: two GETs, tag System, `/api` only."""
+    paths = schema["paths"]
+    assert paths["/api/guides"]["get"]["operationId"] == "list_guides"
+    assert paths["/api/guides/{topic}"]["get"]["operationId"] == "get_guide"
+    assert set(paths["/api/guides"]) == set(paths["/api/guides/{topic}"]) == {"get"}
+    assert paths["/api/guides"]["get"]["tags"] == ["System"]

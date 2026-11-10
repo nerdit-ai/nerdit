@@ -41,13 +41,34 @@ class LogQueries(QueriesBase):
 
     @_serialized
     async def append_logs(
-        self, job_id: str, messages: Sequence[str], stream: LogStream = LogStream.stdout
+        self,
+        job_id: str,
+        messages: Sequence[str],
+        stream: LogStream = LogStream.stdout,
+        *,
+        keep: int | None = None,
     ) -> None:
-        """Append log lines in order with one INSERT batch and one commit."""
+        """Append log lines in order with one INSERT batch and one commit.
+
+        Args:
+            keep: When nonzero, prune this job's `stream` rows to the `keep`
+                newest in the same commit; other streams are never evicted.
+        """
         await self._db.conn.executemany(
             "INSERT INTO job_logs (job_id, stream, message) VALUES (?, ?, ?)",
             [(job_id, stream.value, m) for m in messages],
         )
+        if keep:
+            # Per call the subquery walks this job's newest rows down to the
+            # `keep`-th of `stream`, and the DELETE every older retained row of
+            # the job, other streams included (up to `job_log_days`). A
+            # `(job_id, stream, id)` index would bound both scans.
+            await self._db.conn.execute(
+                """DELETE FROM job_logs WHERE job_id = ? AND stream = ? AND id <= (
+                       SELECT id FROM job_logs WHERE job_id = ? AND stream = ?
+                       ORDER BY id DESC LIMIT 1 OFFSET ?)""",
+                (job_id, stream.value, job_id, stream.value, keep),
+            )
         await self._db.conn.commit()
 
     @_serialized

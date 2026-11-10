@@ -122,6 +122,80 @@
       "type": "object"
     }
   },
+  "add_schedule": {
+    "description": "Have this machine POST to a deployed app's ``path`` on a timer (cron).\n\nEach due minute the daemon POSTs ``{}`` to the running app with headers\n``X-Nerdit-Schedule`` (the name), ``X-Nerdit-Schedule-Run`` (the run id)\nand ``X-Nerdit-Schedule-Token``: the app must compare that token, in\nconstant time, with its ``NERDIT_SCHEDULE_TOKEN`` env var and refuse a\nmismatch. Answer ``202`` and work from your own queue for long jobs.\nNo retry, no overlap (a run still out makes the next ``skipped_overlap``),\none catch-up run after downtime under 24 h. Upsert by name: the same\nname with new fields updates it. At most 10 per app.\n\nRefusals: 422 ``schedule.cron_invalid`` / ``schedule.too_frequent`` /\n``schedule.path_invalid`` / ``schedule.timezone_unknown`` /\n``schedule.name_invalid`` / ``schedule.kind_unsupported``; 409\n``schedule.limit_reached``; 409 ``schedule.restart_required`` (the app\nwas launched by an older daemon: restart it once). Returns\n``{schedule, created}``.\n",
+    "inputSchema": {
+      "properties": {
+        "cron": {
+          "description": "Five fields: minute hour day-of-month month day-of-week. Digits, ``*``, lists ``a,b``, ranges ``a-b``, steps ``*/n`` and ``a-b/n``; day of week 0-7 (0 and 7 are Sunday); no names, no ``@daily``. At most every 5 minutes, e.g. ``0 7 * * 1-5``.",
+          "title": "Cron",
+          "type": "string"
+        },
+        "idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Caller-chosen key: a retry with the same key replays the first result instead of acting twice. Omit and a fresh key is minted per call, so each call acts.",
+          "title": "Idempotency Key"
+        },
+        "name": {
+          "description": "Name (or row id) of an existing deployed app \u2014 only kind 'service' can be exposed: ``share_service``/``add_domain`` refuse a model or database with 422 ``*.kind_unsupported``, while the remove tools just find nothing to undo.",
+          "title": "Name",
+          "type": "string"
+        },
+        "path": {
+          "description": "App path the daemon POSTs ``{}`` to, e.g. ``/_agent/run/morning``.",
+          "title": "Path",
+          "type": "string"
+        },
+        "schedule_name": {
+          "description": "Schedule name: lowercase letters, digits and '-', 1-32 characters, starting with a letter (e.g. ``morning``); the app receives it as ``X-Nerdit-Schedule``.",
+          "title": "Schedule Name",
+          "type": "string"
+        },
+        "timeout_s": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Seconds the call may take, 5-900 (default 300).",
+          "title": "Timeout S"
+        },
+        "timezone": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "IANA zone the cron reads in (default ``UTC``).",
+          "title": "Timezone"
+        }
+      },
+      "required": [
+        "name",
+        "schedule_name",
+        "cron",
+        "path"
+      ],
+      "title": "add_scheduleArguments",
+      "type": "object"
+    }
+  },
   "apply_config": {
     "description": "Declaratively apply a multi-section daemon config document (all-or-nothing).\n\nA dry run needs neither an ``If-Match`` nor an idempotency key.\n",
     "inputSchema": {
@@ -1372,6 +1446,23 @@
       "type": "object"
     }
   },
+  "get_guide": {
+    "description": "Read one agent guide: how to build on this machine, for this daemon version.\n\nUse when: before writing a ``nerdit.toml`` or deploying. Returns\n``{topic, title, daemon_version, markdown}``: the exact keys, the order\nof calls and the failure codes. Start with ``index``.\n",
+    "inputSchema": {
+      "properties": {
+        "topic": {
+          "description": "Guide topic from ``list_guides`` (e.g. ``index``, ``app``, ``ai-job``); an unknown one is 404 ``guide.not_found`` with the valid topics in ``hint``.",
+          "title": "Topic",
+          "type": "string"
+        }
+      },
+      "required": [
+        "topic"
+      ],
+      "title": "get_guideArguments",
+      "type": "object"
+    }
+  },
   "get_project": {
     "description": "The one-call picture of a project: read this before you deploy or diagnose.\n\nReturns the project's services with their state, last deploy and\nendpoint; the models and databases they reference with a readiness\nflag (``null`` when readiness cannot be judged without a secret); every\npublic address under ``addresses``; and ``home``, the node it lives on\n(always this node today). A name outside your scope is 403; an unknown\nname is 404. Secret values never appear here.\n",
     "inputSchema": {
@@ -1403,6 +1494,14 @@
         "name"
       ],
       "title": "get_serviceArguments",
+      "type": "object"
+    }
+  },
+  "list_ai_budgets": {
+    "description": "List the monthly AI gateway token limits in force and this UTC month's use.\n\nReturns ``{default_tokens_month, budgets: [{service, tokens_month,\nused_tokens, month, state, own}]}``; ``state`` is ``ok``, ``warning``\n(80 %) or ``exceeded`` (the gateway answers that app 429\n``budget_exceeded`` until the UTC month turns). ``own: false`` means\nthe machine default alone applies. A non-admin sees its own apps only.\n",
+    "inputSchema": {
+      "properties": {},
+      "title": "list_ai_budgetsArguments",
       "type": "object"
     }
   },
@@ -1522,6 +1621,14 @@
       "type": "object"
     }
   },
+  "list_guides": {
+    "description": "List this daemon's agent guides: ``{daemon_version, guides: [{topic, title, summary}]}``.\n\nStatic text shipped with the daemon, the same for every caller. Read\n``get_guide('index')`` first: it says which guide fits the request.\n",
+    "inputSchema": {
+      "properties": {},
+      "title": "list_guidesArguments",
+      "type": "object"
+    }
+  },
   "list_hooks": {
     "description": "List a deployed app's inbound webhooks (owner or admin only).\n\nReturns ``{service_name, hooks: [{name, sender, path, header, prefix,\nsecret_ref, secret_key, url, created_at}]}``. ``url`` is null until the\nmachine is linked, and answers only once the app is shared.\n",
     "inputSchema": {
@@ -1634,6 +1741,54 @@
         }
       },
       "title": "list_routesArguments",
+      "type": "object"
+    }
+  },
+  "list_schedule_runs": {
+    "description": "A schedule's runs, newest first (50 are kept).\n\nEach run is ``{run_id, trigger, started_at, finished_at, outcome,\nstatus_code}``. ``trigger``: ``cron`` | ``manual`` | ``catchup``.\n``outcome``: ``running``, ``accepted`` (202), ``ok`` (other 2xx),\n``failed`` (any other status), ``timeout``, ``unreachable`` (no\nconnection) or ``skipped_overlap``. The app's response body is never kept.\n",
+    "inputSchema": {
+      "properties": {
+        "limit": {
+          "default": 20,
+          "description": "Runs to return (1-50).",
+          "maximum": 50,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "name": {
+          "description": "Name (or row id) of an existing deployed app \u2014 only kind 'service' can be exposed: ``share_service``/``add_domain`` refuse a model or database with 422 ``*.kind_unsupported``, while the remove tools just find nothing to undo.",
+          "title": "Name",
+          "type": "string"
+        },
+        "schedule_name": {
+          "description": "Schedule name: lowercase letters, digits and '-', 1-32 characters, starting with a letter (e.g. ``morning``); the app receives it as ``X-Nerdit-Schedule``.",
+          "title": "Schedule Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "schedule_name"
+      ],
+      "title": "list_schedule_runsArguments",
+      "type": "object"
+    }
+  },
+  "list_schedules": {
+    "description": "List a deployed app's schedules (owner or admin only).\n\nReturns ``{service_name, schedules: [{name, cron, path, timezone,\ntimeout_s, next_run_at, last_run}]}``. ``next_run_at`` is the next\noccurrence within 8 days (UTC), null when none; a schedule fires only\nwhile the app is running and healthy. ``last_run`` is the newest run\n(``{run_id, trigger, started_at, finished_at, outcome, status_code}``).\n",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "description": "Name (or row id) of an existing deployed app \u2014 only kind 'service' can be exposed: ``share_service``/``add_domain`` refuse a model or database with 422 ``*.kind_unsupported``, while the remove tools just find nothing to undo.",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "list_schedulesArguments",
       "type": "object"
     }
   },
@@ -1937,6 +2092,42 @@
       "type": "object"
     }
   },
+  "remove_schedule": {
+    "description": "Remove a schedule and its run history. Idempotent (``removed: false``).\n\nA schedule still declared in nerdit.toml comes back on the next deploy.\n",
+    "inputSchema": {
+      "properties": {
+        "idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Caller-chosen key: a retry with the same key replays the first result instead of acting twice. Omit and a fresh key is minted per call, so each call acts.",
+          "title": "Idempotency Key"
+        },
+        "name": {
+          "description": "Name (or row id) of an existing deployed app \u2014 only kind 'service' can be exposed: ``share_service``/``add_domain`` refuse a model or database with 422 ``*.kind_unsupported``, while the remove tools just find nothing to undo.",
+          "title": "Name",
+          "type": "string"
+        },
+        "schedule_name": {
+          "description": "Schedule name: lowercase letters, digits and '-', 1-32 characters, starting with a letter (e.g. ``morning``); the app receives it as ``X-Nerdit-Schedule``.",
+          "title": "Schedule Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "schedule_name"
+      ],
+      "title": "remove_scheduleArguments",
+      "type": "object"
+    }
+  },
   "remove_secret": {
     "description": "Delete one secret key, or all of a service's secrets when key is omitted.\n\nDeleting a shared key can break every app still referencing it via\n``${secrets.shared.KEY}``.\n",
     "inputSchema": {
@@ -2174,6 +2365,42 @@
         "command"
       ],
       "title": "run_commandArguments",
+      "type": "object"
+    }
+  },
+  "run_schedule": {
+    "description": "Call a schedule's path now (a ``manual`` run); answers 202 at once.\n\nReturns ``{run_id, outcome}``: ``running``, or ``skipped_overlap`` when\nthe previous run is still out. Read the result with\n``list_schedule_runs``. Refusals: 404 ``schedule.not_found``, 409\n``schedule.service_not_running`` (stopped, failed, degraded or\nmid-cutover), 409 ``schedule.restart_required``.\n",
+    "inputSchema": {
+      "properties": {
+        "idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Caller-chosen key: a retry with the same key replays the first result instead of acting twice. Omit and a fresh key is minted per call, so each call acts.",
+          "title": "Idempotency Key"
+        },
+        "name": {
+          "description": "Name (or row id) of an existing deployed app \u2014 only kind 'service' can be exposed: ``share_service``/``add_domain`` refuse a model or database with 422 ``*.kind_unsupported``, while the remove tools just find nothing to undo.",
+          "title": "Name",
+          "type": "string"
+        },
+        "schedule_name": {
+          "description": "Schedule name: lowercase letters, digits and '-', 1-32 characters, starting with a letter (e.g. ``morning``); the app receives it as ``X-Nerdit-Schedule``.",
+          "title": "Schedule Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "schedule_name"
+      ],
+      "title": "run_scheduleArguments",
       "type": "object"
     }
   },
@@ -2463,6 +2690,43 @@
         "name"
       ],
       "title": "service_statsArguments",
+      "type": "object"
+    }
+  },
+  "set_ai_budget": {
+    "description": "Set an app's monthly AI gateway token limit.\n\nA submitter may only set a value at or below the limit in force (the\napp's own, else the machine default) on apps it owns: raising or\nremoving a limit is for an admin or the console, 403\n``ai_budget.raise_forbidden``. Not a spending guarantee: a\n``provider = \"api\"`` binding or a key in a variable never crosses the\ngateway. Refusals: 404 ``service.not_found``, 403 ``forbidden`` (not\nyour app).\n",
+    "inputSchema": {
+      "properties": {
+        "idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Caller-chosen key: a retry with the same key replays the first result instead of acting twice. Omit and a fresh key is minted per call, so each call acts.",
+          "title": "Idempotency Key"
+        },
+        "service": {
+          "description": "The app to limit.",
+          "title": "Service",
+          "type": "string"
+        },
+        "tokens_month": {
+          "description": "Prompt + completion tokens per UTC month, every alias of the app summed.",
+          "exclusiveMinimum": 0,
+          "title": "Tokens Month",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "service",
+        "tokens_month"
+      ],
+      "title": "set_ai_budgetArguments",
       "type": "object"
     }
   },

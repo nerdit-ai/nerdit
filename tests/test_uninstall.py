@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime
 import os
+import shutil
 import signal
 import sys
 from pathlib import Path
@@ -184,6 +185,8 @@ def _settings(
     instance_id: str = "default",
     ollama_image: str | None = None,
     archive_dir: Path | None = None,
+    link_key_file: Path | None = None,
+    caddy_binary: str | None = None,
 ) -> NerditSettings:
     daemon = {
         "pid_file": str(pid_file),
@@ -198,6 +201,10 @@ def _settings(
         kwargs["models"] = {"ollama_image": ollama_image}
     if archive_dir is not None:
         kwargs["retention"] = {"audit_archive_dir": str(archive_dir)}
+    if link_key_file is not None:
+        kwargs["link"] = {"key_file": str(link_key_file)}
+    if caddy_binary is not None:
+        kwargs["proxy"] = {"caddy_binary": caddy_binary}
     return NerditSettings(**kwargs)
 
 
@@ -391,21 +398,25 @@ def test_yes_skips_prompt(fake_home, tmp_path, monkeypatch):
 def test_caddy_pid_read_before_deletion(fake_home, tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     _populate_data_dir(data_dir)
+    # (C12) The unit user writes caddy_binary: it must not pick the needle.
     settings = _settings(
-        data_dir, pid_file=data_dir / "nerditd.pid", upload_dir=data_dir / "uploads"
+        data_dir,
+        pid_file=data_dir / "nerditd.pid",
+        upload_dir=data_dir / "uploads",
+        caddy_binary="/usr/sbin/sshd",
     )
     _patch_command(monkeypatch, settings, _FakeClient())
 
-    calls: list[tuple[int, str]] = []
+    calls: list[tuple[int, str, dict]] = []
     monkeypatch.setattr(
-        uninstall_mod, "_terminate", lambda pid, label, **_k: calls.append((pid, label)) or True
+        uninstall_mod, "_terminate", lambda pid, label, **k: calls.append((pid, label, k)) or True
     )
 
     uninstall(yes=True, dry_run=False, purge_images=False, keep_data=False)
 
     # caddy.pid content 888888 reached the kill helper even though the file
-    # (inside data_dir) is gone afterwards.
-    assert (888888, "caddy") in calls
+    # (inside data_dir) is gone afterwards; fixed needle, owner-checked.
+    assert (888888, "caddy", {"expect_cmd": "caddy", "expect_uid": os.getuid()}) in calls
     assert not (data_dir / "caddy.pid").exists()
 
 
@@ -717,8 +728,9 @@ def test_live_daemon_guard_refuses(fake_home, tmp_path, monkeypatch, capsys):
     held = os.open(str(data_dir / ".restore.lock"), os.O_CREAT | os.O_RDWR, 0o600)
     fcntl.flock(held, fcntl.LOCK_SH)
 
+    (data_dir / "nerditd.pid").write_text("616161")
     settings = _settings(
-        data_dir, pid_file=data_dir / "nonexistent.pid", upload_dir=data_dir / "uploads"
+        data_dir, pid_file=data_dir / "nerditd.pid", upload_dir=data_dir / "uploads"
     )
     container = _FakeContainer("c1" * 6, "nerdit-app", "running")
     client = _FakeClient(containers=[container], images=[_FakeImage(["nerdit-app/x:1"])])
@@ -741,6 +753,10 @@ def test_live_daemon_guard_refuses(fake_home, tmp_path, monkeypatch, capsys):
         assert client.images.removed == []
         out = " ".join(capsys.readouterr().out.split())  # collapse rich wrapping
         assert "nothing was removed" in out
+        # `_terminate` may have skipped the pid (stale, another user's): no claim
+        # that it was signalled.
+        assert "pid 616161 is gone or was not ours to signal" in out
+        assert "signalled" not in out
     finally:
         fcntl.flock(held, fcntl.LOCK_UN)
         os.close(held)
@@ -780,6 +796,7 @@ def test_keep_data_preserves_data_key_certs(fake_home, tmp_path, monkeypatch):
     assert not pid_file.exists()  # pid/boot/uploads still cleaned (outside data_dir)
     assert not (pid_file.parent / "nerditd.boot.log").exists()
     assert not upload_dir.exists()
+    assert not (data_dir / "caddy.pid").exists()  # Caddy is reaped; its pid file goes
     assert container.removed is True  # docker teardown still ran
 
 
@@ -1144,6 +1161,13 @@ def test_template_drop_in_is_removed_but_operator_overrides_stay(fake_home, tmp_
     uninstall_mod._remove_unit(unit)
     assert not drop_ins.exists()
 
+    # Any system install carries the metadata-egress drop-in, template or not.
+    drop_ins.mkdir()
+    (drop_ins / "40-metadata-egress.conf").write_text("[Service]\n")
+    unit.unit_path.write_text("[Unit]\n")
+    uninstall_mod._remove_unit(unit)
+    assert not drop_ins.exists()
+
     drop_ins.mkdir()
     (drop_ins / "10-fork-safe.conf").write_text("[Service]\n")
     (drop_ins / "override.conf").write_text("[Service]\n")
@@ -1469,7 +1493,7 @@ def test_failed_unit_stop_is_recorded_and_the_signal_path_takes_over(
     monkeypatch.setattr("subprocess.run", _FakeRun(returncode=5, stderr="Job failed.\n"))
     signalled: list[tuple[int, float]] = []
 
-    def _term(pid, label, *, grace_s=5.0, expect_cmd=None):
+    def _term(pid, label, *, grace_s=5.0, expect_cmd=None, expect_uid=None):
         signalled.append((pid, grace_s))
         return True
 
@@ -1722,3 +1746,388 @@ def test_unsafe_target_refuses_ancestors_of_home_and_cwd(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path / "a" / "b")
     assert _unsafe_target("data dir", tmp_path / "a") is not None
     assert _unsafe_target("data dir", tmp_path / "sibling") is None
+
+
+# --------------------------------------------------------------------------- #
+# security lot 20C (audit C9, C7, C12, C15): the root uninstall acts as owner
+# --------------------------------------------------------------------------- #
+
+
+class _ExitedError(Exception):
+    """Stands in for `os._exit` so a test never ends the pytest process."""
+
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+
+def _raise_exited(code: int) -> None:
+    raise _ExitedError(code)
+
+
+def test_run_as_same_uid_runs_inline(monkeypatch):
+    monkeypatch.setattr(uninstall_mod.os, "fork", lambda: pytest.fail("no fork for the same uid"))
+    ran: list[int] = []
+    assert uninstall_mod._run_as(os.getuid(), os.getgid(), lambda: ran.append(1)) is True
+    assert ran == [1]
+
+
+def test_run_as_child_drops_privileges_then_exits(monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(uninstall_mod.os, "fork", lambda: 0)
+    monkeypatch.setattr(uninstall_mod.os, "setgroups", lambda g: calls.append(("setgroups", g)))
+    monkeypatch.setattr(uninstall_mod.os, "setgid", lambda g: calls.append(("setgid", g)))
+    monkeypatch.setattr(uninstall_mod.os, "setuid", lambda u: calls.append(("setuid", u)))
+    monkeypatch.setattr(uninstall_mod.os, "_exit", _raise_exited)
+    other = os.getuid() + 1
+
+    with pytest.raises(_ExitedError) as exc:
+        uninstall_mod._run_as(other, 4322, lambda: calls.append("fn"))
+    assert exc.value.code == 0
+    assert calls == [("setgroups", []), ("setgid", 4322), ("setuid", other), "fn"]
+
+    def _boom() -> None:
+        raise typer.Exit(3)
+
+    # Any exit, typer's included, ends the child with 1 instead of unwinding.
+    with pytest.raises(_ExitedError) as exc:
+        uninstall_mod._run_as(other, 4322, _boom)
+    assert exc.value.code == 1
+
+
+def test_run_as_parent_waits_and_maps_the_status(monkeypatch):
+    monkeypatch.setattr(uninstall_mod.os, "fork", lambda: 4242)
+    for status, ok in ((0, True), (256, False)):
+        waited: list[int] = []
+        monkeypatch.setattr(
+            uninstall_mod.os,
+            "waitpid",
+            lambda pid, _opts, _s=status, _w=waited: (_w.append(pid), (pid, _s))[1],
+        )
+        fn = lambda: pytest.fail("the parent never runs fn")  # noqa: E731
+        assert uninstall_mod._run_as(os.getuid() + 1, 0, fn) is ok
+        assert waited == [4242]
+
+
+def _owned_by(monkeypatch, path: Path, uid: int, gid: int) -> None:
+    """Make *path* stat as owned by uid/gid (the tmp tree is the test user's)."""
+    real = os.stat
+
+    def fake_stat(p, *a, **kw):
+        st = real(p, *a, **kw)
+        if str(p) != str(path):
+            return st
+        fields = list(st[:10])
+        fields[4], fields[5] = uid, gid
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "stat", fake_stat)
+
+
+def _adopted_system_install(tmp_path, monkeypatch) -> tuple[Path, Path, InstallLayout]:
+    """A root uninstall of a system layout whose unit runs as uid 4321 (gid 4322)."""
+    home = tmp_path / "alice"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(uninstall_mod, "_adopt_unit_home", lambda: str(home))
+    monkeypatch.setattr(uninstall_mod, "_ADOPTED_HOME", home)
+    monkeypatch.setattr(uninstall_mod, "_INVOKING_HOME", tmp_path / "root")
+    monkeypatch.setattr(uninstall_mod.os, "geteuid", lambda: 0)
+    data_dir = home / ".nerdit"
+    _populate_data_dir(data_dir)
+    pid_file = home / "run" / "nerditd.pid"
+    pid_file.parent.mkdir()
+    pid_file.write_text("999999")
+    settings = _settings(data_dir, pid_file=pid_file, upload_dir=data_dir / "uploads")
+    _patch_command(monkeypatch, settings, _FakeClient())
+    layout = _install_layout(tmp_path / "opt", mode="system")
+    monkeypatch.setattr(uninstall_mod, "detect_install_layout", lambda: layout)
+    _owned_by(monkeypatch, home, 4321, 4322)
+    return data_dir, pid_file, layout
+
+
+def test_adopted_uninstall_deletes_data_as_the_home_owner(tmp_path, monkeypatch):
+    """The data phase runs as the unit user (C9/C7); the system layout after, as root."""
+    data_dir, pid_file, layout = _adopted_system_install(tmp_path, monkeypatch)
+    signalled: dict[str, dict] = {}
+    monkeypatch.setattr(
+        uninstall_mod, "_terminate", lambda pid, label, **k: signalled.update({label: k}) or True
+    )
+    phases: list[tuple] = []
+
+    def _run_as(uid, gid, fn):
+        phases.append((uid, gid, pid_file.exists(), layout.versions_dir.exists()))
+        fn()
+        phases.append(("after", layout.versions_dir.exists()))
+        return True
+
+    monkeypatch.setattr(uninstall_mod, "_run_as", _run_as)
+
+    uninstall(yes=True, dry_run=False, purge_images=False, keep_data=False)
+
+    # The pid file reached the owner phase (no root-side unlink before it), and
+    # the owner phase left the root-owned layout alone.
+    assert phases == [(4321, 4322, True, True), ("after", True)]
+    assert not data_dir.exists()
+    assert not pid_file.exists()
+    assert not layout.versions_dir.exists()
+    assert not layout.shim.is_symlink()
+    assert signalled["nerditd"]["expect_uid"] == 4321
+    assert signalled["caddy"] == {"expect_cmd": "caddy", "expect_uid": 4321}
+
+
+def test_root_sweeps_what_the_owner_phase_could_not_delete(tmp_path, monkeypatch, capsys):
+    """Container-written entries (another uid) survive the owner phase; root's
+    fd-based rmtree takes them afterwards, so a system uninstall still exits 0."""
+    data_dir, _pid_file, layout = _adopted_system_install(tmp_path, monkeypatch)
+    monkeypatch.setattr(uninstall_mod, "_terminate", lambda pid, label, **_k: True)
+    # The owner phase ran but left everything (as if every entry were foreign-owned).
+    monkeypatch.setattr(uninstall_mod, "_run_as", lambda uid, gid, fn: True)
+
+    uninstall(yes=True, dry_run=False, purge_images=False, keep_data=False)
+
+    assert not data_dir.exists()
+    assert not layout.versions_dir.exists()
+    assert "Nerdit uninstalled." in capsys.readouterr().out
+
+
+def test_root_sweep_refuses_a_symlinked_data_dir(tmp_path, monkeypatch, capsys):
+    """A data dir swapped for a symlink after the owner phase must not be followed."""
+    data_dir, _pid_file, _layout = _adopted_system_install(tmp_path, monkeypatch)
+    monkeypatch.setattr(uninstall_mod, "_terminate", lambda pid, label, **_k: True)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep").write_text("x")
+
+    def _swap(uid, gid, fn):
+        shutil.rmtree(data_dir)
+        data_dir.symlink_to(victim)
+        return True
+
+    monkeypatch.setattr(uninstall_mod, "_run_as", _swap)
+
+    with pytest.raises(typer.Exit) as exc:
+        uninstall(yes=True, dry_run=False, purge_images=False, keep_data=False)
+
+    assert exc.value.exit_code == 1
+    assert (victim / "keep").exists()
+    assert data_dir.is_symlink()
+    assert "Still on disk:" in capsys.readouterr().out
+
+
+def test_failed_owner_phase_keeps_the_layout_and_exits_nonzero(tmp_path, monkeypatch, capsys):
+    """A child that never finished must not read as success (Invariant #4), and
+    root keeps the layout so its `nerdit` can finish the job."""
+    data_dir, _pid_file, layout = _adopted_system_install(tmp_path, monkeypatch)
+    monkeypatch.setattr(uninstall_mod, "_terminate", lambda pid, label, **_k: True)
+    monkeypatch.setattr(uninstall_mod, "_run_as", lambda uid, gid, fn: False)
+
+    with pytest.raises(typer.Exit) as exc:
+        uninstall(yes=True, dry_run=False, purge_images=False, keep_data=False)
+
+    assert exc.value.exit_code == 1
+    assert layout.versions_dir.exists()
+    assert layout.shim.is_symlink()
+    out = " ".join(capsys.readouterr().out.split())
+    assert "entries the service user cannot delete are then removed as root" in out
+    assert "did not finish" in out
+    assert "Still on disk:" in out
+    assert "NOT fully uninstalled" in out
+    assert "Nerdit uninstalled." not in out
+
+
+def test_partial_data_dir_delete_takes_the_rest_and_exits_nonzero(
+    fake_home, tmp_path, monkeypatch, capsys
+):
+    """One undeletable entry (a root-written container file under an owner-run
+    delete) must not shield the key or the rest, and the exit code says so."""
+    data_dir = tmp_path / "data"
+    _populate_data_dir(data_dir)
+    stuck = data_dir / "services" / "x" / "data.txt"
+    settings = _settings(
+        data_dir, pid_file=data_dir / "nerditd.pid", upload_dir=data_dir / "uploads"
+    )
+    _patch_command(monkeypatch, settings, _FakeClient())
+    real_unlink = os.unlink
+
+    def _unlink(path, *a, **kw):
+        if os.path.basename(path) == stuck.name:
+            raise PermissionError("denied")
+        return real_unlink(path, *a, **kw)
+
+    monkeypatch.setattr(os, "unlink", _unlink)
+
+    with pytest.raises(typer.Exit) as exc:
+        uninstall(yes=True, dry_run=False, purge_images=False, keep_data=False)
+
+    assert exc.value.exit_code == 1
+    assert stuck.exists()
+    assert [p.name for p in data_dir.iterdir()] == ["services"]  # secrets.key et al. gone
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Could not fully remove" in out
+    assert "Still on disk:" in out
+    assert "NOT fully uninstalled" in out
+    assert "Nerdit uninstalled." not in out
+
+
+def test_user_mode_deletes_inline_without_forking(fake_home, tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    _populate_data_dir(data_dir)
+    settings = _settings(
+        data_dir, pid_file=data_dir / "nerditd.pid", upload_dir=data_dir / "uploads"
+    )
+    _patch_command(monkeypatch, settings, _FakeClient())
+    layout = _install_layout(fake_home)
+    monkeypatch.setattr(uninstall_mod, "detect_install_layout", lambda: layout)
+    monkeypatch.setattr(uninstall_mod.os, "fork", lambda: pytest.fail("user mode must not fork"))
+    real_run_as = uninstall_mod._run_as
+    uids: list[int] = []
+    monkeypatch.setattr(
+        uninstall_mod, "_run_as", lambda uid, gid, fn: uids.append(uid) or real_run_as(uid, gid, fn)
+    )
+
+    uninstall(yes=True, dry_run=False, purge_images=False, keep_data=False)
+
+    assert uids == [os.getuid()]
+    assert not data_dir.exists()
+    assert not layout.versions_dir.exists()
+    assert not layout.shim.parent.exists()  # the user-mode bin/ rmdir still runs
+
+
+@posix_only
+def test_lock_never_follows_a_symlink(tmp_path):
+    import fcntl
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    target = tmp_path / "target"
+    target.write_text("keep")
+    (data_dir / ".restore.lock").symlink_to(target)
+
+    assert uninstall_mod._acquire_data_dir_lock(data_dir, attempts=1) == (False, None)
+    assert target.read_text() == "keep"
+    # The probe does not follow it either: a held target is not this dir's lock.
+    held = os.open(str(target), os.O_RDWR)
+    fcntl.flock(held, fcntl.LOCK_SH)
+    try:
+        assert uninstall_mod._data_dir_is_free(data_dir) is True
+    finally:
+        os.close(held)
+
+
+@posix_only
+def test_symlinked_lock_refuses_the_uninstall(fake_home, tmp_path, monkeypatch, capsys):
+    data_dir = tmp_path / "data"
+    _populate_data_dir(data_dir)
+    nologin = tmp_path / "etc" / "nologin"
+    nologin.parent.mkdir()
+    (data_dir / ".restore.lock").unlink()
+    (data_dir / ".restore.lock").symlink_to(nologin)  # dangling: O_CREAT would make it
+    settings = _settings(
+        data_dir, pid_file=data_dir / "nerditd.pid", upload_dir=data_dir / "uploads"
+    )
+    _patch_command(monkeypatch, settings, _FakeClient())
+
+    with pytest.raises(typer.Exit) as exc:
+        uninstall(yes=True, dry_run=False, purge_images=False, keep_data=False)
+    assert exc.value.exit_code == 1
+    assert not nologin.exists()
+    assert (data_dir / "nerdit.db").exists()
+    out = " ".join(capsys.readouterr().out.split())
+    assert "is a symlink, refusing" in out
+    assert out.count("nothing was removed") == 1
+
+
+def test_pid_file_created_after_the_manifest_is_left_alone(fake_home, tmp_path, monkeypatch):
+    """Absent at manifest time means never validated, so never unlinked (C9a)."""
+    data_dir = tmp_path / "data"
+    _populate_data_dir(data_dir)
+    pid_file = tmp_path / "run" / "nerditd.pid"
+    settings = _settings(data_dir, pid_file=pid_file, upload_dir=tmp_path / "uploads")
+    _patch_command(monkeypatch, settings, _FakeClient())
+    real_build = uninstall_mod.build_manifest
+
+    def _build_then_plant(*a, **k):
+        manifest = real_build(*a, **k)
+        pid_file.parent.mkdir()
+        pid_file.write_text("1")
+        return manifest
+
+    monkeypatch.setattr(uninstall_mod, "build_manifest", _build_then_plant)
+
+    uninstall(yes=True, dry_run=False, purge_images=False, keep_data=False)
+
+    assert pid_file.exists()
+    assert not data_dir.exists()
+
+
+needs_proc = pytest.mark.skipif(not Path("/proc/self").is_dir(), reason="needs /proc")
+
+
+@needs_proc
+def test_terminate_signals_only_the_expected_owner(monkeypatch, capsys):
+    real_stat = os.stat
+
+    def fake_stat(path, *a, **kw):
+        if str(path) == "/proc/4242":
+            return SimpleNamespace(st_uid=1001)
+        if str(path) == "/proc/4343":
+            raise FileNotFoundError(path)
+        return real_stat(path, *a, **kw)
+
+    monkeypatch.setattr(uninstall_mod.os, "stat", fake_stat)
+    monkeypatch.setattr(uninstall_mod, "_process_command", lambda pid: "/opt/nerdit/caddy run")
+    killed: list[tuple[int, int]] = []
+
+    def _kill(pid, sig):
+        killed.append((pid, sig))
+        raise ProcessLookupError
+
+    monkeypatch.setattr(uninstall_mod.os, "kill", _kill)
+
+    # Another user's process behind a planted pid file, then a gone one.
+    assert _terminate(4242, "caddy", expect_cmd="caddy", expect_uid=1000) is True
+    assert _terminate(4343, "caddy", expect_cmd="caddy", expect_uid=1000) is True
+    assert killed == []
+    assert "belongs to another user" in " ".join(capsys.readouterr().out.split())
+    # The owner's own process is signalled as before.
+    assert _terminate(4242, "caddy", expect_cmd="caddy", expect_uid=1001) is True
+    assert killed == [(4242, signal.SIGTERM)]
+
+
+def test_relocated_node_key_is_listed_deleted_and_kept_with_keep_data(
+    fake_home, tmp_path, monkeypatch
+):
+    """C15: a `[link].key_file` override outside data_dir is not left behind."""
+    data_dir = tmp_path / "data"
+    _populate_data_dir(data_dir)
+    node_key = tmp_path / "keys" / "node.key"
+    node_key.parent.mkdir()
+    node_key.write_text("K")
+    settings = _settings(
+        data_dir,
+        pid_file=data_dir / "nerditd.pid",
+        upload_dir=data_dir / "uploads",
+        link_key_file=node_key,
+    )
+    factory = _factory(_FakeClient())
+    manifest = build_manifest(settings, purge_images=False, docker_client_factory=factory)
+    assert [(ep.label, ep.kind) for ep in manifest.extra_paths if ep.path == node_key] == [
+        ("node key (override)", "key_file")
+    ]
+    inside = data_dir / "link" / "node.key"
+    inside.parent.mkdir()
+    inside.write_text("K")
+    in_data = _settings(
+        data_dir,
+        pid_file=data_dir / "nerditd.pid",
+        upload_dir=data_dir / "uploads",
+        link_key_file=inside,
+    )
+    listed = build_manifest(in_data, purge_images=False, docker_client_factory=factory)
+    assert all(ep.path != inside for ep in listed.extra_paths)  # dies with the rmtree
+
+    _patch_command(monkeypatch, settings, _FakeClient())
+    uninstall(yes=True, dry_run=False, purge_images=False, keep_data=True)
+    assert node_key.exists()  # kept with the data, like the secrets key
+    uninstall(yes=True, dry_run=False, purge_images=False, keep_data=False)
+    assert not node_key.exists()

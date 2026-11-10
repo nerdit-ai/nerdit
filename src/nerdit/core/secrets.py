@@ -19,6 +19,7 @@ values. Atomic temp-file replacement prevents truncated writes.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -52,6 +53,11 @@ _SECRET_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # can never collide with any past or future service file. User-facing surfaces
 # keep the word `shared`; routes translate.
 SHARED_SCOPE = "_shared"
+
+# Daemon-only scope holding each service row's schedule token
+# (`core/schedules.py`). Same underscore argument: no route translates to it, so
+# nothing outside the daemon can write, list or reference it.
+SCHEDULE_TOKEN_SCOPE = "_schedule-tokens"
 
 # Internal storage names above the service scope (D-P40-8), same underscore
 # argument as `_shared`: `_project-<prj_id>` is the project scope, id-keyed so
@@ -170,6 +176,8 @@ class SecretManager:
         # is lock-free *except* the legacy late re-encrypt branch, which
         # `set()`/`delete_key()` reach while already holding the lock.
         self._lock = threading.RLock()
+        # Key paths already warned about: the key is re-read on every operation.
+        self._key_perm_warned: set[Path] = set()
         # Startup order matters: finish an interrupted rotation first (so the
         # key state is settled), then migrate any legacy plaintext files.
         self._resume_rotation()
@@ -195,7 +203,7 @@ class SecretManager:
         # escape the secrets directory via path separators or `..`. `fullmatch`,
         # since `$` alone would admit a trailing newline in what becomes a filename.
         if (
-            service != SHARED_SCOPE
+            service not in (SHARED_SCOPE, SCHEDULE_TOKEN_SCOPE)
             and not _PROJECT_STEM_RE.fullmatch(service)
             and not _ENV_STEM_RE.fullmatch(service)
             and not DNS_LABEL_RE.fullmatch(service)
@@ -229,15 +237,16 @@ class SecretManager:
     def self_check(self) -> bool:
         """Confirm the active key can encrypt-then-decrypt a constant, in memory.
 
-        Zero filesystem writes: it reads the existing key file (the `GET
-        /doctor` caller checks `key_path.is_file()` first, so this never
-        triggers key creation) and round-trips a fixed non-secret probe through
+        Zero filesystem writes: it reads the existing key file without
+        tightening its mode (the `GET /doctor` caller reports a loose key, and
+        classifies the path first, so this never triggers key creation) and
+        round-trips a fixed non-secret probe through
         AES-256-GCM. No real secret value ever touches this path. Returns
         `True` on a clean round-trip; propagates `SecretDecryptError`
         when the key file is unreadable/malformed (the caller maps that to a
         failing check without echoing key material).
         """
-        key = self._read_key_file(self._key_path)
+        key = self._read_key_file(self._key_path, tighten=False)
         probe = b"nerdit-doctor-self-check"
         aad = _AAD_PREFIX + b"_doctor"
         nonce = os.urandom(_NONCE_BYTES)
@@ -278,12 +287,30 @@ class SecretManager:
             # Exists but unlistable (EACCES, ENOTDIR, EIO…): assume material.
             return True
 
-    def _read_key_file(self, path: Path) -> bytes:
-        """Read a key file (hex + newline) — errors never echo key material."""
+    def _read_key_file(self, path: Path, *, tighten: bool = True) -> bytes:
+        """Read a key file (hex + newline) through one fd; errors never echo key material.
+
+        `O_NOFOLLOW` refuses a symlinked key file (a symlinked parent still
+        works); `O_NONBLOCK` and `S_ISREG` refuse a FIFO or device without
+        blocking. With *tighten*, a key this user owns with group/other bits is
+        tightened to 0600; one owned by another uid is read anyway, so secrets
+        still decrypt, and warned about once (`GET /doctor` reports both).
+        """
         try:
-            key = bytes.fromhex(path.read_text(encoding="utf-8").strip())
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise SecretDecryptError(f"Secrets key file {path} is not a regular file.")
+                if tighten:
+                    self._secure_key_fd(path, fd, st)
+                raw = os.read(fd, 4096)  # 65 bytes expected; more is malformed anyway
+            finally:
+                os.close(fd)
+            key = bytes.fromhex(raw.decode("utf-8").strip())
         except OSError as exc:
-            raise SecretDecryptError(f"Cannot read secrets key file {path}: {exc}") from None
+            hint = " (a symlinked key file is refused)" if exc.errno == errno.ELOOP else ""
+            raise SecretDecryptError(f"Cannot read secrets key file {path}: {exc}{hint}") from None
         except ValueError:
             raise SecretDecryptError(
                 f"Secrets key file {path} is malformed (expected {_KEY_BYTES * 2} hex chars)."
@@ -294,6 +321,23 @@ class SecretManager:
                 f"(expected {_KEY_BYTES * 2} hex chars)."
             )
         return key
+
+    def _secure_key_fd(self, path: Path, fd: int, st: os.stat_result) -> None:
+        """Tighten a loose key this user owns to 0600; warn once about one it cannot fix."""
+        mode = stat.S_IMODE(st.st_mode)
+        problem = None
+        if st.st_uid != os.geteuid():
+            problem = f"is owned by uid {st.st_uid}, expected {os.geteuid()}"
+        elif mode & 0o077:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError as exc:
+                problem = f"is mode {mode:04o} and cannot be tightened ({exc.strerror})"
+            else:
+                logger.warning("Secrets key file %s mode was %04o, tightened to 0600", path, mode)
+        if problem and path not in self._key_perm_warned:
+            self._key_perm_warned.add(path)
+            logger.warning("Secrets key file %s %s; reading it anyway", path, problem)
 
     def _write_key_file(self, path: Path, key: bytes, *, atomic: bool = False) -> None:
         """Write a key file 0600 via O_EXCL (no world-readable window).
@@ -723,6 +767,22 @@ class SecretManager:
             path = self._path(service)
             self._atomic_write(path, self._encrypt(service, merged, self._ensure_key()))
             return sorted(merged.keys())
+
+    def setdefault(self, service: str, key: str, value: str) -> str:
+        """Return the stored value of `key`, storing `value` first when absent.
+
+        Atomic under the writers' lock, so two concurrent first launches agree.
+        """
+        validate_secret_items({key: value})
+        with self._lock:
+            current = self.load(service)
+            if key in current:
+                return current[key]
+            current[key] = value
+            self._atomic_write(
+                self._path(service), self._encrypt(service, current, self._ensure_key())
+            )
+            return value
 
     def delete_key(self, service: str, key: str) -> bool:
         """Remove one key. Returns True if it existed, False otherwise."""

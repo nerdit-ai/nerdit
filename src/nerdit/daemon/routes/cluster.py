@@ -51,15 +51,15 @@ async def cluster_info(request: Request) -> ClusterInfo:
     """Return daemon metadata for the dashboard."""
     settings = request.app.state.settings
     uptime = int((datetime.now(UTC) - _started_at(request)).total_seconds())
-    # Emit PostHog config only when analytics are enabled AND a key is set; a
-    # daemon with no key ships an inert dashboard (the key is a publishable
-    # client-side token, safe to hand the browser).
-    posthog = settings.posthog
-    posthog_on = posthog.enabled and bool(posthog.project_key)
+    # Emit PostHog config only when analytics are enabled, keyed and the host
+    # is one the dashboard CSP allows (`active_host`); otherwise the dashboard
+    # stays inert (the key is a publishable client-side token, safe to hand the
+    # browser).
+    posthog_host = settings.posthog.active_host()
     return ClusterInfo(
         hostname=socket.gethostname(),
         version=nerdit.__version__,
         uptime_seconds=uptime,
-        posthog_key=posthog.project_key if posthog_on else None,
-        posthog_host=posthog.host if posthog_on else None,
+        posthog_key=settings.posthog.project_key if posthog_host is not None else None,
+        posthog_host=posthog_host,
     )

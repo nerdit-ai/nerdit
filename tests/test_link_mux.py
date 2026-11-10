@@ -714,6 +714,11 @@ async def test_an_oversized_inline_body_is_refused_too() -> None:
     ctx, sink = _ctx(httpx.ASGITransport(app=app), limits=limits)
     mux = StreamMux(ctx)
     await mux.handle(_frame(method="POST", path="/x", body_b64=encode_body(b"far too long")))
+    # F13: the decoded body is dropped at once, before the serving task runs.
+    stream = mux._streams["s1"]
+    assert stream.body_overflow is True
+    assert stream.body_parts == []
+    assert stream.frame.body_b64 is None
     await sink.wait(lambda: bool(sink.of("stream_error")))
     assert app.hits == 0
     assert sink.only_error()["message"] == "the request body exceeded the relay limit"
@@ -1852,6 +1857,72 @@ async def test_hook_carriers_are_dropped_from_ordinary_app_streams() -> None:
     request = app_transport.requests[0]
     for carrier in (HOOK_HEADER, DELIVERY_HEADER, RECEIVED_AT_HEADER):
         assert carrier not in request.headers, carrier
+
+
+_SCHEDULE_FORGED = [
+    ("X-Nerdit-Schedule", "daily"),
+    ("x-nerdit-schedule-run", "run_forged"),
+    ("X-Nerdit-Schedule-Token", "forged-token"),
+]
+
+
+async def test_schedule_carriers_are_dropped_from_app_and_hook_streams() -> None:
+    """Only the daemon's own loopback call sets X-Nerdit-Schedule-*; a tunnel never does."""
+    app_transport = _BytesTransport(200, [], [b"ok"])
+    ctx, sink = _ctx(
+        httpx.ASGITransport(app=_CountingApp()),
+        resolve_app=_resolver(_HOSTED),
+        app_transport=app_transport,
+    )
+    mux = StreamMux(ctx)
+    await mux.handle(_app_frame(method="GET", path="/_agent/run", headers=_SCHEDULE_FORGED))
+    await sink.wait(lambda: "stream_response_end" in sink.types())
+    await mux.aclose()
+    _, hook_transport, _ = await _run_hook(_hook_frame(_SCHEDULE_FORGED))
+
+    for request in (app_transport.requests[0], hook_transport.requests[0]):
+        for name, _ in _SCHEDULE_FORGED:
+            assert name not in request.headers, name
+
+
+_ACTOR_CARRIERS = [
+    ("x-nerdit-actor", "ana@example.com"),
+    ("x-nerdit-actor-role", "admin"),
+    ("x-nerdit-actor-assertion", "reserved"),
+]
+
+
+async def test_the_cloud_actor_reaches_the_daemon_api_unchanged() -> None:
+    app = _CountingApp()
+    ctx, sink = _ctx(httpx.ASGITransport(app=app))
+    mux = StreamMux(ctx)
+    await mux.handle(_frame(headers=[*_ACTOR_CARRIERS, ("x-request-id", "rid-cloud")]))
+    await sink.wait_types("stream_response_head")
+    await sink.settle()
+
+    for name, value in [*_ACTOR_CARRIERS, ("x-request-id", "rid-cloud")]:
+        assert app.header(name) == value, name
+    await mux.aclose()
+
+
+async def test_the_cloud_actor_never_reaches_an_app() -> None:
+    app_transport = _BytesTransport(200, [], [b"ok"])
+    ctx, sink = _ctx(
+        httpx.ASGITransport(app=_CountingApp()),
+        resolve_app=_resolver(_HOSTED),
+        app_transport=app_transport,
+    )
+    mux = StreamMux(ctx)
+    await mux.handle(
+        _app_frame(method="GET", path="/", headers=[*_ACTOR_CARRIERS, ("x-request-id", "rid")])
+    )
+    await sink.wait(lambda: "stream_response_end" in sink.types())
+    await mux.aclose()
+
+    request = app_transport.requests[0]
+    for name, _ in _ACTOR_CARRIERS:
+        assert name not in request.headers, name
+    assert request.headers["x-request-id"] == "rid"
 
 
 async def test_no_log_record_carries_a_hook_id_signature_or_body(

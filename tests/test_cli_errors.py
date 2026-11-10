@@ -42,6 +42,8 @@ def test_render_401_points_to_token():
     out = _capture(display.render_client_error, _status_error(401))
     assert "Authentication required" in out
     assert "nerdit token" in out
+    # A bare `nerdit connect <host>` is refused off loopback: point at https.
+    assert "nerdit connect https://<host>:<https_port> --ca-file <ca.crt>" in out
 
 
 def test_render_403_invalid_token():
@@ -117,6 +119,17 @@ def test_render_connect_error_includes_target():
     out = _capture(display.render_client_error, exc)
     assert "Cannot reach the daemon" in out
     assert "gpu:9321" in out
+
+
+def test_render_tls_verify_failure_points_to_ca_file():
+    request = httpx.Request("GET", "https://gpu:8443/health")
+    exc = httpx.ConnectError(
+        "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed", request=request
+    )
+    out = _capture(display.render_client_error, exc)
+    assert "TLS verification failed at gpu:8443" in out
+    assert "--ca-file" in out and "[proxy].hostname_override" in out
+    assert "Cannot reach the daemon" not in out
 
 
 def test_render_timeout():

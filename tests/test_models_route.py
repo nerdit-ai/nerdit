@@ -34,7 +34,12 @@ from nerdit.db.models import (
     JobStatus,
     TokenRole,
 )
-from nerdit.db.queries import Queries, ServiceNameClaimed, ServiceNameTaken
+from nerdit.db.queries import (
+    Queries,
+    ServiceNameClaimed,
+    ServiceNameComposed,
+    ServiceNameTaken,
+)
 
 LEGACY = "legacy-global"
 
@@ -652,3 +657,16 @@ async def test_claimed_name_returns_409_envelope():
     assert resp.status_code == 409
     assert resp.json()["code"] == "service.name_claimed"
     assert q.reserve_service_for_token.await_args.kwargs == {"admin": False}
+
+
+@pytest.mark.asyncio
+async def test_composed_name_returns_422_envelope():
+    """(F75) A non-admin `--` model name is refused by the reserve, mapped to 422."""
+    q = _queries()
+    q.reserve_service_for_token = AsyncMock(side_effect=ServiceNameComposed("a--b"))
+    async with _client(_make_app(q)) as client:
+        resp = await client.post(
+            "/models", json={"model": "llama3.1:8b", "name": "a--b"}, headers=_auth(SUB_RAW)
+        )
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "service.name_composed"

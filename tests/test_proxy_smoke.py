@@ -4,7 +4,8 @@ Pin path-prefix stripping, absent-route deletion and pruning of removed services
 Verify one wildcard internal-CA certificate with SNI for a multi-label base domain.
 Adopting path-mode Caddy after a mode flip must converge host routes, empty route
 projections and the TLS automate list. Mock Caddy cannot validate these contracts.
-Use ephemeral listener ports; the admin API uses localhost:2019.
+Use ephemeral listener ports; the admin API takes a free loopback port (the TCP
+opt-in) except in the unix-socket smoke.
 """
 
 from __future__ import annotations
@@ -15,12 +16,13 @@ import json
 import shutil
 import socket
 import ssl
+import stat
 import threading
 
 import httpx
 import pytest
 
-from nerdit.config.settings import ProxySettings
+from nerdit.config.settings import ProxySettings, default_admin_addr
 from nerdit.core.proxy import ProxyManager
 from nerdit.db.models import ActiveServiceRoute
 
@@ -193,6 +195,24 @@ async def test_smoke_register_strips_prefix(tmp_path):
             # handle_path / strip_path_prefix: the upstream sees "/sub", not "/myapp/sub".
             assert "/sub" in stub.paths
             assert "/myapp/sub" not in stub.paths
+        finally:
+            await mgr.stop()
+
+
+async def test_smoke_admin_api_on_the_default_unix_socket(tmp_path):
+    """F49: the default socket end to end, 0600 in a 0700 directory."""
+    mgr = _manager(tmp_path, admin_addr=default_admin_addr(tmp_path))
+    sock = tmp_path / "caddy" / "admin.sock"
+    with _RecordingStub() as stub:
+        try:
+            await mgr.start()
+            assert mgr.available, "Caddy did not come up on the unix socket"
+            await mgr.register("myapp", stub.port)
+            async with httpx.AsyncClient(verify=False) as client:
+                url = f"https://localhost:{mgr._settings.https_port}/myapp/sub"
+                assert (await _wait_proxy(client, url)).status_code == 200
+            assert stat.S_IMODE(sock.stat().st_mode) == 0o600
+            assert stat.S_IMODE(sock.parent.stat().st_mode) == 0o700
         finally:
             await mgr.stop()
 

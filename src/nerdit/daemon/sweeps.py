@@ -28,6 +28,7 @@ from nerdit.utils.names import DNS_LABEL_RE
 if TYPE_CHECKING:
     from nerdit.config.settings import RetentionSettings
     from nerdit.core.proxy import ProxyManager
+    from nerdit.core.schedules import ScheduleRunner
     from nerdit.core.sweeper import ZombieSweeper
     from nerdit.db.queries import Queries
 
@@ -522,4 +523,22 @@ async def _proxy_reconcile_loop(proxy: ProxyManager, interval: float) -> None:
             await proxy.reconcile()
         except Exception:
             logger.exception("Proxy reconcile failed")
+        await asyncio.sleep(interval)
+
+
+async def _schedule_loop(runner: ScheduleRunner, interval: float) -> None:
+    """Fire app schedules every `interval` seconds; the first tick is the catch-up pass.
+
+    Settles runs a previous process left `running` first, so they do not
+    block the next firing as overlaps. Each tick is self-contained.
+    """
+    try:
+        await runner.start()
+    except Exception:
+        logger.exception("Settling stale schedule runs failed")
+    while True:
+        try:
+            await runner.tick()
+        except Exception:
+            logger.exception("Schedule tick failed")
         await asyncio.sleep(interval)

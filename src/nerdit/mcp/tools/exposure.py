@@ -12,7 +12,8 @@ either proxy mode and at the root — no tunnel, no ``/<app>/`` prefix.
 
 Thin loopback projections of ``PUT``/``DELETE /api/services/{name}/share`` and
 ``PUT``/``DELETE /api/services/{name}/domains/{domain}`` and the
-``/api/services/{name}/hooks`` trio (Invariant #3): every
+``/api/services/{name}/hooks`` trio and the ``/api/services/{name}/schedules``
+five (Invariant #3): every
 refusal — entitlement, consent, link state, workload kind, label length, domain
 grammar, ownership, the node's ACME policy — is decided by the daemon and
 surfaces as its structured envelope. Nothing is pre-checked here, and ``access``
@@ -155,6 +156,71 @@ async def _remove_hook_impl(
     if not idempotency_key:
         idempotency_key = str(uuid.uuid4())
     return await _call(client.remove_hook(name, hook_name, idempotency_key=idempotency_key))
+
+
+async def _list_schedules_impl(client: NerditClient, *, name: str) -> Any:
+    """List an app's schedules (read-only, no key)."""
+    return await _call(client.list_schedules(name))
+
+
+async def _add_schedule_impl(  # noqa: PLR0913 - the route's body fields, keyword-only
+    client: NerditClient,
+    *,
+    name: str,
+    schedule_name: str,
+    cron: str,
+    path: str,
+    timezone: str | None = None,
+    timeout_s: int | None = None,
+    idempotency_key: str | None = None,
+) -> Any:
+    """Add or update a schedule, auto-minting a key (the write-tool idiom)."""
+    if not idempotency_key:
+        idempotency_key = str(uuid.uuid4())
+    return await _call(
+        client.add_schedule(
+            name,
+            schedule_name,
+            cron=cron,
+            path=path,
+            timezone=timezone,
+            timeout_s=timeout_s,
+            idempotency_key=idempotency_key,
+        )
+    )
+
+
+async def _remove_schedule_impl(
+    client: NerditClient,
+    *,
+    name: str,
+    schedule_name: str,
+    idempotency_key: str | None = None,
+) -> Any:
+    """Remove a schedule, auto-minting a key. Idempotent server-side."""
+    if not idempotency_key:
+        idempotency_key = str(uuid.uuid4())
+    return await _call(client.remove_schedule(name, schedule_name, idempotency_key=idempotency_key))
+
+
+async def _run_schedule_impl(
+    client: NerditClient,
+    *,
+    name: str,
+    schedule_name: str,
+    idempotency_key: str | None = None,
+) -> Any:
+    """Start a manual run, auto-minting a key; the daemon answers 202 at once."""
+    if not idempotency_key:
+        idempotency_key = str(uuid.uuid4())
+    return await _call(client.run_schedule(name, schedule_name, idempotency_key=idempotency_key))
+
+
+async def _list_schedule_runs_impl(
+    client: NerditClient, *, name: str, schedule_name: str, limit: int = 20
+) -> Any:
+    """A schedule's runs, newest first (read-only, no key)."""
+    return await _call(client.list_schedule_runs(name, schedule_name, limit=limit))
 
 
 # fmt: off
@@ -413,6 +479,133 @@ async def remove_hook(
             hook_name=hook_name,
             idempotency_key=idempotency_key,
         )
+ScheduleName = Annotated[
+    str,
+    Field(
+        description="Schedule name: lowercase letters, digits and '-', 1-32 characters, "
+        "starting with a letter (e.g. ``morning``); the app receives it as "
+        "``X-Nerdit-Schedule``."
+    ),
+]
+
+async def list_schedules(name: ExposedApp) -> Any:
+        """List a deployed app's schedules (owner or admin only).
+
+        Returns ``{service_name, schedules: [{name, cron, path, timezone,
+        timeout_s, next_run_at, last_run}]}``. ``next_run_at`` is the next
+        occurrence within 8 days (UTC), null when none; a schedule fires only
+        while the app is running and healthy. ``last_run`` is the newest run
+        (``{run_id, trigger, started_at, finished_at, outcome, status_code}``).
+        """
+        return await _list_schedules_impl(_request_client(), name=name)
+
+async def add_schedule(  # noqa: PLR0913 - one parameter per route field
+        name: ExposedApp,
+        schedule_name: ScheduleName,
+        cron: Annotated[
+            str,
+            Field(
+                description="Five fields: minute hour day-of-month month day-of-week. Digits, "
+                "``*``, lists ``a,b``, ranges ``a-b``, steps ``*/n`` and ``a-b/n``; day of week "
+                "0-7 (0 and 7 are Sunday); no names, no ``@daily``. At most every 5 minutes, "
+                "e.g. ``0 7 * * 1-5``."
+            ),
+        ],
+        path: Annotated[
+            str,
+            Field(description="App path the daemon POSTs ``{}`` to, e.g. ``/_agent/run/morning``."),
+        ],
+        timezone: Annotated[
+            str | None,
+            Field(description="IANA zone the cron reads in (default ``UTC``)."),
+        ] = None,
+        timeout_s: Annotated[
+            int | None,
+            Field(description="Seconds the call may take, 5-900 (default 300)."),
+        ] = None,
+        idempotency_key: IdempotencyKey = None,
+    ) -> Any:
+        """Have this machine POST to a deployed app's ``path`` on a timer (cron).
+
+        Each due minute the daemon POSTs ``{}`` to the running app with headers
+        ``X-Nerdit-Schedule`` (the name), ``X-Nerdit-Schedule-Run`` (the run id)
+        and ``X-Nerdit-Schedule-Token``: the app must compare that token, in
+        constant time, with its ``NERDIT_SCHEDULE_TOKEN`` env var and refuse a
+        mismatch. Answer ``202`` and work from your own queue for long jobs.
+        No retry, no overlap (a run still out makes the next ``skipped_overlap``),
+        one catch-up run after downtime under 24 h. Upsert by name: the same
+        name with new fields updates it. At most 10 per app.
+
+        Refusals: 422 ``schedule.cron_invalid`` / ``schedule.too_frequent`` /
+        ``schedule.path_invalid`` / ``schedule.timezone_unknown`` /
+        ``schedule.name_invalid`` / ``schedule.kind_unsupported``; 409
+        ``schedule.limit_reached``; 409 ``schedule.restart_required`` (the app
+        was launched by an older daemon: restart it once). Returns
+        ``{schedule, created}``.
+        """
+        return await _add_schedule_impl(
+            _request_client(),
+            name=name,
+            schedule_name=schedule_name,
+            cron=cron,
+            path=path,
+            timezone=timezone,
+            timeout_s=timeout_s,
+            idempotency_key=idempotency_key,
+        )
+
+async def remove_schedule(
+        name: ExposedApp,
+        schedule_name: ScheduleName,
+        idempotency_key: IdempotencyKey = None,
+    ) -> Any:
+        """Remove a schedule and its run history. Idempotent (``removed: false``).
+
+        A schedule still declared in nerdit.toml comes back on the next deploy.
+        """
+        return await _remove_schedule_impl(
+            _request_client(),
+            name=name,
+            schedule_name=schedule_name,
+            idempotency_key=idempotency_key,
+        )
+
+async def run_schedule(
+        name: ExposedApp,
+        schedule_name: ScheduleName,
+        idempotency_key: IdempotencyKey = None,
+    ) -> Any:
+        """Call a schedule's path now (a ``manual`` run); answers 202 at once.
+
+        Returns ``{run_id, outcome}``: ``running``, or ``skipped_overlap`` when
+        the previous run is still out. Read the result with
+        ``list_schedule_runs``. Refusals: 404 ``schedule.not_found``, 409
+        ``schedule.service_not_running`` (stopped, failed, degraded or
+        mid-cutover), 409 ``schedule.restart_required``.
+        """
+        return await _run_schedule_impl(
+            _request_client(),
+            name=name,
+            schedule_name=schedule_name,
+            idempotency_key=idempotency_key,
+        )
+
+async def list_schedule_runs(
+        name: ExposedApp,
+        schedule_name: ScheduleName,
+        limit: Annotated[int, Field(ge=1, le=50, description="Runs to return (1-50).")] = 20,
+    ) -> Any:
+        """A schedule's runs, newest first (50 are kept).
+
+        Each run is ``{run_id, trigger, started_at, finished_at, outcome,
+        status_code}``. ``trigger``: ``cron`` | ``manual`` | ``catchup``.
+        ``outcome``: ``running``, ``accepted`` (202), ``ok`` (other 2xx),
+        ``failed`` (any other status), ``timeout``, ``unreachable`` (no
+        connection) or ``skipped_overlap``. The app's response body is never kept.
+        """
+        return await _list_schedule_runs_impl(
+            _request_client(), name=name, schedule_name=schedule_name, limit=limit
+        )
 # fmt: on
 
 
@@ -424,4 +617,9 @@ TOOLS = (
     list_hooks,
     add_hook,
     remove_hook,
+    list_schedules,
+    add_schedule,
+    remove_schedule,
+    run_schedule,
+    list_schedule_runs,
 )

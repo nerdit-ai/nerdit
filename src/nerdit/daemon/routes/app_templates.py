@@ -161,7 +161,7 @@ async def deploy_app_template(
     else:
         # (P39) A name another token reserved by setting its secrets is
         # refused before the clone; the row transaction re-checks it.
-        await reject_foreign_claim(request, name)
+        await reject_foreign_claim(request, name, declared=seat is not None)
 
     # Secrets first, deploy second (D-P39-5). The claim insert is the atomic
     # authorization point for a fresh name's secret scope: a principal that

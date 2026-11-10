@@ -23,7 +23,7 @@ from nerdit.daemon.auth import hash_token
 from nerdit.daemon.errors import RequestIdMiddleware, register_error_handlers
 from nerdit.daemon.middleware import ScopedTokenAuthMiddleware
 from nerdit.daemon.routes.config import router as config_router
-from nerdit.db.models import ApiToken, TokenRole
+from nerdit.db.models import ApiToken, Job, JobKind, TokenRole
 
 LEGACY = "legacy-global"
 ADMIN_RAW = "admin-raw"
@@ -110,7 +110,8 @@ def test_multi_section_apply_commits_once(tmp_path):
     store = ConfigStore(path)
     assert store.effective_section("services")["service_max_restarts"] == 9
     assert store.effective_section("monitor")["interval_seconds"] == 10
-    assert store.current_etag() == body["etag"]
+    # The ETag key is per store (= per boot): compare against the app's own store.
+    assert client.app.state.config_store.current_etag() == body["etag"]
 
 
 def test_diff_entries_carry_section_and_op(tmp_path):
@@ -225,7 +226,7 @@ def test_stale_etag_conflicts_with_current_etag(tmp_path):
     assert resp.status_code == 409
     body = resp.json()
     assert body["code"] == "config.stale"
-    assert body["current_etag"] == ConfigStore(path).current_etag()
+    assert body["current_etag"] == client.app.state.config_store.current_etag()
 
 
 def test_if_match_wildcard_applies_without_stale(tmp_path):
@@ -423,3 +424,43 @@ def test_apply_dry_run_never_records_the_submitted_value(tmp_path):
     row, frame = _recorded(q, bus)
     assert _CANARY not in row and _CANARY not in frame
     assert json.loads(row) == {"dry_run": True, "submitted_keys": {"proxy": ["acme"]}}
+
+
+def test_apply_refuses_a_notification_key_an_app_reads(tmp_path):
+    """F48 mirror on the multi-section apply, dry run included."""
+    path = _seed(tmp_path, "")
+    q = _queries()
+    q.list_jobs = AsyncMock(
+        return_value=[
+            Job(
+                kind=JobKind.service,
+                name="web",
+                service_name="web",
+                config=json.dumps({"ai": {"x": {"api_key": "${secrets.shared.HOOK_KEY}"}}}),
+            )
+        ]
+    )
+    client = _client(path, q)
+    doc = {
+        "sections": {
+            "notifications": {
+                "targets": [
+                    {
+                        "url": "https://hooks.example.com/x",
+                        "secret_ref": "${secrets.shared.HOOK_KEY}",
+                    }
+                ]
+            }
+        }
+    }
+    for params, headers in (({"dry_run": "true"}, _auth(ADMIN_RAW)), ({}, _apply_headers(client))):
+        resp = client.post(APPLY, json=doc, params=params, headers=headers)
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "secret.in_use_by_app"
+    assert path.read_text() == ""
+    resp = client.post(
+        APPLY,
+        json={"sections": {"monitor": {"interval_seconds": 9}}},
+        headers=_apply_headers(client),
+    )
+    assert resp.status_code == 200, resp.text

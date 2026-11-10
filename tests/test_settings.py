@@ -159,6 +159,63 @@ def test_proxy_hostname_override_rejects_malformed():
 # --- [proxy] extra_hostnames — the SAN registry (P25 WP5 / D-P25-9) -----------
 
 
+def test_proxy_admin_addr_defaults_to_a_socket_in_the_expanded_data_dir(tmp_path, monkeypatch):
+    """F49: unset resolves to ``unix/<data_dir>/caddy/admin.sock``, never TCP."""
+    from nerdit.config.settings import NerditSettings, ProxySettings
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    shared = ProxySettings()
+    settings = NerditSettings(proxy=shared)  # data_dir "~/.nerdit"
+    assert settings.proxy.admin_addr == f"unix/{tmp_path}/.nerdit/caddy/admin.sock"
+    assert shared.admin_addr is None  # the caller's instance is not mutated
+    config = tmp_path / "config.toml"
+    config.write_text(f'[nerdit]\ndata_dir = "{tmp_path}/d"\n')
+    assert load_settings(config).proxy.admin_addr == f"unix/{tmp_path}/d/caddy/admin.sock"
+
+
+@pytest.mark.parametrize(
+    "addr", ["unix//run/nerdit/admin.sock", "localhost:2019", "127.0.0.1:2019", "[::1]:2019"]
+)
+def test_proxy_admin_addr_accepts_an_absolute_socket_or_loopback_tcp(addr):
+    from nerdit.config.settings import ProxySettings
+
+    assert ProxySettings(admin_addr=addr).admin_addr == addr
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "unix/run/admin.sock",  # relative: resolved against Caddy's cwd
+        "unix/",
+        "unix/@abstract",  # abstract sockets have no file permissions
+        "unix//run/admin.sock|0666",  # the bootstrap owns the permission suffix
+        "unix//" + "a" * 120,  # over sun_path
+        "unixgram//run/admin.sock",
+        "0.0.0.0:2019",
+        "192.168.1.10:2019",
+        "2019",
+    ],
+)
+def test_proxy_admin_addr_refuses_anything_else(bad):
+    from nerdit.config.settings import ProxySettings
+
+    with pytest.raises(ValidationError, match="admin_addr"):
+        ProxySettings(admin_addr=bad)
+
+
+def test_an_overlong_default_socket_refuses_boot_only_with_the_proxy_on():
+    """The operator never typed the path, so the error names data_dir."""
+    from nerdit.config.settings import NerditSettings
+
+    deep = "/" + "d" * 100
+    assert NerditSettings(data_dir=deep).proxy.admin_addr == f"unix/{deep}/caddy/admin.sock"
+    token = "SECRETTOKENVALUE1234567890abcdefghijklmnopq"
+    with pytest.raises(ValidationError, match="data_dir") as exc:
+        NerditSettings(data_dir=deep, proxy={"enabled": True}, client={"auth_token": token})
+    # A root validator's error echoes the document's tail, where [client] sits.
+    assert "SECRET" not in str(exc.value) and "nopq" not in str(exc.value)
+
+
 def test_proxy_extra_hostnames_defaults_to_empty_list():
     from nerdit.config.settings import ProxySettings
 
@@ -258,6 +315,7 @@ def test_retention_settings_defaults_when_section_absent(tmp_path):
     settings = load_settings(tmp_path / "missing.toml")
     r = settings.retention
     assert r.job_log_days == 14
+    assert r.job_log_max_lines == 10_000
     assert r.audit_days == 90
     assert r.audit_archive_dir == ""
     assert r.sweep_interval_seconds == 3600
@@ -368,6 +426,8 @@ def test_retention_numeric_bounds():
         RetentionSettings(container_log_max_file=0)
     with pytest.raises(ValidationError):
         RetentionSettings(job_log_days=-1)
+    with pytest.raises(ValidationError):
+        RetentionSettings(job_log_max_lines=-1)
     with pytest.raises(ValidationError):
         RetentionSettings(backup_keep_last=-1)
 
@@ -555,3 +615,21 @@ def test_ascii_auth_token_loads(tmp_path):
     config.write_text('[daemon]\nauth_token = "nrd_abc123"\n')
 
     assert load_settings(config).daemon.auth_token == "nrd_abc123"
+
+
+@pytest.mark.parametrize("value", ["", "   ", "\t"], ids=["empty", "spaces", "tab"])
+def test_blank_auth_token_fails_at_load(tmp_path, value):
+    """F1: a blank token is not "no token": it puts the middleware in token mode,
+    where the empty bearer of `Authorization: Bearer ` would match it as admin."""
+    config = tmp_path / "config.toml"
+    config.write_text(f'[daemon]\nauth_token = "{value}"\n')
+
+    with pytest.raises(ValidationError, match=r"Delete the \[daemon\]\.auth_token line"):
+        load_settings(config)
+
+
+def test_absent_auth_token_loads_as_none(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text("[daemon]\nport = 9333\n")
+
+    assert load_settings(config).daemon.auth_token is None
