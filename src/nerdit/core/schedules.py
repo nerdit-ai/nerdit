@@ -1,8 +1,10 @@
 """App schedules: a 5-field cron matcher, the schedule token and the firing runner.
 
 A schedule is an HTTP `POST` from the daemon to a running app (D-SCH-1). The
-daemon launches nothing, queues nothing and never retries: one call per due
-minute, `skipped_overlap` while the previous run is still out, one `catchup`
+daemon launches nothing, queues nothing and never retries a call that reached
+the app: a refused connection (the app still starting, as after a machine
+wake) is redialled for `CONNECT_WAIT_S`. One call per due minute,
+`skipped_overlap` while the previous run is still out, one `catchup`
 run after downtime when the missed occurrence is under 24 h old (D-SCH-4).
 
 Trust model:
@@ -55,6 +57,11 @@ CATCHUP_WINDOW = timedelta(hours=24)
 #: `next_run_at` looks this far ahead; a rarer expression shows null.
 NEXT_RUN_HORIZON = timedelta(days=8)
 FAILED_OUTCOMES = frozenset({"failed", "timeout", "unreachable"})
+#: A refused connection is redialled this long before the run is `unreachable`:
+#: after a machine wake the app's container came back up to 3 min after its
+#: due minute (measured 2026-11-15). Refused means the app never saw the call.
+CONNECT_WAIT_S = 300.0
+CONNECT_RETRY_S = 5.0
 
 _MINUTE = timedelta(minutes=1)
 _EXPR_RE = re.compile(r"[0-9*,/ -]{1,100}")
@@ -373,22 +380,41 @@ class ScheduleRunner:
         except Exception:
             return False
 
+    async def _current(self, cand: Any) -> Any:
+        """The schedule's row now: a restart changes the container and may change the port."""
+        rows = await self._queries.list_fireable_schedules()
+        return next((row for row in rows if row.schedule_id == cand.schedule_id), cand)
+
+    async def _post(self, cand: Any, run_id: str, token: str) -> int:
+        if not await self._serving(cand):
+            raise httpx.ConnectError("the service's container is not running")
+        async with asyncio.timeout(cand.timeout_s):
+            async with self._client.stream(
+                "POST",
+                f"http://127.0.0.1:{cand.host_port}{cand.path}",
+                json={},
+                headers={SCHEDULE_HEADER: cand.name, RUN_HEADER: run_id, TOKEN_HEADER: token},
+                # httpx's default 5 s read timeout would cut an app that works in the
+                # request; `timeout_s` is the bound, the connect stays short.
+                timeout=httpx.Timeout(cand.timeout_s, connect=5.0),
+            ) as response:
+                return response.status_code  # the body is never read
+
     async def _call(self, cand: Any, trigger: str, run_id: str, token: str) -> None:
         status: int | None = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + CONNECT_WAIT_S
         try:
-            if not await self._serving(cand):
-                raise httpx.ConnectError("the service's container is not running")
-            async with asyncio.timeout(cand.timeout_s):
-                async with self._client.stream(
-                    "POST",
-                    f"http://127.0.0.1:{cand.host_port}{cand.path}",
-                    json={},
-                    headers={SCHEDULE_HEADER: cand.name, RUN_HEADER: run_id, TOKEN_HEADER: token},
-                    # httpx's default 5 s read timeout would cut an app that works in the
-                    # request; `timeout_s` is the bound, the connect stays short.
-                    timeout=httpx.Timeout(cand.timeout_s, connect=5.0),
-                ) as response:
-                    status = response.status_code  # the body is never read
+            while True:
+                try:
+                    status = await self._post(cand, run_id, token)
+                    break
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    # Never connected, so the app saw nothing: redialling cannot run it twice.
+                    if loop.time() >= deadline:
+                        raise
+                    await asyncio.sleep(CONNECT_RETRY_S)
+                    cand = await self._current(cand)
             outcome = "accepted" if status == 202 else "ok" if 200 <= status < 300 else "failed"
         except (httpx.ConnectError, httpx.ConnectTimeout):
             outcome = "unreachable"

@@ -92,7 +92,7 @@ runs | rm`.
 | `ok` | Any other 2xx |
 | `failed` | Any other status (`status_code` says which) |
 | `timeout` | No answer within `timeout_s` |
-| `unreachable` | Nothing listens on the port |
+| `unreachable` | Nothing listened on the port for 5 minutes |
 | `skipped_overlap` | The previous run was still out |
 | `running` | In flight |
 
@@ -100,7 +100,8 @@ runs | rm`.
 answer, never the body: the job's real result belongs in the app (a `runs`
 table, a status page). A failed run emits a `schedule.run_failed` event.
 
-There is no retry. Nothing fires while the app is stopped, unhealthy or
+A call the app answered is never retried; a refused connection (the app
+still starting) is redialled for up to 5 minutes. Nothing fires while the app is stopped, unhealthy or
 mid-cutover; when it comes back, an occurrence missed in the last 24 hours
 fires once as `catchup`.
 

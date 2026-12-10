@@ -13,7 +13,7 @@ import asyncio
 import logging
 import shutil
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -38,9 +38,11 @@ from nerdit.core.project_identity import (
 )
 from nerdit.core.secrets import SecretDecryptError, project_storage_name
 from nerdit.core.variables import load_scoped, plain_keys
-from nerdit.daemon.audit import audit_params, stamp_names
+from nerdit.daemon.audit import actor_of, audit_params, stamp_names
 from nerdit.daemon.auth import (
+    CLOUD_CONTROL_PROJECT_DELETE,
     current_principal,
+    is_cloud_principal,
     may_manage_job,
     require_owner_or_admin,
     require_project_owner_or_admin,
@@ -825,6 +827,29 @@ async def delete_variable(
     return {"project": project, "scope": scope, "deleted": key}
 
 
+def _account_owner_as_admin(request: Request, project: Project) -> None:
+    """Let the account owner delete a machine-made project from the cloud console.
+
+    The tunnel stays `submitter`-capped everywhere else. A project created on
+    the machine itself has a NULL owner and is admin-only, so for such a row
+    only, the cloud principal carrying `x-nerdit-cloud-control: project-delete`
+    with the cloud-asserted actor role `owner` is raised to `admin` for this
+    request (owner decision, 2026-12-09). The control value is framed by the
+    console's delete route alone: the dashboard proxy, the MCP gateways and app
+    streams cannot carry it, and the MCP transport does not re-send it. Both
+    headers are unsigned and trust the relay, as the link bearer does. Audited
+    as `admin` with the link `principal_id` and `actor_role` `owner`.
+    """
+    principal = current_principal(request)
+    if (
+        project.submitted_by_token is None
+        and principal.scope_services is None
+        and is_cloud_principal(request, CLOUD_CONTROL_PROJECT_DELETE)
+        and actor_of(principal, request.headers)[1] == "owner"
+    ):
+        request.state.principal = replace(principal, role=TokenRole.admin)
+
+
 @router.delete(
     "/projects/{project}",
     response_model=ProjectDeletedResponse,
@@ -851,6 +876,7 @@ async def delete_project(
     purge_set = _parse_purge(purge)
     request.state.audit_params = audit_params({"project": project, "purge": sorted(purge_set)})
     row = await _lookup(request, project)
+    _account_owner_as_admin(request, row)
     require_project_owner_or_admin(request, row)
     queries = request.app.state.queries
     deleted: list[str] = []

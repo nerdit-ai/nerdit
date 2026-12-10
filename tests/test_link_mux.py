@@ -716,7 +716,7 @@ async def test_an_oversized_inline_body_is_refused_too() -> None:
     await mux.handle(_frame(method="POST", path="/x", body_b64=encode_body(b"far too long")))
     # F13: the decoded body is dropped at once, before the serving task runs.
     stream = mux._streams["s1"]
-    assert stream.body_overflow is True
+    assert stream.refusal == "the request body exceeded the relay limit"
     assert stream.body_parts == []
     assert stream.frame.body_b64 is None
     await sink.wait(lambda: bool(sink.of("stream_error")))
@@ -863,6 +863,170 @@ async def test_the_concurrency_cap_refuses_the_extra_stream_while_others_are_liv
     transport.release_all()
     await sink.wait(lambda: mux.active_streams() == 0)
     await mux.aclose()
+
+
+def _chunk(stream_id: str, data: bytes) -> StreamBody:
+    return StreamBody(stream_id=stream_id, node_id=FIXTURE_NODE_ID, body_b64=encode_body(data))
+
+
+@pytest.fixture
+def payload_only_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Budget tests that count payload bytes alone, without the per-chunk charge."""
+    monkeypatch.setattr(mux_module, "CHUNK_OVERHEAD_BYTES", 0)
+
+
+async def test_tiny_chunks_are_charged_their_overhead_and_empty_ones_are_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A flood of one-byte chunks cannot hold many times what the budget counts."""
+    monkeypatch.setattr(mux_module, "BODY_BUDGET_BYTES", 1000)
+    ctx, sink = _ctx(httpx.ASGITransport(app=_CountingApp()))
+    mux = StreamMux(ctx)
+    await mux.handle(_frame(method="POST", path="/x"))
+    stream = mux._streams["s1"]
+    for _ in range(50):
+        await mux.handle(_chunk("s1", b""))
+    assert (stream.body_parts, mux._buffered) == ([], 0)
+
+    for _ in range(15):
+        await mux.handle(_chunk("s1", b"x"))
+    assert (len(stream.body_parts), mux._buffered) == (15, 15 * 65)
+    await mux.handle(_chunk("s1", b"x"))
+    assert (stream.body_parts, mux._buffered) == ([], 0)
+    await sink.wait(lambda: bool(sink.of("stream_error")))
+    assert sink.only_error()["message"] == "the daemon's request-body budget is exhausted"
+    await mux.aclose()
+
+
+@pytest.mark.usefixtures("payload_only_budget")
+async def test_the_body_budget_refuses_only_the_stream_that_would_cross_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mux_module, "BODY_BUDGET_BYTES", 10)
+    app = _CountingApp()
+    ctx, sink = _ctx(httpx.ASGITransport(app=app))
+    mux = StreamMux(ctx)
+
+    await mux.handle(_frame(stream_id="a", method="POST", path="/x"))
+    await mux.handle(_chunk("a", b"12345678"))
+    await mux.handle(_frame(stream_id="b", method="POST", path="/x", body_b64=encode_body(b"abc")))
+    await mux.handle(_frame(stream_id="c", method="GET", path="/x"))
+    await sink.wait(lambda: bool(sink.of("stream_error")) and app.hits == 1)
+    error = sink.only_error()
+    assert (error["stream_id"], error["code"]) == ("b", ERROR_CODE_INTERNAL)
+    assert error["message"] == "the daemon's request-body budget is exhausted"
+    assert mux._buffered == 8
+
+    await mux.handle(StreamEnd(stream_id="a", node_id=FIXTURE_NODE_ID))
+    await sink.wait(lambda: len(sink.of("stream_response_end")) == 2)
+    assert app.hits == 2 and mux._buffered == 0
+    await mux.aclose()
+
+
+async def test_app_bodies_cannot_take_the_owners_share_of_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mux_module, "APP_BODY_BUDGET_BYTES", 5)
+    app = _CountingApp()
+    ctx, sink = _ctx(httpx.ASGITransport(app=app))
+    mux = StreamMux(ctx)
+
+    await mux.handle(_app_frame(stream_id="v", method="POST", body_b64=encode_body(b"12345678")))
+    await mux.handle(
+        _frame(stream_id="o", method="POST", path="/x", body_b64=encode_body(b"12345678"))
+    )
+    await sink.wait(lambda: bool(sink.of("stream_error")) and app.hits == 1)
+    error = sink.only_error()
+    assert (error["stream_id"], error["message"]) == (
+        "v",
+        "the daemon's request-body budget is exhausted",
+    )
+    await sink.wait(lambda: bool(sink.of("stream_response_end")))
+    # The budget returns in the task's done callback, a tick after the end frame.
+    async with asyncio.timeout(1):
+        while mux._buffered:
+            await asyncio.sleep(0)
+    assert (mux._buffered, mux._buffered_app) == (0, 0)
+    await mux.aclose()
+
+
+@pytest.mark.parametrize("exit_path", ["complete", "timeout", "close", "close_unstarted", "drop"])
+@pytest.mark.usefixtures("payload_only_budget")
+async def test_the_body_budget_is_released_on_every_exit_path(
+    monkeypatch: pytest.MonkeyPatch, exit_path: str
+) -> None:
+    monkeypatch.setattr(mux_module, "REQUEST_BODY_TIMEOUT_S", 0.05)
+    ctx, sink = _ctx(httpx.ASGITransport(app=_CountingApp()))
+    mux = StreamMux(ctx)
+    await mux.handle(_frame(method="POST", path="/x"))
+    await mux.handle(_chunk("s1", b"payload"))
+    assert mux._buffered == 7
+    if exit_path != "close_unstarted":
+        await sink.settle()  # the serving task is now parked on the body
+
+    if exit_path == "complete":
+        await mux.handle(StreamEnd(stream_id="s1", node_id=FIXTURE_NODE_ID))
+    elif exit_path in ("close", "close_unstarted"):
+        await mux.handle(CloseStream(stream_id="s1", node_id=FIXTURE_NODE_ID, reason="gone"))
+    elif exit_path == "drop":
+        await mux.aclose()
+    await sink.wait(lambda: mux._buffered == 0)
+    await mux.aclose()
+
+
+@pytest.mark.usefixtures("payload_only_budget")
+async def test_the_per_body_limit_releases_what_it_had_buffered() -> None:
+    limits = dataclasses.replace(ACK_LIMITS, max_body_bytes=10)
+    ctx, sink = _ctx(httpx.ASGITransport(app=_CountingApp()), limits=limits)
+    mux = StreamMux(ctx)
+    await mux.handle(_frame(method="POST", path="/x"))
+    await mux.handle(_chunk("s1", b"123456"))
+    assert mux._buffered == 6
+    await mux.handle(_chunk("s1", b"123456"))
+    assert mux._buffered == 0
+    await sink.wait(lambda: bool(sink.of("stream_error")))
+    await mux.aclose()
+
+
+async def test_two_hundred_bodiless_streams_stay_open_at_once() -> None:
+    limits = dataclasses.replace(ACK_LIMITS, max_concurrent_streams_per_node=256)
+    transport = _ParkedTransport()
+    ctx, sink = _ctx(transport, limits=limits)
+    mux = StreamMux(ctx)
+    for i in range(200):
+        await mux.handle(_frame(stream_id=f"s{i}", path="/events/stream"))
+    await sink.wait(lambda: len(sink.of("stream_response_head")) == 200, timeout=10)
+    assert mux.active_streams() == 200 and mux._buffered == 0
+    assert sink.of("stream_error") == []
+
+    transport.release_all()
+    await sink.wait(lambda: mux.active_streams() == 0, timeout=10)
+    await mux.aclose()
+
+
+@pytest.mark.usefixtures("payload_only_budget")
+async def test_a_chunk_after_completion_is_not_buffered() -> None:
+    """A late chunk must not trip a refusal that frees a body still being served."""
+    limits = dataclasses.replace(ACK_LIMITS, max_body_bytes=4)
+    transport = _ParkedTransport()
+    ctx, sink = _ctx(transport, limits=limits)
+    mux = StreamMux(ctx)
+    await mux.handle(_frame(method="POST", path="/x", body_b64=encode_body(b"abc")))
+    await sink.wait_types("stream_response_head", "stream_response_body")
+    await mux.handle(_chunk("s1", b"defgh"))
+    assert mux._buffered == 3 and mux._streams["s1"].refusal is None
+    transport.release_all()
+    await sink.wait(lambda: mux._buffered == 0)
+    await mux.aclose()
+
+
+def test_the_production_clients_pool_one_connection_per_stream() -> None:
+    """httpx's default pool of 100 would time out streams 101+ after 5 s."""
+    ctx, _ = _ctx(httpx.MockTransport(lambda r: httpx.Response(200)))
+    mux = StreamMux(dataclasses.replace(ctx, http_client_factory=None))
+    for client in (mux._client, mux._app_client):
+        pool = client._transport._pool  # type: ignore[attr-defined]
+        assert pool._max_connections == mux_module.MAX_CONCURRENT_STREAMS_CEILING
 
 
 async def test_a_duplicate_stream_id_is_dropped_not_answered() -> None:

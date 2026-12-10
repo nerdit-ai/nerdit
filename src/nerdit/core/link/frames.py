@@ -21,6 +21,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -221,15 +222,50 @@ def _headers_field(payload: Mapping[str, Any], what: str) -> Headers:
 #: Local sanity ceilings for the `hello_ack`-advertised limits table.
 #:
 #: The relay is trusted to *narrow* a limit, never to widen one past what this
-#: daemon can safely do. `mux.py` accumulates a whole request body in memory
-#: per stream and joins it into a second copy, so `max_body_bytes` is a memory
-#: budget multiplied by `max_concurrent_streams_per_node`: 16 x 16 MiB x 2 =
-#: 512 MiB at worst. A relay (or a relay-shaped attacker on a hijacked
-#: `[link].relay_url`) must not be able to turn that into an OOM, so every
-#: value is `min`-ed against these. The relay advertises 8 streams and 10 MiB
-#: today. Responses are streamed, never buffered: their ceiling bounds the
-#: bytes sent, not memory, and stays above the relay's 50 MiB.
-MAX_CONCURRENT_STREAMS_CEILING = 16
+#: daemon can safely do. `mux.py` buffers each request body whole, so a relay
+#: (or a relay-shaped attacker on a hijacked `[link].relay_url`) must not be
+#: able to turn the advertised limits into an OOM: every value is `min`-ed
+#: against these. Buffered body bytes are bounded across all streams by
+#: `mux.BODY_BUDGET_BYTES`, not by stream count, so the stream ceiling can be
+#: high: most streams (pages, assets, SSE) carry no body. The relay advertises
+#: 8 streams and 10 MiB today. Responses are streamed, never buffered: their
+#: ceiling bounds the bytes sent, not memory, and stays above the relay's 50 MiB.
+def _stream_ceiling() -> int:
+    """256 streams where file descriptors allow, never fewer than the old 16.
+
+    A stream costs up to four descriptors here: the client socket and the
+    daemon's own accepted one, twice for a tunnelled MCP tool call, whose inner
+    REST hop dials the daemon again (`mcp/transport.py`). Without this, a relay
+    advertising 256 could run a daemon out of descriptors and take the local
+    plane down with it: launchd's soft limit is 256. 256 descriptors stay for
+    everything else.
+
+    The soft limit is first raised toward what 256 streams need, as far as the
+    hard limit allows, so the ceiling does not depend on the platform's default
+    and the relay can count on one value per daemon version.
+    """
+    try:
+        import resource  # noqa: PLC0415 - absent off POSIX
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (ImportError, OSError, ValueError):
+        return 16
+    unlimited = resource.RLIM_INFINITY
+    if soft == unlimited:
+        return 256
+    wanted = _STREAM_DESCRIPTORS if hard == unlimited else min(_STREAM_DESCRIPTORS, hard)
+    if soft < wanted:
+        with suppress(OSError, ValueError):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+            soft = wanted
+    return max(16, min(256, (soft - 256) // 4))
+
+
+#: Descriptors for 256 streams at four each, plus 256 for everything else.
+_STREAM_DESCRIPTORS = 256 * 4 + 256
+
+
+MAX_CONCURRENT_STREAMS_CEILING = _stream_ceiling()
 MAX_BODY_BYTES_CEILING = 16 * 1024 * 1024
 MAX_RESPONSE_BODY_BYTES_CEILING = 64 * 1024 * 1024
 MAX_BANDWIDTH_BYTES_PER_SECOND_CEILING = 100 * 1024 * 1024

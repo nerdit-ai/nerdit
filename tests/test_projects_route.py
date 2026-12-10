@@ -485,6 +485,49 @@ async def test_delete_is_owner_or_admin_on_the_project_token(env):
     ]
 
 
+async def test_delete_from_the_cloud_is_admin_for_the_account_owner_only(env):
+    link = "link-capability"
+    env.app.state.link_manager = SimpleNamespace(
+        validate_capability=lambda token, role: token == link and role == "submitter",
+        status=lambda: SimpleNamespace(node_id="n1"),
+    )
+    await _create(env, "blog", LEGACY)  # made on the machine: NULL owner, admin-only
+    assert (await _svc(env, "blog", LEGACY)).status_code == 201
+
+    control = {"x-nerdit-cloud-control": "project-delete"}
+
+    def cloud(role: str | None, extra: dict = control) -> dict:
+        actor = {"x-nerdit-actor": "u1", "x-nerdit-actor-role": role} if role else {}
+        return _auth(link) | actor | extra
+
+    for role in (None, "admin", "deployer", "reader"):
+        refused = await env.client.delete("/projects/blog", headers=cloud(role))
+        assert refused.status_code == 403, role
+    # The owner's dashboard and MCP streams carry the actor but not the control value.
+    for extra in ({}, {"x-nerdit-cloud-control": "ai-budget"}):
+        refused = await env.client.delete("/projects/blog", headers=cloud("owner", extra))
+        assert refused.status_code == 403, extra
+    # Another token's project keeps its owner gate: only a NULL-owner row is raised.
+    await _create(env, "asso")
+    assert (await env.client.delete("/projects/asso", headers=cloud("owner"))).status_code == 403
+    # A local token cannot borrow the carrier: `actor_of` ignores it off the link.
+    forged = _auth(A_RAW) | control | {"x-nerdit-actor": "u1", "x-nerdit-actor-role": "owner"}
+    assert (await env.client.delete("/projects/blog", headers=forged)).status_code == 403
+    assert await env.queries.get_project_by_name("blog") is not None
+    # The tunnel stays submitter elsewhere: an admin-only read is still refused.
+    assert (await env.client.get("/audit", headers=cloud("owner"))).status_code in (403, 404)
+
+    deleted = await env.client.delete("/projects/blog", headers=cloud("owner"))
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["deleted"] == ["blog"]
+    assert await env.queries.get_project_by_name("blog") is None
+    cursor = await env.db.conn.execute(
+        "SELECT principal_id, principal_role, actor_role FROM audit_log"
+        " WHERE action = 'project.delete' AND result = 'ok'"
+    )
+    assert list(map(tuple, await cursor.fetchall())) == [("link:n1", "admin", "owner")]
+
+
 async def test_delete_with_a_failing_purge_keeps_the_row_and_rerun_succeeds(env):
     await _create(env, "asso")
     assert (await _svc(env, "asso", A_RAW)).status_code == 201

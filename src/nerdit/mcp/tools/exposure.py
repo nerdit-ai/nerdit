@@ -532,8 +532,10 @@ async def add_schedule(  # noqa: PLR0913 - one parameter per route field
         and ``X-Nerdit-Schedule-Token``: the app must compare that token, in
         constant time, with its ``NERDIT_SCHEDULE_TOKEN`` env var and refuse a
         mismatch. Answer ``202`` and work from your own queue for long jobs.
-        No retry, no overlap (a run still out makes the next ``skipped_overlap``),
-        one catch-up run after downtime under 24 h. Upsert by name: the same
+        An answered call is never retried; a refused connection (the app still
+        starting) is redialled for up to 5 minutes. No overlap (a run still out
+        makes the next ``skipped_overlap``), one catch-up run after downtime
+        under 24 h. Upsert by name: the same
         name with new fields updates it. At most 10 per app.
 
         Refusals: 422 ``schedule.cron_invalid`` / ``schedule.too_frequent`` /

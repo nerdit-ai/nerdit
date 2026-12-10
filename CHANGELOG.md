@@ -4,6 +4,27 @@ All notable changes to Nerdit are recorded here.
 
 ## Unreleased
 
+## 0.10.1 (2026-12-10)
+
+- **Remote access is ready to carry many more requests at once.** A machine
+  reached through its Nerdit address can now accept up to 256 requests at the
+  same time instead of 16. It limits the memory held by request bodies
+  (256 MiB in all, 16 MiB per request as before) rather than the number of
+  requests. Nothing changes for you yet: the hosted service still allows 8 at
+  a time per machine, and pages that load many files stop queueing only once
+  it raises that limit, which needs no further update of the machine.
+- **Schedules no longer miss a run because the application was still
+  starting.** When the application does not accept the connection yet, as in
+  the minutes after a hosted machine wakes, the machine tries again every
+  5 seconds for up to 5 minutes before it records the run as `unreachable`. A
+  call the application answered is still never sent twice.
+- **You can delete, from the hosted console, a project that was created on the
+  machine itself.** Such a project was refused there with "forbidden", and
+  only `nerdit projects delete` on the machine worked. The account that owns
+  the machine can now delete it from the console's project page. The machine's
+  own dashboard opened through the console, and AI agents connected through
+  Nerdit, still cannot: use the console or the machine's command line.
+
 ## 0.10.0 (2026-11-10)
 
 Applications can now run on a timetable and carry a monthly AI token limit,

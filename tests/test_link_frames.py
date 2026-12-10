@@ -479,12 +479,12 @@ def test_an_absurd_advertised_limit_is_clamped_to_the_local_ceiling(
     assert getattr(limits, field) == ceiling
 
 
-def test_the_old_wide_ceilings_now_bound_to_16_streams_of_16_mib() -> None:
-    """F13: 64 streams x 64 MiB was 4-8 GiB of request bodies; 16 x 16 MiB is 512 MiB."""
+def test_wide_limits_bind_to_the_stream_ceiling_and_16_mib() -> None:
+    """F13: bodies stay 16 MiB each; streams stop at the descriptor-aware ceiling."""
     limits = runtime.StreamLimits.from_payload(
-        _limits(max_concurrent_streams_per_node=64, max_body_bytes=64 * 1024 * 1024)
+        _limits(max_concurrent_streams_per_node=512, max_body_bytes=64 * 1024 * 1024)
     )
-    assert limits.max_concurrent_streams_per_node == 16
+    assert limits.max_concurrent_streams_per_node == runtime.MAX_CONCURRENT_STREAMS_CEILING
     assert limits.max_body_bytes == 16 * 1024 * 1024
 
 
@@ -726,3 +726,52 @@ def test_a_non_finite_heartbeat_is_a_parse_failure(bad: float) -> None:
 def test_a_non_finite_timeout_limit_is_a_parse_failure(field: str) -> None:
     with pytest.raises(runtime.FrameError, match="finite"):
         runtime.StreamLimits.from_payload(_limits(**{field: float("nan")}))
+
+
+@pytest.mark.parametrize(
+    ("soft", "ceiling"), [(256, 16), (600, 86), (1024, 192), (1280, 256), (20000, 256)]
+)
+def test_the_stream_ceiling_follows_the_descriptor_limit(
+    monkeypatch: pytest.MonkeyPatch, soft: int, ceiling: int
+) -> None:
+    """launchd's 256 keeps the old 16; a relay cannot widen a daemon past its descriptors."""
+    import resource
+
+    from nerdit.core.link import frames
+
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: (soft, soft))
+    monkeypatch.setattr(resource, "setrlimit", lambda *_: pytest.fail("soft is at hard"))
+    assert frames._stream_ceiling() == ceiling
+
+
+@pytest.mark.parametrize(
+    ("hard", "raised_to", "ceiling"),
+    [(-1, 1280, 256), (4096, 1280, 256), (1024, 1024, 192)],
+)
+def test_the_stream_ceiling_raises_the_soft_limit_toward_the_hard_one(
+    monkeypatch: pytest.MonkeyPatch, hard: int, raised_to: int, ceiling: int
+) -> None:
+    """launchd's soft 256 under a higher hard limit no longer pins a daemon at 16."""
+    import resource
+
+    from nerdit.core.link import frames
+
+    hard = resource.RLIM_INFINITY if hard < 0 else hard
+    calls: list[Any] = []
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: (256, hard))
+    monkeypatch.setattr(resource, "setrlimit", lambda _which, limits: calls.append(limits))
+    assert frames._stream_ceiling() == ceiling
+    assert calls == [(raised_to, hard)]
+
+
+def test_a_refused_raise_keeps_the_old_ceiling(monkeypatch: pytest.MonkeyPatch) -> None:
+    import resource
+
+    from nerdit.core.link import frames
+
+    def refuse(*_: Any) -> None:
+        raise ValueError("not allowed")
+
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: (256, 4096))
+    monkeypatch.setattr(resource, "setrlimit", refuse)
+    assert frames._stream_ceiling() == 16

@@ -43,6 +43,8 @@ from nerdit.core.link.client import AppTarget, LinkClosedError, MuxContext
 from nerdit.core.link.frames import (
     ERROR_CODE_AUTH,
     ERROR_CODE_INTERNAL,
+    MAX_BODY_BYTES_CEILING,
+    MAX_CONCURRENT_STREAMS_CEILING,
     CloseStream,
     Header,
     OpenStream,
@@ -66,6 +68,22 @@ logger = logging.getLogger("nerdit.link.mux")
 #: `hello_ack.limits`), so it does not belong on `MuxContext`, and a
 #: test that needs it short monkeypatches this name — it is read at call time.
 REQUEST_BODY_TIMEOUT_S = 30.0
+
+#: Request-body bytes buffered across every stream of one mux. A stream whose
+#: body would cross it is refused alone; bodiless streams never touch it. Equal
+#: to 16 full bodies, so 256 streams cost no more than the old 16-stream cap.
+#: Read at call time, like `REQUEST_BODY_TIMEOUT_S`, so a test can shrink it.
+BODY_BUDGET_BYTES = 16 * MAX_BODY_BYTES_CEILING
+#: The share of it app streams may hold. The rest stays for daemon-API streams
+#: (the owner's console, deploys), as 4 of the old 16 streams did: a visitor
+#: flooding a public app with bodies cannot take the owner's body bytes. Stream
+#: *slots* are not split here; the cloud keeps the owner's (it caps visitor
+#: streams below the limit it advertises).
+APP_BODY_BUDGET_BYTES = 12 * MAX_BODY_BYTES_CEILING
+#: Charged against the budget per kept chunk, on top of its bytes: the list
+#: slot and `bytes` header a one-byte `stream_body` costs, so a flood of tiny
+#: chunks cannot hold many times the memory the budget counts.
+CHUNK_OVERHEAD_BYTES = 64
 
 # At most the existing concurrent-stream limit checks one committed tuple per tick.
 APP_RECHECK_INTERVAL_S = 1.0
@@ -289,15 +307,22 @@ class _Stream:
     complete: asyncio.Event
     body_parts: list[bytes] = field(default_factory=list)
     body_bytes: int = 0
-    #: Set when the accumulated request body passed `max_body_bytes`. The
+    #: What this stream holds of the mux's body budget (bytes plus chunk overhead).
+    charged: int = 0
+    #: Why the body was refused (per-body limit or mux-wide budget). The
     #: stream is not failed inline — it is marked and woken, so exactly one
     #: place (the serving task) owns answering.
-    body_overflow: bool = False
+    refusal: str | None = None
     task: asyncio.Task[None] | None = None
     response: httpx.Response | None = None
 
     def body(self) -> bytes:
-        return b"".join(self.body_parts)
+        # Collapse in place so the chunks are freed at once: the join is
+        # synchronous, so its transient second copy exists for one body at a
+        # time across the whole mux, never one per stream.
+        if len(self.body_parts) > 1:
+            self.body_parts[:] = [b"".join(self.body_parts)]
+        return self.body_parts[0] if self.body_parts else b""
 
 
 class _BandwidthWindow:
@@ -353,6 +378,10 @@ class StreamMux:
     def __init__(self, ctx: MuxContext) -> None:
         self._ctx = ctx
         self._streams: dict[str, _Stream] = {}
+        #: Bytes held in every stream's `body_parts`; see `BODY_BUDGET_BYTES`.
+        self._buffered = 0
+        #: The part of `_buffered` held by app streams; see `APP_BODY_BUDGET_BYTES`.
+        self._buffered_app = 0
         self._closed = False
         if ctx.http_client_factory is not None:
             self._client = ctx.http_client_factory()
@@ -360,6 +389,9 @@ class StreamMux:
             self._client = httpx.AsyncClient(
                 base_url=ctx.loopback_base_url,
                 follow_redirects=False,
+                # httpx's default pool (100) would park streams past it until
+                # the 5 s pool timeout fails them; one connection per stream.
+                limits=httpx.Limits(max_connections=MAX_CONCURRENT_STREAMS_CEILING),
                 # Loopback targets must NEVER be routed through an environment
                 # proxy: httpx has no built-in `127.0.0.1` bypass, so on a
                 # node with `HTTP_PROXY`/`ALL_PROXY` set and no matching
@@ -390,7 +422,9 @@ class StreamMux:
                 http2=False,
                 # A pooled socket could still reach an old incarnation after
                 # its listener closes and a new job acquires the same port.
-                limits=httpx.Limits(max_keepalive_connections=0),
+                limits=httpx.Limits(
+                    max_connections=MAX_CONCURRENT_STREAMS_CEILING, max_keepalive_connections=0
+                ),
                 # Same reason as the loopback client above, and it matters more
                 # here: this is the path carrying a third party's cookies,
                 # headers and body to a local app port.
@@ -493,24 +527,20 @@ class StreamMux:
             # An inline body is the *complete* body, even when empty: a sender
             # that chunks leaves `body_b64` absent and finishes with
             # `stream_end` (reference parity, `dev/fake_daemon.py:802-805`).
-            chunk = frame.body()
-            stream.body_parts.append(chunk)
-            stream.body_bytes = len(chunk)
+            self._buffer(stream, frame.body())
             stream.complete.set()
             # Nothing reads the base64 text again: keep only the decoded copy.
             stream.frame = replace(frame, body_b64=None)
         elif frame.method.upper() in _BODILESS_METHODS:
             stream.complete.set()
-        if stream.body_bytes > limits.max_body_bytes:
-            # Drop the decoded copy now, as `_append_body` does; the serving
-            # task answers the overflow.
-            stream.body_overflow = True
-            stream.body_parts.clear()
 
         self._streams[frame.stream_id] = stream
         stream.task = asyncio.create_task(
             self._serve(stream), name=f"nerdit-link-stream-{frame.stream_id}"
         )
+        # A done callback, not `_serve`'s `finally`: it also runs for a task
+        # cancelled before its first step (close_stream, aclose).
+        stream.task.add_done_callback(lambda _task: self._release(stream))
 
     def _append_body(self, frame: StreamBody) -> None:
         """Accumulate one request-body continuation chunk."""
@@ -518,19 +548,48 @@ class StreamMux:
         if stream is None:
             logger.debug("Dropping stream_body for unknown stream %s", frame.stream_id)
             return
-        if stream.body_overflow:
+        if stream.refusal is not None or stream.complete.is_set():
+            # A chunk after completion is not a legal wire state; buffering it
+            # could refuse the stream and return bytes still being served.
             return
-        chunk = frame.body()
-        stream.body_parts.append(chunk)
+        self._buffer(stream, frame.body())
+
+    def _buffer(self, stream: _Stream, chunk: bytes) -> None:
+        """Keep one body chunk, or refuse the stream if a body limit would break.
+
+        The per-body limit is the relay's (spec §8, `control.py:818-834`),
+        enforced again so a relay bug cannot make the daemon buffer without
+        bound. The mux-wide budget is local. Either refusal marks and wakes the
+        stream — the serving task answers, so exactly one place can send a
+        terminal frame — and frees its chunks at once.
+        """
+        if not chunk:
+            return
         stream.body_bytes += len(chunk)
+        app = stream.frame.header(APP_HEADER) is not None
+        cost = len(chunk) + CHUNK_OVERHEAD_BYTES
         if stream.body_bytes > self._ctx.limits.max_body_bytes:
-            # The relay enforces this first (spec §8, `control.py:818-834`);
-            # we enforce it too so a relay bug cannot make the daemon buffer
-            # without bound. Mark and wake — the serving task answers, so
-            # there is exactly one place that can send a terminal frame.
-            stream.body_overflow = True
-            stream.body_parts.clear()
-            stream.complete.set()
+            stream.refusal = "the request body exceeded the relay limit"
+        elif self._buffered + cost > BODY_BUDGET_BYTES or (
+            app and self._buffered_app + cost > APP_BODY_BUDGET_BYTES
+        ):
+            stream.refusal = "the daemon's request-body budget is exhausted"
+        else:
+            stream.body_parts.append(chunk)
+            stream.charged += cost
+            self._buffered += cost
+            self._buffered_app += cost * app
+            return
+        self._release(stream)
+        stream.complete.set()
+
+    def _release(self, stream: _Stream) -> None:
+        """Return a stream's buffered body to the budget; safe to call twice."""
+        self._buffered -= stream.charged
+        if stream.frame.header(APP_HEADER) is not None:
+            self._buffered_app -= stream.charged
+        stream.charged = 0
+        stream.body_parts.clear()
 
     def _end_body(self, frame: StreamEnd) -> None:
         """Mark a chunked request body complete."""
@@ -682,16 +741,15 @@ class StreamMux:
                 )
                 return
 
-        if stream.body_overflow:
+        if stream.refusal is not None:
             logger.warning(
-                "Stream %s (%s %s): request body exceeded the advertised limit",
+                "Stream %s (%s %s) refused: %s",
                 frame.stream_id,
                 frame.method,
                 _log_path(frame),
+                stream.refusal,
             )
-            await self._send_error(
-                frame, ERROR_CODE_INTERNAL, "the request body exceeded the relay limit"
-            )
+            await self._send_error(frame, ERROR_CODE_INTERNAL, stream.refusal)
             return
 
         app_name = frame.header(APP_HEADER)

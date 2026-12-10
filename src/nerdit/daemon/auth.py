@@ -109,6 +109,9 @@ CLOUD_CONTROL_PROJECT_DISCOVERY = "project-discovery"
 #: A console session raising or removing an app's monthly AI token limit
 #: (D-BUD-3): a hosted box has no admin. The account MCP gateway never sends it.
 CLOUD_CONTROL_AI_BUDGET = "ai-budget"
+#: A console delete of a machine-made project: only the cloud's own project
+#: route frames it, so no dashboard, MCP or app stream can carry it.
+CLOUD_CONTROL_PROJECT_DELETE = "project-delete"
 
 
 # Sentinel principals for the two permissive-by-default bypasses. Both map to

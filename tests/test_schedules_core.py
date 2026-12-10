@@ -239,6 +239,13 @@ async def _settle(runner: ScheduleRunner) -> None:
     await asyncio.gather(*list(runner._tasks))
 
 
+@pytest.fixture(autouse=True)
+def _no_redial(monkeypatch) -> None:  # noqa: ANN001
+    """No redial unless the test is about it."""
+    monkeypatch.setattr("nerdit.core.schedules.CONNECT_WAIT_S", 0)
+    monkeypatch.setattr("nerdit.core.schedules.CONNECT_RETRY_S", 0)
+
+
 @pytest.fixture
 def store(tmp_path) -> SecretManager:  # noqa: ANN001
     return SecretManager(tmp_path / "secrets")
@@ -394,6 +401,31 @@ async def test_the_token_goes_only_to_a_container_that_is_up(queries, store):  #
     await runner.run_now(await _fireable(queries, "daily"))
     await _settle(runner)
     assert len(app.requests) == 1
+    await runner.aclose()
+
+
+async def test_a_refused_call_is_redialled_until_the_container_is_back(queries, store, monkeypatch):  # noqa: ANN001
+    """After a machine wake the row reads `running` before its container is restarted."""
+    monkeypatch.setattr("nerdit.core.schedules.CONNECT_WAIT_S", 60)
+    job = await _service(queries)
+    sid = await _schedule(queries, job)
+    await _set_floor(queries, sid, "2026-11-10T09:55")
+    ensure_schedule_token(store, job.id)
+    await queries.update_job_status(job.id, JobStatus.running, container_id="old")
+    app, clock = _App(), _Clock(datetime(2026, 11, 10, 10, 0, tzinfo=UTC))
+    asked: list[str] = []
+
+    async def status(container_id: str) -> str | None:
+        asked.append(container_id)
+        if len(asked) == 3:  # the reconciler relaunches the app under a new container
+            await queries.update_job_status(job.id, JobStatus.running, container_id="new")
+        return "running" if container_id == "new" else "exited"
+
+    runner = _runner(queries, store, app, clock, container_status=status)
+    await runner.tick()
+    await _settle(runner)
+    assert asked[-1] == "new" and len(app.requests) == 1
+    assert await _runs(queries, sid) == [("cron", "accepted", 202)]
     await runner.aclose()
 
 
