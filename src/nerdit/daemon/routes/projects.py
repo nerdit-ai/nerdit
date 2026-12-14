@@ -1128,18 +1128,22 @@ async def _read_declaration(
     # Before the clone, exactly as `deploy_git`: the service scope of the
     # project's own label is read only through a row or claim of the caller's.
     web = await request.app.state.queries.get_service_by_name(project)
+    owned_web = (
+        web
+        if web is not None
+        and row is not None
+        and web.project_id == row.id
+        and may_manage_job(request, web)
+        else None
+    )
     source.token = await _resolve_token_ref(
         request,
         project,
         source.token_ref,
-        service_owned=(
-            web is not None
-            and row is not None
-            and web.project_id == row.id
-            and may_manage_job(request, web)
-        ),
+        service_owned=owned_web is not None,
         repo_url=source.repo_url,
         project_id=row.id if row is not None else None,
+        existing=owned_web,
     )
     source.info, source.tree = await clone_for_request(
         request,

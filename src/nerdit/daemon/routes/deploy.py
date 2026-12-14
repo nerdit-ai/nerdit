@@ -26,6 +26,7 @@ from nerdit.core.gitsource import (
     GITHUB_INSTALLATION_REF,
     GitSourceError,
     GitSourceInfo,
+    canonical_repo,
     git_source_meta,
 )
 from nerdit.core.jobconfig import parse_job_config
@@ -34,6 +35,7 @@ from nerdit.daemon.audit import audit_params
 from nerdit.daemon.auth import (
     QuotaExceeded,
     current_principal,
+    is_link_token_id,
     require_owner_or_admin,
     require_role,
     require_service_scope,
@@ -92,6 +94,37 @@ def _parse_env(env: str | None) -> dict[str, str | None] | None:
     if not isinstance(decoded, dict):
         raise NerditError(400, "deploy.invalid", "env must be a JSON object {KEY: value}.")
     return {str(k): (None if v is None else str(v)) for k, v in decoded.items()}
+
+
+def require_installation_repo(request: Request, repo_url: str, existing: Job | None) -> None:
+    """Keep a scoped token from pointing the GitHub installation token at a new repo.
+
+    The installation token can cover every repository of the owner's account
+    (cloud opt-in "All repositories"), so naming the repository is an owner
+    decision: an admin token or the cloud link (which authorizes the console
+    and the owner's own agents) may name any one, a submitter token only the
+    repository its own row already deploys with `${github.installation}`.
+
+    Raises:
+        NerditError: 403 `deploy.github_installation_repo` otherwise.
+    """
+    principal = current_principal(request)
+    if principal.is_admin or is_link_token_id(principal.token_id):
+        return
+    source = parse_job_config(existing).get("source") if existing is not None else None
+    if (
+        isinstance(source, dict)
+        and source.get("token_ref") == GITHUB_INSTALLATION_REF
+        and source.get("repo") == canonical_repo(repo_url)
+    ):
+        return
+    raise NerditError(
+        403,
+        "deploy.github_installation_repo",
+        "A submitter token can use ${github.installation} only for the repository "
+        "its own app already deploys from.",
+        hint="Deploy a new GitHub repository from the Nerdit console or with an admin token.",
+    )
 
 
 def _row_project(existing: Job | None) -> str | None:
@@ -267,6 +300,7 @@ async def _resolve_token_ref(
     service_owned: bool,
     repo_url: str,
     project_id: str | None = None,
+    existing: Job | None = None,
 ) -> str | None:
     """Resolve a syntax-validated git credential reference for a fresh deploy.
 
@@ -287,6 +321,7 @@ async def _resolve_token_ref(
         return None
     mgr = getattr(request.app.state, "secret_manager", None)
     if token_ref == GITHUB_INSTALLATION_REF:
+        require_installation_repo(request, repo_url, existing)
         return await resolve_git_token(
             request, mgr, name, token_ref, repo_url=repo_url, include_service=False, project=None
         )
@@ -511,6 +546,7 @@ async def deploy_git(
         else joined.id
         if joined is not None
         else None,
+        existing=existing,
     )
 
     info, dest_dir = await clone_for_request(

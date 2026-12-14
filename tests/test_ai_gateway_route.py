@@ -47,6 +47,7 @@ _DNS = {
     "evil.example": ["93.184.216.35"],
     "example.com": ["93.184.216.36"],
     "api.openai.com": ["162.159.140.245"],
+    "api.anthropic.com": ["160.79.104.10"],
     "api.openai.com.": ["162.159.140.245"],
     "eu.api.example.com": ["93.184.216.37"],
     "rebind.example.net": ["127.0.0.1"],  # answers loopback now, a host of its own later
@@ -669,6 +670,19 @@ async def test_provider_models_are_listed_with_the_key_kept_on_the_machine(env, 
     (req,) = seen
     assert str(req.url) == "https://api.example.com/v1/models"
     assert req.headers["authorization"] == f"Bearer {SENTINEL}"
+    # Anthropic headers would switch OpenRouter to a truncated, prefixed list.
+    assert "x-api-key" not in req.headers
+    assert "anthropic-version" not in req.headers
+
+
+async def test_provider_models_send_anthropic_headers_to_anthropic_only(env, monkeypatch):
+    env.app.state.secret_manager.set(SHARED_SCOPE, {"OPENROUTER_API_KEY": SENTINEL})
+    seen = _provider(monkeypatch, lambda r: httpx.Response(200, json={"data": [{"id": "c"}]}))
+    body = {**_MODELS_BODY, "base_url": "https://api.anthropic.com/v1"}
+    resp = await env.client.post(_MODELS, json=body, headers=_auth(A_RAW))
+    assert resp.status_code == 200, resp.text
+    (req,) = seen
+    assert str(req.url) == "https://api.anthropic.com/v1/models?limit=1000"
     assert req.headers["x-api-key"] == SENTINEL
     assert req.headers["anthropic-version"] == "2023-06-01"
 

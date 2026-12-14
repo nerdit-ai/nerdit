@@ -429,7 +429,7 @@ def test_sharing_privately_writes_the_row_and_computes_the_url(recorder: AsyncMo
     assert kwargs["kind"] == "service"
     # A private hosted URL is not a bearer capability — the cloud edge still
     # demands a signed-in identity the owner allows — so the feed may carry it.
-    assert kwargs["data"] == {"access": "private", "url": HOSTED_URL}
+    assert kwargs["data"] == {"access": "private", "state": "ready", "url": HOSTED_URL}
     assert recorder.record.await_args_list[-1].args == ("share.ready",)
 
 
@@ -480,7 +480,7 @@ def test_a_public_share_never_carries_the_url_into_the_event(recorder: AsyncMock
     assert response.status_code == 200, response.text
     assert response.json()["url"] == HOSTED_URL
     ((_, kwargs),) = _events(recorder)
-    assert kwargs["data"] == {"access": "public"}
+    assert kwargs["data"] == {"access": "public", "state": "ready"}
 
 
 def test_a_declared_edge_auth_stands_in_for_consent() -> None:
@@ -1228,3 +1228,22 @@ def test_hosted_only_refusals_carry_no_secret() -> None:
     for text in (no_token.text, conflict.text, *audit_rows):
         for secret in (LEGACY, SUB_RAW):
             assert secret not in text
+
+
+def test_a_private_share_on_a_burnt_legacy_name_is_refused(recorder: AsyncMock) -> None:
+    """A recreated app's tombstoned name never serves: refuse instead of a silent pending."""
+    import hashlib
+
+    q = _queries(_svc())
+    host = HOSTED_URL.removeprefix("https://").rstrip("/")
+    q.get_service_public_address = AsyncMock(return_value=None)
+    q.list_service_hosted_aliases = AsyncMock(
+        return_value={hashlib.sha256(host.encode("ascii")).hexdigest(): None}
+    )
+
+    response = _put(_client(q), access="private")
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "share.name_retired"
+    q.set_service_share.assert_not_awaited()
+    assert not _events(recorder)

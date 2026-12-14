@@ -96,8 +96,9 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "link.entitlement",
         # --- hosted share (P26 WP-H, daemon/routes/share.py + service_purge.py)
         # --- the owner's exposure decisions. `share.ready`: a share was set
-        # or changed — `data` carries `{access}` and, for a PRIVATE share
-        # only, `url`. A private hosted URL is not a bearer capability (the
+        # or changed — `data` carries `{access, state}` (`state` is the hosted
+        # projection at write time: `pending` means no address yet) and, for a
+        # PRIVATE share only, `url`. A private hosted URL is not a bearer capability (the
         # cloud edge still demands a signed-in identity the owner allows),
         # while a PUBLIC one is world-reachable and this feed is POSTed to
         # third-party webhook hosts, so the public URL is omitted.

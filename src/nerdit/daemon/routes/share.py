@@ -13,6 +13,7 @@ or stale entitlement fails closed. Mounted under /api only.
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Literal
 
 from fastapi import APIRouter, Request
@@ -196,6 +197,26 @@ def _view(
     )
 
 
+async def _legacy_name_retired(queries: Any, link: Any, service_name: str, job_id: str) -> bool:
+    """Is this app's `<app>--<slug>` name burnt by a deleted same-name incarnation?
+
+    Such a name never serves again (`service_hosted_aliases`), and the cloud
+    assigns a generated address to public shares only, since generated
+    addresses do not admit invited visitors yet. A private share would sit in
+    `pending` forever, so the route refuses it instead.
+    """
+    if not (link.node_id and link.slug and link.nodes_base_domain):
+        return False
+    if not hosted_label_fits(service_name, link.slug):
+        return False
+    if await queries.get_service_public_address(service_name, link.node_id, job_id) is not None:
+        return False
+    host = hosted_host(service_name, link.slug, link.nodes_base_domain)
+    host_hash = hashlib.sha256(host.encode("ascii")).hexdigest()
+    aliases = await queries.list_service_hosted_aliases(link.node_id)
+    return host_hash in aliases and aliases[host_hash] != service_name
+
+
 @router.get(
     "/services/{name}/share",
     response_model=ShareView,
@@ -301,6 +322,18 @@ async def set_share(request: Request, name: str, body: ShareRequest) -> ShareVie
                 ),
             )
 
+    if body.access == "private" and await _legacy_name_retired(queries, link, service_name, job.id):
+        raise NerditError(
+            409,
+            "share.name_retired",
+            f"The hosted name of '{service_name}' belonged to a deleted app and is "
+            "never reused, so a private share would have no address.",
+            hint=(
+                "Deploy the app under a new name and share that one, then recreate "
+                "its access rules."
+            ),
+        )
+
     if body.hosted_only is True and exposed_without_token(request.app.state.settings):
         raise NerditError(
             409,
@@ -373,7 +406,9 @@ async def set_share(request: Request, name: str, body: ShareRequest) -> ShareVie
         # allowed in the Nerdit App) — so it is safe to carry. A PUBLIC one is
         # omitted: this feed is POSTed verbatim to operator-configured webhook
         # hosts, and a world-reachable address does not need to travel there.
-        data: dict[str, object] = {"access": share.access}
+        # `state` keeps the event honest: the event marks the WRITE, and the
+        # hosted address may still be `pending` (no address assigned yet).
+        data: dict[str, object] = {"access": share.access, "state": view.state}
         if share.access == "private" and view.url:
             data["url"] = view.url
         await recorder.record("share.ready", kind="service", service_name=service_name, data=data)

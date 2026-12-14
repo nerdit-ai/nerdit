@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 
 import nerdit.daemon.deploy_pipeline as pipeline
 import nerdit.daemon.routes.deploy as deploy_mod
-from nerdit.core.gitsource import GitSourceError, GitSourceInfo
+from nerdit.core.gitsource import GitSourceError, GitSourceInfo, canonical_repo
 from nerdit.daemon.audit import AuditMiddleware, derive_action
 from nerdit.daemon.auth import hash_token
 from nerdit.daemon.errors import RequestIdMiddleware, register_error_handlers
@@ -929,6 +929,23 @@ def _gh_client(
     return TestClient(app, raise_server_exceptions=False)
 
 
+def _own_installation_row(repo_url: str = REPO):
+    """Queries holding the submitter's own row, already deployed from `repo_url`
+    with `${github.installation}`: the one repository a submitter may name."""
+    return _queries(
+        _existing(
+            {
+                "source": {
+                    "type": "git",
+                    "repo_url": repo_url,
+                    "repo": canonical_repo(repo_url),
+                    "token_ref": "${github.installation}",
+                }
+            }
+        )
+    )
+
+
 def test_github_ref_resolves_by_repo_on_a_fresh_deploy(tmp_path, monkeypatch):
     """A fresh deploy may use the literal: no per-service scope is read, so the
     ``deploy.git_token_scope`` carve-out does not apply; the lookup is by the
@@ -942,6 +959,7 @@ def test_github_ref_resolves_by_repo_on_a_fresh_deploy(tmp_path, monkeypatch):
         client,
         monkeypatch,
         clone,
+        raw=LEGACY,
         repo_url="https://GitHub.com/Owner/Repo.git",
         token_ref="${github.installation}",
     )
@@ -980,6 +998,30 @@ def test_github_ref_without_a_link_manager_is_422_with_the_hint(tmp_path, monkey
     clone.assert_not_awaited()
 
 
+@pytest.mark.parametrize("own_repo", [None, "https://github.com/owner/other"])
+def test_a_submitter_cannot_point_the_installation_token_at_a_new_repo(
+    tmp_path, monkeypatch, own_repo
+):
+    """The installation token may cover every repository of the account, so a
+    submitter names only the one its own row already deploys: no lookup, no clone."""
+    q = _own_installation_row(own_repo) if own_repo else _queries()
+    clone = _fake_clone()
+    client = _gh_client(q, tmp_path, {"owner/repo": "ghs-x"})
+    resp = _post(client, monkeypatch, clone, token_ref="${github.installation}")
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["code"] == "deploy.github_installation_repo"
+    client.app.state.link_manager.github_token_for_repo.assert_not_called()
+    clone.assert_not_awaited()
+
+
+def test_a_submitter_redeploys_its_own_installation_repo(tmp_path, monkeypatch):
+    clone = _fake_clone()
+    client = _gh_client(_own_installation_row(), tmp_path, {"owner/repo": "ghs-x"})
+    resp = _post(client, monkeypatch, clone, token_ref="${github.installation}")
+    assert resp.status_code in (200, 201), resp.text
+    assert clone.await_args.kwargs["token"] == "ghs-x"
+
+
 _ABSENT_DETAIL = (
     "token_ref '${github.installation}' resolves to no installation token for this repository."
 )
@@ -995,7 +1037,7 @@ _SUBMITTER_HINT = (
 def test_a_submitter_is_told_to_ask_the_owner_for_the_github_token(tmp_path, monkeypatch):
     """Audit A22: a submitter can neither install the App nor write the shared
     scope, so the hint names who can. Status, code and detail are the admin's."""
-    q = _queries()
+    q = _own_installation_row()
     clone = _fake_clone()
     resp = _post(
         _gh_client(q, tmp_path, None), monkeypatch, clone, token_ref="${github.installation}"
@@ -1056,6 +1098,7 @@ def test_github_ref_for_a_repo_outside_every_installation_is_422(tmp_path, monke
         _gh_client(q, tmp_path, {"someone/else": "ghs-x"}),
         monkeypatch,
         clone,
+        raw=LEGACY,
         token_ref="${github.installation}",
     )
     assert resp.status_code == 422
@@ -1072,6 +1115,7 @@ def test_github_ref_is_never_offered_to_a_non_github_host(tmp_path, monkeypatch)
         client,
         monkeypatch,
         clone,
+        raw=LEGACY,
         repo_url="https://gitlab.com/owner/repo",
         token_ref="${github.installation}",
     )
@@ -1086,7 +1130,8 @@ def test_github_ref_is_never_offered_to_a_non_github_host(tmp_path, monkeypatch)
 def test_github_absence_ignores_public_share_eligibility(tmp_path, monkeypatch, pro_mirror, role):
     """Missing repository authorization never sends a beta user to a paid plan."""
     clone = _fake_clone()
-    client = _gh_client(_queries(), tmp_path, {}, pro_mirror=pro_mirror)
+    q = _own_installation_row() if role == SUB_RAW else _queries()
+    client = _gh_client(q, tmp_path, {}, pro_mirror=pro_mirror)
     resp = _post(client, monkeypatch, clone, raw=role, token_ref="${github.installation}")
     assert resp.status_code == 422, resp.text
     body = resp.json()
@@ -1133,7 +1178,8 @@ def test_github_absence_hint_names_the_cause(tmp_path, monkeypatch, case, role):
     """Point 5: the hint says why; status, code and detail stay GitWatch's pair."""
     tokens, kw, repo_url, expected = case
     clone = _fake_clone()
-    client = _gh_client(_queries(), tmp_path, None)
+    q = _own_installation_row(repo_url) if role == SUB_RAW else _queries()
+    client = _gh_client(q, tmp_path, None)
     if tokens is not None:
         client.app.state.link_manager = _link_manager(tokens, **kw)
     resp = _post(

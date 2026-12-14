@@ -4,6 +4,27 @@ All notable changes to Nerdit are recorded here.
 
 ## Unreleased
 
+## 0.10.2 (2026-12-14)
+
+- **A private share of an app you deleted and redeployed under the same name
+  now says why it cannot work.** A deleted app's `<app>--<machine>` address is
+  never given to another app, and only public shares get a new address. The
+  private share used to stay "pending" with no URL, forever. It is now refused
+  with `share.name_retired`: deploy the app under a new name, share that one,
+  and recreate its access rules.
+- **The `share.ready` event says whether the address is ready.** Its data now
+  carries `state` (`ready`, `pending`, `link_down` or `not_entitled`), the same
+  value the share command shows.
+- **The model picker shows OpenRouter's whole catalog.** It showed only 20
+  Anthropic models, because the machine sent Anthropic-specific headers to
+  every provider. Anthropic's own list is no longer cut at 20 either.
+- **A token with the `submitter` role can deploy from GitHub only the
+  repository its app already uses.** The console's "All repositories" option
+  lets the machine's GitHub access cover every repository of your account. Such
+  a token is now refused for any other repository
+  (`deploy.github_installation_repo`). An admin token, the console and your own
+  agents connected through Nerdit can still use any repository you granted.
+
 ## 0.10.1 (2026-12-10)
 
 - **Remote access is ready to carry many more requests at once.** A machine

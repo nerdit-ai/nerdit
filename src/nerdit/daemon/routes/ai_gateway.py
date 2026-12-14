@@ -594,14 +594,14 @@ async def list_ai_provider_models(
             exc.message,
             hint="Store the key with `nerdit secrets set --shared KEY=...`, then retry.",
         ) from None
-    # x-api-key + anthropic-version let Anthropic's compatibility layer answer
-    # too; OpenAI-shaped providers ignore them. Same host either way.
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "x-api-key": key,
-        "anthropic-version": "2023-06-01",
-    }
+    headers = {"Authorization": f"Bearer {key}"}
     url = f"{body.base_url.rstrip('/')}/models"
+    if host == "api.anthropic.com":
+        # Anthropic answers only with these headers, 20 ids a page by default.
+        # Never sent elsewhere: OpenRouter switches to its own Anthropic-shaped
+        # list on `anthropic-version` (20 ids, each prefixed `anthropic/`).
+        headers |= {"x-api-key": key, "anthropic-version": "2023-06-01"}
+        url += "?limit=1000"
     raw = bytearray()
     try:
         async with (
